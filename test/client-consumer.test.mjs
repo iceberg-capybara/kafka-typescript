@@ -1,0 +1,1640 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { KafkaConsumer } from '../dist/client/kafka-consumer.js';
+import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
+import {
+  decodeHeartbeatRequest,
+  decodeJoinGroupResponse,
+  decodeJoinGroupRequest,
+  decodeSyncGroupRequest,
+  encodeSyncGroupResponse,
+  encodeConsumerSubscriptionV0,
+  encodeHeartbeatResponse,
+  encodeJoinGroupResponse,
+} from '../dist/protocol/consumer.js';
+import {
+  encodeFindCoordinatorResponseV0,
+  encodeJoinGroupResponseV1,
+  encodeSyncGroupResponseV0,
+} from '../dist/broker/protocol.js';
+import { encodeRecordBatch } from '../dist/protocol/produce.js';
+import {
+  decodeOffsetCommitRequest,
+  decodeOffsetFetchRequest,
+  encodeOffsetCommitResponse,
+  encodeOffsetFetchResponse,
+} from '../dist/protocol/offset.js';
+import { decodeFetchRequest, encodeFetchResponse } from '../dist/protocol/fetch.js';
+import { decodeListOffsetsRequest, encodeListOffsetsResponse } from '../dist/protocol/list-offsets.js';
+import { encodeLeaveGroupResponse } from '../dist/protocol/consumer.js';
+import {
+  decodeConsumerGroupHeartbeatRequest,
+  encodeConsumerGroupHeartbeatResponse,
+} from '../dist/protocol/consumer-group.js';
+
+const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+const broker = { nodeId: 1, host: 'broker-a', port: 9092 };
+
+function metadata(partitionCount = 3) {
+  return {
+    brokers: [broker],
+    clusterId: 'cluster-a',
+    topics: [{
+      errorCode: 0,
+      name: 'orders',
+      topicId,
+      partitions: Array.from({ length: partitionCount }, (_, partitionIndex) => ({
+        errorCode: 0,
+        partitionIndex,
+        leaderId: broker.nodeId,
+        leaderEpoch: 5,
+        replicas: [broker.nodeId],
+        inSyncReplicas: [broker.nodeId],
+      })),
+    }],
+  };
+}
+
+function makeConsumer({
+  assignedPartitions = [0, 1],
+  partitionCount = 3,
+  requireMemberId = false,
+  coordinatorErrors = 0,
+  groupInstanceId,
+} = {}) {
+  const requests = [];
+  const metadataValue = metadata(partitionCount);
+  let joinAttempts = 0;
+  const client = {
+    metadataSnapshot: metadataValue,
+    async connect() {},
+    async fetchMetadata() { return metadataValue; },
+    async requestBootstrapBroker(apiKey, versions, body) {
+      requests.push({ apiKey, versions, body, kind: 'bootstrap' });
+      assert.equal(apiKey, 10);
+      return { body: encodeFindCoordinatorResponseV0(broker, 0) };
+    },
+    async requestBroker(coordinator, apiKey, versions, body) {
+      requests.push({ apiKey, versions, body, kind: 'broker' });
+      if (apiKey === 14) {
+        const sync = decodeSyncGroupRequest(0, body);
+        assert.deepEqual(sync.assignments.map(({ memberId }) => memberId), ['member-a', 'member-b']);
+        const assignment = sync.assignments.find(({ memberId }) => memberId === 'member-a')?.assignment;
+        return { body: encodeSyncGroupResponseV0(0, assignment ?? new Uint8Array()) };
+      }
+      throw new Error(`Unexpected broker API key ${apiKey}`);
+    },
+    async requestBrokerWithVersion(coordinator, apiKey, versions, bodyForVersion) {
+      const apiVersion = apiKey === 11 || apiKey === 12 || apiKey === 14 ? versions.maximum :
+        apiKey === 9 ? 1 : apiKey === 2 ? 1 : apiKey === 8 ? (groupInstanceId ? versions.maximum : 2) :
+          apiKey === 13 ? 0 : 4;
+      const body = bodyForVersion(apiVersion);
+      requests.push({ apiKey, apiVersion, versions, body, kind: 'versioned' });
+      if (apiKey === 11) {
+        const join = decodeJoinGroupRequest(apiVersion, body);
+        assert.equal(join.groupId, 'group-a');
+        joinAttempts += 1;
+        if (coordinatorErrors > 0) {
+          coordinatorErrors -= 1;
+          return { apiVersion, response: { body: encodeJoinGroupResponse(apiVersion, {
+            errorCode: 16,
+            generationId: -1,
+            protocolName: null,
+            leader: '',
+            memberId: '',
+            members: [],
+          }) } };
+        }
+        if (requireMemberId && joinAttempts === 1) {
+          assert.equal(join.memberId, '');
+          return { apiVersion, response: { body: encodeJoinGroupResponse(apiVersion, {
+            errorCode: 79,
+            generationId: -1,
+            protocolName: null,
+            leader: '',
+            memberId: 'member-a',
+            members: [],
+          }) } };
+        }
+        if (requireMemberId) {
+          assert.equal(join.memberId, 'member-a');
+        }
+        const memberMetadata = encodeConsumerSubscriptionV0(['orders']);
+        return { apiVersion, response: { body: encodeJoinGroupResponse(apiVersion, {
+          errorCode: 0,
+          generationId: 4,
+          protocolName: 'range',
+          leader: 'member-a',
+          memberId: 'member-a',
+          members: [
+            { memberId: 'member-a', metadata: memberMetadata },
+            { memberId: 'member-b', metadata: memberMetadata },
+          ],
+        }) } };
+      }
+      if (apiKey === 14) {
+        const sync = decodeSyncGroupRequest(apiVersion, body);
+        assert.equal(sync.groupInstanceId, groupInstanceId);
+        const assignment = sync.assignments.find(({ memberId }) => memberId === 'member-a')?.assignment;
+        return { apiVersion, response: { body: encodeSyncGroupResponse(apiVersion, {
+          throttleTimeMs: 0,
+          errorCode: 0,
+          protocolType: null,
+          protocolName: null,
+          assignment: assignment ?? new Uint8Array(),
+        }) } };
+      }
+      if (apiKey === 9) {
+        return { apiVersion, response: { body: encodeOffsetFetchResponse(1, [{
+          name: 'orders',
+          partitions: assignedPartitions.map((partitionIndex) => ({
+            partitionIndex, committedOffset: -1n, committedLeaderEpoch: -1, metadata: null, errorCode: 0,
+          })),
+        }]) } };
+      }
+      if (apiKey === 2) {
+        return { apiVersion, response: { body: encodeListOffsetsResponse(1, {
+          throttleTimeMs: 0,
+          topics: [{ name: 'orders', partitions: assignedPartitions.map((partitionIndex) => ({
+            partitionIndex, errorCode: 0, timestamp: 10n, offset: 10n,
+          })) }],
+        }) } };
+      }
+      if (apiKey === 1) {
+        const topics = assignedPartitions.length === 0 ? [] : [{
+          name: 'orders',
+          partitions: assignedPartitions.map((partitionIndex) => ({
+            partitionIndex,
+            errorCode: 0,
+            highWatermark: 11n,
+            lastStableOffset: 11n,
+            abortedTransactions: null,
+            records: encodeRecordBatch([{ key: `key-${partitionIndex}`, value: `value-${partitionIndex}` }], 4096, {
+              partitionLeaderEpoch: 5,
+              baseOffset: 10n,
+              baseTimestamp: 100,
+            }),
+          })),
+        }];
+        return { apiVersion, response: { body: encodeFetchResponse(4, topics) } };
+      }
+      if (apiKey === 8) {
+        const partitions = assignedPartitions.map((partitionIndex) => ({ partitionIndex, errorCode: 0 }));
+        return { apiVersion, response: { body: encodeOffsetCommitResponse(apiVersion, [{
+          ...(apiVersion >= 10 ? { topicId } : { name: 'orders' }),
+          partitions,
+        }]) } };
+      }
+      if (apiKey === 12) {
+        return { apiVersion, response: { body: encodeHeartbeatResponse(apiVersion, {
+          throttleTimeMs: 0,
+          errorCode: 0,
+        }) } };
+      }
+      if (apiKey === 13) return { apiVersion, response: { body: encodeLeaveGroupResponse(0, { errorCode: 0 }) } };
+      throw new Error(`Unexpected versioned broker API key ${apiKey}`);
+    },
+  };
+  const consumer = new KafkaConsumer(client, {
+    groupId: 'group-a',
+    ...(groupInstanceId === undefined ? {} : { groupInstanceId }),
+    autoOffsetReset: 'earliest',
+    fetchMaxWaitMs: 0,
+  });
+  return { consumer, requests, client };
+}
+
+function makeAssignedConsumer({
+  fetchResponse = () => encodeFetchResponse(16, []),
+  resetOffset = 3n,
+  isolationLevel = 'read_uncommitted',
+  metadataValue = metadata(1),
+} = {}) {
+  const requests = [];
+  let fetchCount = 0;
+  let metadataFetchCount = 0;
+  const client = {
+    metadataSnapshot: metadataValue,
+    async fetchMetadata() {
+      metadataFetchCount += 1;
+      return metadataValue;
+    },
+    async requestBrokerWithVersion(coordinator, apiKey, versions, bodyForVersion) {
+      const apiVersion = apiKey === 2 ? 1 : 16;
+      const body = bodyForVersion(apiVersion);
+      requests.push({ coordinator, apiKey, apiVersion, versions, body });
+      if (apiKey === 1) {
+        fetchCount += 1;
+        return { apiVersion, response: { body: fetchResponse({ fetchCount, requestBody: body }) } };
+      }
+      if (apiKey === 2) {
+        return { apiVersion, response: { body: encodeListOffsetsResponse(1, {
+          throttleTimeMs: 0,
+          topics: [{ name: 'orders', partitions: [{
+            partitionIndex: 0, errorCode: 0, timestamp: 0n, offset: resetOffset,
+          }] }],
+        }) } };
+      }
+      throw new Error(`Unexpected API key ${apiKey}`);
+    },
+  };
+  const consumer = new KafkaConsumer(client, { groupId: 'group-a', isolationLevel, autoOffsetReset: 'earliest' });
+  consumer.currentCoordinator = broker;
+  consumer.currentAssignment = [{ topic: 'orders', partition: 0 }];
+  consumer.assignmentRevision = 1;
+  consumer.positions.set('orders\u00000', 0n);
+  return { consumer, requests, client, metadataFetchCount: () => metadataFetchCount };
+}
+
+function makePositionLoader({
+  responses,
+  metadataValue = metadata(1),
+  groupProtocol = 'classic',
+  onMetadataFetch,
+  onOffsetFetch,
+} = {}) {
+  const requests = [];
+  let metadataFetchCount = 0;
+  let offsetFetchCount = 0;
+  let consumer;
+  const client = {
+    metadataSnapshot: metadataValue,
+    async fetchMetadata() {
+      metadataFetchCount += 1;
+      onMetadataFetch?.(consumer);
+      return metadataValue;
+    },
+    async requestBrokerWithVersion(coordinator, apiKey, versions, bodyForVersion) {
+      assert.equal(apiKey, 9);
+      const apiVersion = versions.maximum;
+      const body = bodyForVersion(apiVersion);
+      requests.push({ coordinator, apiVersion, body });
+      onOffsetFetch?.(consumer, offsetFetchCount);
+      const response = responses[offsetFetchCount];
+      offsetFetchCount += 1;
+      assert.ok(response, `missing OffsetFetch response ${offsetFetchCount}`);
+      return { apiVersion, response: { body: response } };
+    },
+  };
+  consumer = new KafkaConsumer(client, { groupId: 'group-a', groupProtocol });
+  consumer.currentCoordinator = broker;
+  consumer.currentAssignment = [{ topic: 'orders', partition: 0 }];
+  consumer.assignmentRevision = 1;
+  return {
+    consumer,
+    requests,
+    metadataFetchCount: () => metadataFetchCount,
+    offsetFetchCount: () => offsetFetchCount,
+  };
+}
+
+function offsetFetchGroupResponse(topics, errorCode = 0, groupId = 'group-a') {
+  return encodeOffsetFetchResponse(10, [], 0, 0, [{ groupId, topics, errorCode }]);
+}
+
+test('consumer validates options, subscription changes, poll state, and closure', async () => {
+  const client = { async connect() {} };
+  assert.throws(() => new KafkaConsumer(client, { groupId: '' }), /group ID must not be empty/);
+  for (const [option, value] of [
+    ['sessionTimeoutMs', 0], ['rebalanceTimeoutMs', -1], ['heartbeatIntervalMs', 30_000],
+    ['fetchMaxWaitMs', -1], ['fetchMinBytes', -1], ['fetchMaxBytes', -1], ['partitionFetchMaxBytes', -1],
+  ]) {
+    assert.throws(() => new KafkaConsumer(client, { groupId: 'g', [option]: value }));
+  }
+  assert.throws(() => new KafkaConsumer(client, { groupId: 'g', groupInstanceId: '' }), /must not be empty/);
+  assert.throws(() => new KafkaConsumer(client, { groupId: 'g', rackId: '' }), /must not be empty/);
+  assert.throws(() => new KafkaConsumer(client, { groupId: 'g', groupRemoteAssignor: '' }), /must not be empty/);
+  assert.throws(() => new KafkaConsumer(client, { groupId: 'g', autoOffsetReset: 'smallest' }), /autoOffsetReset/);
+  assert.throws(() => new KafkaConsumer(client, { groupId: 'g', isolationLevel: 'serializable' }), /isolationLevel/);
+  assert.doesNotThrow(() => new KafkaConsumer(client, { groupId: 'g', groupInstanceId: 'instance' }));
+  assert.throws(() => new KafkaConsumer(client, { groupId: 'g', rackId: 'rack' }), /rackId requires groupProtocol consumer/);
+
+  const consumer = new KafkaConsumer(client, { groupId: 'g' });
+  assert.throws(() => consumer.subscribe([]), /at least one/);
+  assert.throws(() => consumer.subscribe(['orders', '']), /at least one/);
+  assert.throws(() => consumer.subscribePattern('orders'), /requires groupProtocol consumer/);
+  consumer.subscribe(['orders', 'orders']);
+  assert.deepEqual(consumer.assignment, []);
+  await assert.rejects(consumer.commit(), /Join a Kafka consumer group/);
+  await consumer.close();
+  await consumer.close();
+  assert.throws(() => consumer.subscribe(['orders']), KafkaTransportError);
+  assert.throws(() => consumer.poll(), KafkaTransportError);
+
+  const unconfigured = new KafkaConsumer(client, { groupId: 'g' });
+  await assert.rejects(unconfigured.poll(), /Subscribe to Kafka topics/);
+  await unconfigured.close();
+});
+
+test('classic rebalance listener can commit the previous assignment before it is revoked', async () => {
+  const { requests, client } = makeConsumer();
+  const events = [];
+  let consumer;
+  let initialRevocation = true;
+  consumer = new KafkaConsumer(client, {
+    groupId: 'group-a',
+    autoOffsetReset: 'earliest',
+    rebalanceListener: {
+      async onPartitionsRevoked(partitions) {
+        events.push(['revoked', partitions]);
+        if (initialRevocation) {
+          assert.deepEqual(consumer.assignment, [{ topic: 'orders', partition: 2 }]);
+        }
+        await consumer.commit();
+      },
+      onPartitionsAssigned(partitions) {
+        events.push(['assigned', partitions]);
+      },
+    },
+  });
+  consumer.currentCoordinator = broker;
+  consumer.currentAssignment = [{ topic: 'orders', partition: 2 }];
+  consumer.positions.set('orders\u00002', 8n);
+  consumer.memberId = 'member-a';
+  consumer.generationId = 3;
+  consumer.subscribe(['orders']);
+
+  await consumer.joinAndSync();
+
+  assert.deepEqual(events, [
+    ['revoked', [{ topic: 'orders', partition: 2 }]],
+    ['assigned', [
+      { topic: 'orders', partition: 0 },
+      { topic: 'orders', partition: 1 },
+    ]],
+  ]);
+  assert.ok(requests.some(({ apiKey }) => apiKey === 8));
+  initialRevocation = false;
+  await consumer.close();
+});
+
+test('consumer protocol listener reports incremental assignment changes and lost partitions', async () => {
+  const events = [];
+  let consumer;
+  consumer = new KafkaConsumer({ async fetchMetadata() { return metadata(3); } }, {
+    groupId: 'group-a',
+    groupProtocol: 'consumer',
+    rebalanceListener: {
+      onPartitionsRevoked(partitions) { events.push(['revoked', partitions]); },
+      onPartitionsAssigned(partitions) { events.push(['assigned', partitions]); },
+      async onPartitionsLost(partitions) {
+        events.push(['lost', partitions]);
+        await assert.rejects(consumer.commit(), /partitions that have been lost/u);
+      },
+    },
+  });
+  consumer.subscribe(['orders']);
+  consumer.currentAssignment = [
+    { topic: 'orders', partition: 0 },
+    { topic: 'orders', partition: 1 },
+  ];
+
+  await consumer.setConsumerGroupAssignment([{ topicId, partitions: [1, 2] }]);
+  assert.deepEqual(consumer.assignment, [
+    { topic: 'orders', partition: 1 },
+    { topic: 'orders', partition: 2 },
+  ]);
+  assert.deepEqual(events, [
+    ['revoked', [{ topic: 'orders', partition: 0 }]],
+    ['assigned', [{ topic: 'orders', partition: 2 }]],
+  ]);
+
+  await consumer.resetConsumerGroupMembership();
+  assert.deepEqual(events.at(-1), ['lost', [
+    { topic: 'orders', partition: 1 },
+    { topic: 'orders', partition: 2 },
+  ]]);
+  assert.deepEqual(consumer.assignment, []);
+  await consumer.close();
+});
+
+test('consumer joins a classic group, assigns ranges, resets offsets, fetches records, commits, and leaves', async () => {
+  const { consumer, requests } = makeConsumer();
+  consumer.subscribe(['orders', 'orders']);
+  const records = await consumer.poll();
+  assert.deepEqual(consumer.assignment, [
+    { topic: 'orders', partition: 0 },
+    { topic: 'orders', partition: 1 },
+  ]);
+  assert.deepEqual(records.map(({ topic, partition, offset, leaderEpoch, timestamp, key, value }) => ({
+    topic, partition, offset, leaderEpoch, timestamp, key: Buffer.from(key).toString(), value: Buffer.from(value).toString(),
+  })), [
+    { topic: 'orders', partition: 0, offset: 10n, leaderEpoch: 5, timestamp: 100n, key: 'key-0', value: 'value-0' },
+    { topic: 'orders', partition: 1, offset: 10n, leaderEpoch: 5, timestamp: 100n, key: 'key-1', value: 'value-1' },
+  ]);
+
+  const offsetFetch = requests.find(({ apiKey }) => apiKey === 9);
+  assert.ok(offsetFetch);
+  assert.deepEqual(decodeOffsetFetchRequest(offsetFetch.apiVersion, offsetFetch.body), {
+    groupId: 'group-a', topics: [
+      { name: 'orders', partitions: [0, 1] },
+    ], requireStable: false,
+  });
+  const listOffsets = requests.find(({ apiKey }) => apiKey === 2);
+  assert.ok(listOffsets);
+  assert.equal(decodeListOffsetsRequest(listOffsets.apiVersion, listOffsets.body).topics[0]?.partitions[0]?.timestamp, -2n);
+  const fetchRequest = requests.find(({ apiKey }) => apiKey === 1);
+  assert.ok(fetchRequest);
+  const decodedFetch = decodeFetchRequest(fetchRequest.apiVersion, fetchRequest.body);
+  assert.equal(decodedFetch.topics[0]?.partitions[0]?.fetchOffset, 10n);
+  assert.equal(decodedFetch.isolationLevel, 0);
+
+  await consumer.commit();
+  const commit = requests.find(({ apiKey }) => apiKey === 8);
+  assert.ok(commit);
+  const decodedCommit = decodeOffsetCommitRequest(commit.apiVersion, commit.body);
+  assert.equal(decodedCommit.groupId, 'group-a');
+  assert.equal(decodedCommit.generationId, 4);
+  assert.equal(decodedCommit.memberId, 'member-a');
+  assert.deepEqual(decodedCommit.topics[0]?.partitions.map(({ partitionIndex, committedOffset }) => ({
+    partitionIndex, committedOffset,
+  })), [
+    { partitionIndex: 0, committedOffset: 11n },
+    { partitionIndex: 1, committedOffset: 11n },
+  ]);
+
+  await consumer.close();
+  assert.deepEqual(consumer.assignment, []);
+  assert.equal(requests.some(({ apiKey }) => apiKey === 13), true);
+});
+
+test('classic static membership sends instance identity and survives close', async () => {
+  const { consumer, requests } = makeConsumer({ groupInstanceId: 'orders-reader-a' });
+  consumer.subscribe(['orders']);
+
+  await consumer.poll();
+  const join = requests.find(({ apiKey }) => apiKey === 11);
+  assert.ok(join);
+  assert.equal(join.apiVersion, 5);
+  assert.equal(decodeJoinGroupRequest(join.apiVersion, join.body).groupInstanceId, 'orders-reader-a');
+  const sync = requests.find(({ apiKey }) => apiKey === 14);
+  assert.ok(sync);
+  assert.equal(sync.apiVersion, 3);
+  assert.equal(decodeSyncGroupRequest(sync.apiVersion, sync.body).groupInstanceId, 'orders-reader-a');
+
+  await consumer.commit();
+  const commit = requests.find(({ apiKey }) => apiKey === 8);
+  assert.ok(commit);
+  assert.equal(decodeOffsetCommitRequest(commit.apiVersion, commit.body).groupInstanceId, 'orders-reader-a');
+
+  await consumer.sendHeartbeat();
+  const heartbeat = requests.find(({ apiKey }) => apiKey === 12);
+  assert.ok(heartbeat);
+  assert.ok(heartbeat.apiVersion >= 3);
+  assert.equal(decodeHeartbeatRequest(heartbeat.apiVersion, heartbeat.body).groupInstanceId, 'orders-reader-a');
+
+  await consumer.close();
+  assert.equal(requests.some(({ apiKey }) => apiKey === 13), false);
+  assert.deepEqual(consumer.assignment, []);
+});
+
+test('consumer retries JoinGroup after the broker requires its assigned member ID', async () => {
+  const { consumer, requests } = makeConsumer({ requireMemberId: true });
+  consumer.subscribe(['orders']);
+  const records = await consumer.poll();
+  assert.equal(records.length, 2);
+  const joins = requests.filter(({ apiKey }) => apiKey === 11);
+  assert.equal(joins.length, 2);
+  assert.equal(decodeJoinGroupRequest(joins[0].apiVersion, joins[0].body).memberId, '');
+  assert.equal(decodeJoinGroupRequest(joins[1].apiVersion, joins[1].body).memberId, 'member-a');
+  await consumer.close();
+});
+
+test('consumer retries JoinGroup after the group coordinator moves', async () => {
+  const { consumer, requests } = makeConsumer({ coordinatorErrors: 1 });
+  consumer.subscribe(['orders']);
+
+  const records = await consumer.poll();
+
+  assert.equal(records.length, 2);
+  assert.equal(requests.filter(({ apiKey }) => apiKey === 11).length, 2);
+  await consumer.close();
+});
+
+test('consumer leaves a subscription unassigned when metadata has no partitions', async () => {
+  const { consumer } = makeConsumer({ assignedPartitions: [], partitionCount: 0 });
+  consumer.subscribe(['orders']);
+
+  assert.deepEqual(await consumer.poll(), []);
+  assert.deepEqual(consumer.assignment, []);
+  await consumer.close();
+});
+
+test('consumer protocol stub covers assignment, poll, commit, and leave', async () => {
+  const requests = [];
+  const metadataValue = metadata(1);
+  const client = {
+    metadataSnapshot: metadataValue,
+    async connect() {},
+    async fetchMetadata() { return metadataValue; },
+    async requestBootstrapBroker(apiKey, versions, body) {
+      requests.push({ apiKey, versions, body, kind: 'bootstrap' });
+      assert.equal(apiKey, 10);
+      return { body: encodeFindCoordinatorResponseV0(broker, 0) };
+    },
+    async requestBrokerWithVersion(coordinator, apiKey, versions, bodyForVersion) {
+      const apiVersion = apiKey === 68 ? versions.maximum : apiKey === 9 ? 9 : apiKey === 2 ? 1 : apiKey === 1 ? 4 : 9;
+      const body = bodyForVersion(apiVersion);
+      requests.push({ apiKey, apiVersion, versions, body, kind: 'versioned' });
+      if (apiKey === 68) {
+        const heartbeat = decodeConsumerGroupHeartbeatRequest(apiVersion, body);
+        assert.equal(heartbeat.groupId, 'group-a');
+        const assignment = requests.filter(({ apiKey: requestKey }) => requestKey === 68).length === 1
+          ? { topicPartitions: [{ topicId, partitions: [0] }] }
+          : null;
+        return { apiVersion, response: { body: encodeConsumerGroupHeartbeatResponse(apiVersion, {
+          throttleTimeMs: 0,
+          errorCode: 0,
+          errorMessage: null,
+          memberId: heartbeat.memberId,
+          memberEpoch: heartbeat.memberEpoch < 0 ? -1 : 1,
+          heartbeatIntervalMs: 60_000,
+          assignment,
+        }) } };
+      }
+      if (apiKey === 9) {
+        assert.deepEqual(decodeOffsetFetchRequest(apiVersion, body).groups?.map(({ groupId }) => groupId), ['group-a']);
+        return { apiVersion, response: { body: encodeOffsetFetchResponse(apiVersion, [], 0, 0, [{
+          groupId: 'group-a',
+          errorCode: 0,
+          topics: [{ name: 'orders', partitions: [{
+            partitionIndex: 0, committedOffset: -1n, committedLeaderEpoch: -1, metadata: null, errorCode: 0,
+          }] }],
+        }]) } };
+      }
+      if (apiKey === 2) {
+        return { apiVersion, response: { body: encodeListOffsetsResponse(apiVersion, {
+          throttleTimeMs: 0,
+          topics: [{ name: 'orders', partitions: [{ partitionIndex: 0, errorCode: 0, timestamp: 0n, offset: 4n }] }],
+        }) } };
+      }
+      if (apiKey === 1) {
+        return { apiVersion, response: { body: encodeFetchResponse(apiVersion, [{
+          name: 'orders',
+          partitions: [{
+            partitionIndex: 0, errorCode: 0, highWatermark: 5n, lastStableOffset: 5n,
+            abortedTransactions: null,
+            records: encodeRecordBatch([{ key: 'k', value: 'v' }], 1024, {
+              partitionLeaderEpoch: 5, baseOffset: 4n, baseTimestamp: 1,
+            }),
+          }],
+        }]) } };
+      }
+      if (apiKey === 8) {
+        return { apiVersion, response: { body: encodeOffsetCommitResponse(apiVersion, [{
+          name: 'orders', partitions: [{ partitionIndex: 0, errorCode: 0 }],
+        }]) } };
+      }
+      throw new Error(`Unexpected broker API key ${apiKey}`);
+    },
+  };
+  const consumer = new KafkaConsumer(client, { groupId: 'group-a', groupProtocol: 'consumer', autoOffsetReset: 'earliest' });
+  consumer.subscribePattern('orders');
+  const records = await consumer.poll();
+  assert.deepEqual(consumer.assignment, [{ topic: 'orders', partition: 0 }]);
+  assert.equal(records.length, 1);
+  assert.equal(records[0]?.offset, 4n);
+  assert.equal(requests.filter(({ apiKey }) => apiKey === 68).length, 2);
+  const firstHeartbeat = requests.find(({ apiKey }) => apiKey === 68);
+  assert.ok(firstHeartbeat);
+  assert.equal(decodeConsumerGroupHeartbeatRequest(firstHeartbeat.apiVersion, firstHeartbeat.body).subscribedTopicRegex, 'orders');
+
+  await consumer.commit();
+  assert.ok(requests.some(({ apiKey }) => apiKey === 8));
+  await consumer.close();
+  const leaveHeartbeat = requests.filter(({ apiKey }) => apiKey === 68).at(-1);
+  assert.ok(leaveHeartbeat);
+  assert.equal(decodeConsumerGroupHeartbeatRequest(leaveHeartbeat.apiVersion, leaveHeartbeat.body).memberEpoch, -1);
+  assert.deepEqual(consumer.assignment, []);
+});
+
+test('consumer resolves topic ID assignments as metadata becomes available', async () => {
+  const assignedTopicId = 'AgICAgICAgICAgICAgICAg';
+  const laterTopicId = 'AwMDAwMDAwMDAwMDAwMDAw';
+  const metadataValue = metadata(3);
+  let heartbeatCount = 0;
+  const client = {
+    metadataSnapshot: metadataValue,
+    async connect() {},
+    async fetchMetadata() { return metadataValue; },
+    async requestBootstrapBroker(apiKey) {
+      assert.equal(apiKey, 10);
+      return { body: encodeFindCoordinatorResponseV0(broker, 0) };
+    },
+    async requestBrokerWithVersion(coordinator, apiKey, versions, bodyForVersion) {
+      assert.equal(apiKey, 68);
+      const apiVersion = versions.maximum;
+      const request = decodeConsumerGroupHeartbeatRequest(apiVersion, bodyForVersion(apiVersion));
+      const assignment = request.memberEpoch < 0
+        ? null
+        : heartbeatCount === 0
+          ? { topicPartitions: [
+            { topicId: assignedTopicId, partitions: [0, 1] },
+            { topicId: laterTopicId, partitions: [2] },
+          ] }
+          : null;
+      heartbeatCount += 1;
+      return {
+        apiVersion,
+        response: { body: encodeConsumerGroupHeartbeatResponse(apiVersion, {
+          throttleTimeMs: 0,
+          errorCode: 0,
+          errorMessage: null,
+          memberId: request.memberId,
+          memberEpoch: request.memberEpoch < 0 ? -1 : 1,
+          heartbeatIntervalMs: 60_000,
+          assignment,
+        }) },
+      };
+    },
+  };
+  const consumer = new KafkaConsumer(client, { groupId: 'topic-id-assignment', groupProtocol: 'consumer' });
+  consumer.subscribePattern('orders');
+  assert.deepEqual(await consumer.poll(), []);
+  assert.deepEqual(consumer.assignment, []);
+  assert.equal(consumer.unresolvedConsumerGroupAssignment.length, 2);
+
+  metadataValue.topics[0].topicId = assignedTopicId;
+  await consumer.refreshConsumerGroupAssignment();
+  assert.deepEqual(consumer.assignment, [
+    { topic: 'orders', partition: 0 },
+    { topic: 'orders', partition: 1 },
+  ]);
+  assert.equal(consumer.unresolvedConsumerGroupAssignment.length, 1);
+
+  metadataValue.topics.push({
+    errorCode: 0,
+    name: 'payments',
+    topicId: laterTopicId,
+    partitions: [{
+      errorCode: 0,
+      partitionIndex: 2,
+      leaderId: broker.nodeId,
+      leaderEpoch: 5,
+      replicas: [broker.nodeId],
+      inSyncReplicas: [broker.nodeId],
+    }],
+  });
+  await consumer.refreshConsumerGroupAssignment();
+  assert.deepEqual(consumer.assignment, [
+    { topic: 'orders', partition: 0 },
+    { topic: 'orders', partition: 1 },
+    { topic: 'payments', partition: 2 },
+  ]);
+  assert.equal(consumer.unresolvedConsumerGroupAssignment.length, 0);
+  await consumer.close();
+});
+
+test('consumer rejects unsupported subscription patterns and can poll after a bad pattern', async () => {
+  const { consumer } = makeConsumer();
+  consumer.subscribe(['orders']);
+  assert.throws(() => consumer.subscribePattern('['), KafkaProtocolError);
+  await consumer.poll();
+  await consumer.close();
+
+  const patternConsumer = new KafkaConsumer({ async connect() {} }, {
+    groupId: 'invalid-pattern',
+    groupProtocol: 'consumer',
+  });
+  assert.throws(() => patternConsumer.subscribePattern('['), /valid RE2 expression/u);
+  await patternConsumer.close();
+
+  const noSubscription = new KafkaConsumer({ async connect() {} }, { groupId: 'g' });
+  await assert.rejects(noSubscription.poll(), /Subscribe to Kafka topics/);
+  await noSubscription.close();
+});
+
+test('classic consumer heartbeats handle membership, coordinator, and broker errors', async () => {
+  const requests = [];
+  const consumer = new KafkaConsumer({
+    async requestBroker(coordinator, apiKey, versions, body) {
+      requests.push({ coordinator, apiKey, versions, body });
+      return { body: encodeHeartbeatResponse(0, { throttleTimeMs: 0, errorCode: 0 }) };
+    },
+  }, { groupId: 'group-a' });
+  await consumer.sendHeartbeat();
+  assert.equal(requests.length, 0);
+
+  consumer.currentCoordinator = broker;
+  consumer.memberId = 'member-a';
+  consumer.generationId = 4;
+  await consumer.sendHeartbeat();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.apiKey, 12);
+  assert.deepEqual(requests[0]?.versions, { minimum: 0, maximum: 0 });
+  assert.deepEqual(decodeHeartbeatRequest(0, requests[0].body), {
+    groupId: 'group-a', generationId: 4, memberId: 'member-a',
+  });
+  assert.equal(consumer.heartbeatError, undefined);
+
+  for (const errorCode of [27, 22, 25, 14, 15, 16, 5]) {
+    const responseConsumer = new KafkaConsumer({
+      async requestBroker() {
+        return { body: encodeHeartbeatResponse(0, { throttleTimeMs: 0, errorCode }) };
+      },
+    }, { groupId: 'group-a' });
+    responseConsumer.currentCoordinator = broker;
+    responseConsumer.memberId = 'member-a';
+    responseConsumer.generationId = 4;
+    await responseConsumer.sendHeartbeat();
+    if (errorCode === 27) {
+      assert.equal(responseConsumer.needsRejoin, true);
+      assert.equal(responseConsumer.memberId, 'member-a');
+    } else if (errorCode === 22 || errorCode === 25) {
+      assert.equal(responseConsumer.currentCoordinator, broker);
+      assert.equal(responseConsumer.memberId, '');
+      assert.equal(responseConsumer.generationId, -1);
+      assert.equal(responseConsumer.needsRejoin, true);
+    } else if ([14, 15, 16].includes(errorCode)) {
+      assert.equal(responseConsumer.currentCoordinator, undefined);
+      assert.equal(responseConsumer.needsRejoin, true);
+    } else {
+      assert.ok(responseConsumer.heartbeatError instanceof KafkaBrokerError);
+      assert.equal(responseConsumer.heartbeatError.errorCode, 5);
+    }
+  }
+
+  const failedTransport = new Error('socket closed');
+  for (const cause of [failedTransport, 'closed']) {
+    const failed = new KafkaConsumer({
+      async requestBroker() { throw cause; },
+    }, { groupId: 'group-a' });
+    failed.currentCoordinator = broker;
+    failed.memberId = 'member-a';
+    failed.generationId = 4;
+    await failed.sendHeartbeat();
+    if (cause instanceof Error) {
+      assert.equal(failed.heartbeatError, cause);
+    } else {
+      assert.ok(failed.heartbeatError instanceof KafkaTransportError);
+    }
+    assert.equal(failed.needsRejoin, true);
+  }
+});
+
+test('consumer heartbeat synchronization retries coordinator and membership errors', async () => {
+  const makeGroupConsumer = () => {
+    const consumer = new KafkaConsumer({
+      async fetchMetadata() { return metadata(1); },
+    }, { groupId: 'group-a', groupProtocol: 'consumer' });
+    consumer.subscribe(['orders']);
+    consumer.currentCoordinator = broker;
+    return consumer;
+  };
+  const success = {
+    errorCode: 0,
+    errorMessage: null,
+    memberId: 'member-a',
+    memberEpoch: 1,
+    heartbeatIntervalMs: 60_000,
+    assignment: null,
+  };
+
+  for (const recoverableCode of [14, 15, 16, 25, 69, 110, 113]) {
+    const consumer = makeGroupConsumer();
+    let attempts = 0;
+    consumer.requestConsumerGroupHeartbeat = async () => {
+      attempts += 1;
+      return attempts === 1 ? { ...success, errorCode: recoverableCode } : success;
+    };
+    await consumer.runConsumerGroupHeartbeats();
+    assert.equal(attempts, 2);
+    assert.equal(consumer.memberId, 'member-a');
+    assert.equal(consumer.memberEpoch, 1);
+    assert.equal(consumer.needsRejoin, false);
+    consumer.stopHeartbeats();
+  }
+
+  const reset = makeGroupConsumer();
+  reset.memberEpoch = 9;
+  reset.consumerGroupAssignment = [{ topicId, partitions: [0] }];
+  reset.currentAssignment = [{ topic: 'orders', partition: 0 }];
+  reset.positions.set('orders\u00000', 8n);
+  let resetAttempts = 0;
+  reset.requestConsumerGroupHeartbeat = async () => {
+    resetAttempts += 1;
+    return resetAttempts === 1 ? { ...success, errorCode: 25 } : success;
+  };
+  await reset.runConsumerGroupHeartbeats();
+  assert.equal(reset.memberEpoch, 1);
+  assert.deepEqual(reset.consumerGroupAssignment, []);
+  assert.deepEqual(reset.currentAssignment, []);
+  assert.equal(reset.positions.has('orders\u00000'), false);
+  reset.stopHeartbeats();
+
+  const assigned = makeGroupConsumer();
+  let assignmentAttempts = 0;
+  assigned.requestConsumerGroupHeartbeat = async () => {
+    assignmentAttempts += 1;
+    return assignmentAttempts === 1
+      ? { ...success, assignment: { topicPartitions: [{ topicId, partitions: [0] }] } }
+      : success;
+  };
+  await assigned.runConsumerGroupHeartbeats();
+  assert.equal(assignmentAttempts, 2);
+  assert.deepEqual(assigned.currentAssignment, [{ topic: 'orders', partition: 0 }]);
+  assigned.stopHeartbeats();
+
+  const unresolved = makeGroupConsumer();
+  unresolved.unresolvedConsumerGroupAssignment = [{ topicId, partitions: [0] }];
+  unresolved.requestConsumerGroupHeartbeat = async () => success;
+  await unresolved.runConsumerGroupHeartbeats();
+  assert.deepEqual(unresolved.currentAssignment, [{ topic: 'orders', partition: 0 }]);
+  unresolved.stopHeartbeats();
+});
+
+test('consumer heartbeat synchronization reports invalid, exhausted, and failed exchanges', async () => {
+  const makeGroupConsumer = () => {
+    const consumer = new KafkaConsumer({
+      async fetchMetadata() { return metadata(1); },
+    }, { groupId: 'group-a', groupProtocol: 'consumer' });
+    consumer.subscribe(['orders']);
+    consumer.currentCoordinator = broker;
+    return consumer;
+  };
+  const success = {
+    errorCode: 0,
+    errorMessage: null,
+    memberId: 'member-a',
+    memberEpoch: 1,
+    heartbeatIntervalMs: 60_000,
+    assignment: null,
+  };
+
+  for (const invalidResponse of [
+    { ...success, memberId: null },
+    { ...success, memberEpoch: -1 },
+    { ...success, heartbeatIntervalMs: 0 },
+  ]) {
+    const consumer = makeGroupConsumer();
+    consumer.requestConsumerGroupHeartbeat = async () => invalidResponse;
+    await assert.rejects(consumer.runConsumerGroupHeartbeats(), KafkaProtocolError);
+  }
+
+  const exhausted = makeGroupConsumer();
+  let exhaustedAttempts = 0;
+  exhausted.requestConsumerGroupHeartbeat = async () => {
+    exhaustedAttempts += 1;
+    return { ...success, errorCode: 113 };
+  };
+  await assert.rejects(exhausted.runConsumerGroupHeartbeats(), /error code 113/);
+  assert.equal(exhaustedAttempts, 5);
+
+  const rejected = makeGroupConsumer();
+  rejected.requestConsumerGroupHeartbeat = async () => ({ ...success, errorCode: 5, errorMessage: null });
+  await assert.rejects(rejected.runConsumerGroupHeartbeats(), KafkaBrokerError);
+
+  const requestFailure = makeGroupConsumer();
+  const requestError = new Error('request failed');
+  requestFailure.requestConsumerGroupHeartbeat = async () => { throw requestError; };
+  await assert.rejects(requestFailure.runConsumerGroupHeartbeats(), requestError);
+  assert.equal(requestFailure.currentCoordinator, undefined);
+
+  const heartbeatFailure = new KafkaConsumer({ async connect() {} }, { groupId: 'group-a' });
+  heartbeatFailure.sendHeartbeat = async () => { throw 'bad heartbeat'; };
+  await heartbeatFailure.runHeartbeatNow();
+  assert.ok(heartbeatFailure.heartbeatError instanceof KafkaTransportError);
+  assert.equal(heartbeatFailure.needsRejoin, true);
+  await assert.rejects(heartbeatFailure.synchronizeConsumerGroup(), KafkaTransportError);
+  assert.equal(heartbeatFailure.heartbeatError, undefined);
+});
+
+test('consumer loads committed positions across topic ID, retry, assignment, and coordinator errors', async () => {
+  const responseTopic = (apiVersion, {
+    responseTopicId = topicId,
+    partitionError = 0,
+    committedOffset = 7n,
+  } = {}) => ({
+    ...(apiVersion >= 10 ? { topicId: responseTopicId } : { name: 'orders' }),
+    partitions: [{
+      partitionIndex: 0,
+      committedOffset,
+      committedLeaderEpoch: 4,
+      metadata: null,
+      errorCode: partitionError,
+    }],
+  });
+
+  const idle = makePositionLoader({ responses: [] });
+  idle.consumer.currentCoordinator = undefined;
+  await idle.consumer.loadPositions();
+  idle.consumer.currentCoordinator = broker;
+  idle.consumer.currentAssignment = [];
+  await idle.consumer.loadPositions();
+  assert.equal(idle.requests.length, 0);
+
+  const metadataWithoutIds = metadata(1);
+  metadataWithoutIds.topics[0].topicId = undefined;
+  const changedDuringMetadata = makePositionLoader({
+    responses: [],
+    metadataValue: metadataWithoutIds,
+    onMetadataFetch: (consumer) => { consumer.assignmentRevision += 1; },
+  });
+  await changedDuringMetadata.consumer.loadPositions();
+  assert.equal(changedDuringMetadata.metadataFetchCount(), 1);
+  assert.equal(changedDuringMetadata.requests.length, 0);
+
+  const changedDuringFetch = makePositionLoader({
+    responses: [offsetFetchGroupResponse([responseTopic(10)])],
+    onOffsetFetch: (consumer) => { consumer.assignmentRevision += 1; },
+  });
+  await changedDuringFetch.consumer.loadPositions();
+  assert.equal(changedDuringFetch.consumer.positions.size, 0);
+
+  const nameOnlyMetadata = metadata(1);
+  nameOnlyMetadata.topics[0].topicId = undefined;
+  const nameOnly = makePositionLoader({
+    metadataValue: nameOnlyMetadata,
+    responses: [encodeOffsetFetchResponse(9, [], 0, 0, [{
+      groupId: 'group-a',
+      errorCode: 0,
+      topics: [{
+        name: 'orders',
+        partitions: [{
+          partitionIndex: 0,
+          committedOffset: 6n,
+          committedLeaderEpoch: 3,
+          metadata: null,
+          errorCode: 0,
+        }],
+      }],
+    }])],
+  });
+  await nameOnly.consumer.loadPositions();
+  assert.equal(nameOnly.requests[0]?.apiVersion, 9);
+  assert.equal(nameOnly.consumer.positions.get('orders\u00000'), 6n);
+  assert.equal(nameOnly.consumer.positionLeaderEpochs.get('orders\u00000'), 3);
+
+  const unknownTopicRetry = makePositionLoader({
+    responses: [
+      offsetFetchGroupResponse([responseTopic(10, { partitionError: 100 })]),
+      offsetFetchGroupResponse([responseTopic(10, { committedOffset: 12n })]),
+    ],
+  });
+  await unknownTopicRetry.consumer.loadPositions();
+  assert.equal(unknownTopicRetry.offsetFetchCount(), 2);
+  assert.equal(unknownTopicRetry.metadataFetchCount(), 1);
+  assert.equal(unknownTopicRetry.consumer.positions.get('orders\u00000'), 12n);
+
+  const missingGroup = makePositionLoader({ responses: [offsetFetchGroupResponse([], 0, 'other-group')] });
+  await assert.rejects(missingGroup.consumer.loadPositions(), /omitted group group-a/u);
+
+  const unknownResponseTopic = makePositionLoader({
+    responses: [offsetFetchGroupResponse([responseTopic(10, { responseTopicId: 'AwMDAwMDAwMDAwMDAwMDAw' })])],
+  });
+  await assert.rejects(unknownResponseTopic.consumer.loadPositions(), /unknown topic ID/u);
+
+  const partitionError = makePositionLoader({
+    responses: [offsetFetchGroupResponse([responseTopic(10, { partitionError: 3 })])],
+  });
+  await assert.rejects(partitionError.consumer.loadPositions(), KafkaBrokerError);
+  assert.equal(partitionError.consumer.currentCoordinator, broker);
+
+  for (const errorCode of [14, 15, 16, 22, 25, 27, 5]) {
+    const failed = makePositionLoader({ responses: [offsetFetchGroupResponse([], errorCode)] });
+    failed.consumer.memberId = 'member-a';
+    failed.consumer.generationId = 4;
+    failed.consumer.needsRejoin = false;
+    await assert.rejects(failed.consumer.loadPositions(), KafkaBrokerError);
+    assert.equal(failed.consumer.needsRejoin, errorCode !== 5);
+    if ([14, 15, 16].includes(errorCode)) {
+      assert.equal(failed.consumer.currentCoordinator, undefined);
+    } else if ([22, 25].includes(errorCode)) {
+      assert.equal(failed.consumer.memberId, '');
+      assert.equal(failed.consumer.generationId, -1);
+    } else {
+      assert.equal(failed.consumer.currentCoordinator, broker);
+    }
+  }
+
+  for (const errorCode of [14, 15, 16, 25, 69, 110, 113, 5]) {
+    const failed = makePositionLoader({
+      groupProtocol: 'consumer',
+      responses: [offsetFetchGroupResponse([], errorCode)],
+    });
+    failed.consumer.memberEpoch = 3;
+    failed.consumer.consumerGroupAssignment = [{ topicId, partitions: [0] }];
+    failed.consumer.needsRejoin = false;
+    await assert.rejects(failed.consumer.loadPositions(), KafkaBrokerError);
+    assert.equal(failed.consumer.needsRejoin, errorCode !== 5);
+    if ([14, 15, 16].includes(errorCode)) {
+      assert.equal(failed.consumer.currentCoordinator, undefined);
+    } else if ([25, 69, 110].includes(errorCode)) {
+      assert.equal(failed.consumer.memberEpoch, 0);
+      assert.deepEqual(failed.consumer.consumerGroupAssignment, []);
+    } else {
+      assert.equal(failed.consumer.currentCoordinator, broker);
+    }
+  }
+});
+
+test('consumer fetch applies diverging epochs and filters aborted transactional batches', async () => {
+  let phase = 0;
+  const abortedBatch = encodeRecordBatch([{ key: 'aborted', value: 'ignored' }], 4096, {
+    partitionLeaderEpoch: 3,
+    baseOffset: 0n,
+    baseTimestamp: 1,
+    producerId: 9n,
+    producerEpoch: 0,
+    baseSequence: 0,
+    isTransactional: true,
+  });
+  const visibleBatch = encodeRecordBatch([{ key: 'visible', value: 'kept' }], 4096, {
+    partitionLeaderEpoch: 3,
+    baseOffset: 1n,
+    baseTimestamp: 2,
+  });
+  const markerKey = new Uint8Array([0, 0, 0, 0]);
+  const commitMarker = encodeRecordBatch([{ key: markerKey, value: new Uint8Array([0]) }], 4096, {
+    partitionLeaderEpoch: 3,
+    baseOffset: 2n,
+    baseTimestamp: 3,
+    producerId: 9n,
+    producerEpoch: 0,
+    isTransactional: true,
+    isControlBatch: true,
+  });
+  const { consumer } = makeAssignedConsumer({
+    isolationLevel: 'read_committed',
+    fetchResponse: () => {
+      phase += 1;
+      if (phase === 1) {
+        return encodeFetchResponse(16, [{ topicId, partitions: [{
+          partitionIndex: 0, errorCode: 0, highWatermark: 1n, lastStableOffset: 1n,
+          abortedTransactions: null, records: null, divergingEpoch: { epoch: 3, endOffset: 0n },
+        }] }]);
+      }
+      if (phase === 2) {
+        return encodeFetchResponse(16, [{ topicId, partitions: [{
+          partitionIndex: 0, errorCode: 0, highWatermark: 2n, lastStableOffset: 2n,
+          abortedTransactions: [{ producerId: 9n, firstOffset: 0n }],
+          records: Buffer.concat([abortedBatch, visibleBatch]),
+        }] }]);
+      }
+      return encodeFetchResponse(16, [{ topicId, partitions: [{
+        partitionIndex: 0, errorCode: 0, highWatermark: 3n, lastStableOffset: 3n,
+        abortedTransactions: [], records: commitMarker,
+      }] }]);
+    },
+  });
+
+  assert.deepEqual(await consumer.fetchAssignedPartitionsWithCurrentMetadata(), []);
+  assert.equal(consumer.positions.get('orders\u00000'), 0n);
+  assert.equal(consumer.positionLeaderEpochs.get('orders\u00000'), 3);
+  const visible = await consumer.fetchAssignedPartitionsWithCurrentMetadata();
+  assert.deepEqual(visible.map(({ offset, key }) => ({ offset, key: Buffer.from(key).toString() })), [
+    { offset: 1n, key: 'visible' },
+  ]);
+  assert.equal(consumer.positions.get('orders\u00000'), 2n);
+  assert.equal(consumer.abortedProducerOffsets.get('orders\u00000')?.get(9n), 0n);
+
+  assert.deepEqual(await consumer.fetchAssignedPartitionsWithCurrentMetadata(), []);
+  assert.equal(consumer.positions.get('orders\u00000'), 3n);
+  assert.equal(consumer.abortedProducerOffsets.has('orders\u00000'), false);
+});
+
+test('consumer retains aborted transaction markers beyond the fetched records', async () => {
+  const records = encodeRecordBatch([{ key: 'visible', value: 'kept' }], 4096, {
+    partitionLeaderEpoch: 5,
+    baseOffset: 0n,
+    baseTimestamp: 1,
+  });
+  const { consumer } = makeAssignedConsumer({
+    isolationLevel: 'read_committed',
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0,
+      errorCode: 0,
+      highWatermark: 1n,
+      lastStableOffset: 1n,
+      abortedTransactions: [{ producerId: 42n, firstOffset: 2n }],
+      records,
+    }] }]),
+  });
+
+  const fetched = await consumer.fetchAssignedPartitionsWithCurrentMetadata();
+  assert.equal(fetched.length, 1);
+  assert.equal(Buffer.from(fetched[0].key).toString(), 'visible');
+  assert.equal(consumer.abortedProducerOffsets.get('orders\u00000')?.get(42n), 2n);
+});
+
+test('consumer clears all group assignment state when the target assignment is empty', async () => {
+  const { consumer } = makeAssignedConsumer();
+  consumer.consumerGroupAssignment = [{ topicId, partitions: [0] }];
+  consumer.unresolvedConsumerGroupAssignment = [{ topicId: 'AgICAgICAgICAgICAgICAg', partitions: [1] }];
+  consumer.positions.set('orders\u00000', 12n);
+  consumer.abortedProducerOffsets.set('orders\u00000', new Map([[42n, 10n]]));
+
+  await consumer.setConsumerGroupAssignment([]);
+
+  assert.deepEqual(consumer.assignment, []);
+  assert.deepEqual(consumer.consumerGroupAssignment, []);
+  assert.deepEqual(consumer.unresolvedConsumerGroupAssignment, []);
+  assert.equal(consumer.positions.has('orders\u00000'), false);
+  assert.equal(consumer.abortedProducerOffsets.has('orders\u00000'), false);
+});
+
+test('consumer poll consumes a heartbeat failure before trying to rejoin', async () => {
+  const consumer = new KafkaConsumer({ async connect() {} }, { groupId: 'heartbeat-failure' });
+  consumer.subscribe(['orders']);
+  consumer.heartbeatTask = Promise.resolve();
+  const failure = new KafkaBrokerError(5, 'Kafka consumer heartbeat failed');
+  consumer.heartbeatError = failure;
+
+  await assert.rejects(consumer.poll(), (error) => error === failure);
+  assert.equal(consumer.heartbeatError, undefined);
+  await consumer.close();
+});
+
+test('consumer validates fetch metadata and discards responses after assignment changes', async () => {
+  const empty = makeAssignedConsumer();
+  empty.consumer.currentAssignment = [];
+  assert.deepEqual(await empty.consumer.fetchAssignedPartitionsWithCurrentMetadata(), []);
+
+  const unavailable = makeAssignedConsumer();
+  unavailable.client.metadataSnapshot = undefined;
+  await assert.rejects(unavailable.consumer.fetchAssignedPartitionsWithCurrentMetadata(), KafkaTransportError);
+
+  const noPosition = makeAssignedConsumer();
+  noPosition.consumer.positions.clear();
+  await assert.rejects(noPosition.consumer.fetchAssignedPartitionsWithCurrentMetadata(), /has no position/u);
+
+  const noLeaderMetadata = metadata(1);
+  noLeaderMetadata.topics[0].partitions[0].leaderId = -1;
+  const noLeader = makeAssignedConsumer({ metadataValue: noLeaderMetadata });
+  await assert.rejects(noLeader.consumer.fetchAssignedPartitionsWithCurrentMetadata(),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+
+  const missingLeaderMetadata = metadata(1);
+  missingLeaderMetadata.topics[0].partitions[0].leaderId = 9;
+  const missingLeader = makeAssignedConsumer({ metadataValue: missingLeaderMetadata });
+  await assert.rejects(missingLeader.consumer.fetchAssignedPartitionsWithCurrentMetadata(), /no address for leader 9/u);
+
+  const omitted = makeAssignedConsumer({ fetchResponse: () => encodeFetchResponse(16, []) });
+  await assert.rejects(omitted.consumer.fetchAssignedPartitionsWithCurrentMetadata(), /Fetch response omitted/u);
+
+  const stale = makeAssignedConsumer({
+    fetchResponse: () => encodeFetchResponse(16, [{
+      topicId,
+      partitions: [{
+        partitionIndex: 0,
+        errorCode: 0,
+        highWatermark: 1n,
+        lastStableOffset: 1n,
+        abortedTransactions: null,
+        records: null,
+        divergingEpoch: { epoch: 6, endOffset: 1n },
+      }],
+    }]),
+  });
+  const originalRequest = stale.client.requestBrokerWithVersion;
+  stale.client.requestBrokerWithVersion = async (...args) => {
+    const result = await originalRequest(...args);
+    stale.consumer.assignmentRevision += 1;
+    return result;
+  };
+  assert.deepEqual(await stale.consumer.fetchAssignedPartitionsWithCurrentMetadata(), []);
+  assert.equal(stale.consumer.positions.get('orders\u00000'), 0n);
+  assert.equal(stale.consumer.positionLeaderEpochs.get('orders\u00000'), undefined);
+
+  const partitionError = makeAssignedConsumer({
+    fetchResponse: () => encodeFetchResponse(16, [{
+      topicId,
+      partitions: [{
+        partitionIndex: 0,
+        errorCode: 6,
+        highWatermark: 0n,
+        lastStableOffset: 0n,
+        abortedTransactions: null,
+        records: null,
+      }],
+    }]),
+  });
+  await assert.rejects(partitionError.consumer.fetchAssignedPartitionsWithCurrentMetadata(),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 6);
+});
+
+test('consumer fetch resets out-of-range offsets and refreshes metadata after leader errors', async () => {
+  const reset = makeAssignedConsumer({
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0, errorCode: 1, highWatermark: 0n, lastStableOffset: 0n,
+      abortedTransactions: null, records: null,
+    }] }]),
+    resetOffset: -1n,
+  });
+  assert.deepEqual(await reset.consumer.fetchAssignedPartitionsWithCurrentMetadata(), []);
+  assert.equal(reset.consumer.positions.get('orders\u00000'), 0n);
+  assert.equal(reset.consumer.positionLeaderEpochs.get('orders\u00000'), -1);
+  assert.deepEqual(reset.requests.map(({ apiKey }) => apiKey), [1, 2]);
+
+  let fetchCount = 0;
+  const recovered = makeAssignedConsumer({
+    fetchResponse: () => {
+      fetchCount += 1;
+      return fetchCount === 1
+        ? encodeFetchResponse(16, [], { throttleTimeMs: 0, errorCode: 5 })
+        : encodeFetchResponse(16, [{ topicId, partitions: [{
+          partitionIndex: 0, errorCode: 0, highWatermark: 0n, lastStableOffset: 0n,
+          abortedTransactions: null, records: null,
+        }] }]);
+    },
+  });
+  assert.deepEqual(await recovered.consumer.fetchAssignedPartitions(), []);
+  assert.equal(recovered.metadataFetchCount(), 1);
+  assert.equal(fetchCount, 2);
+
+  let unknownTopicFetchCount = 0;
+  const unknownTopic = makeAssignedConsumer({
+    fetchResponse: () => {
+      unknownTopicFetchCount += 1;
+      return unknownTopicFetchCount === 1
+        ? encodeFetchResponse(16, [], { throttleTimeMs: 0, errorCode: 100 })
+        : encodeFetchResponse(16, [{ topicId, partitions: [{
+          partitionIndex: 0, errorCode: 0, highWatermark: 0n, lastStableOffset: 0n,
+          abortedTransactions: null, records: null,
+        }] }]);
+    },
+  });
+  assert.deepEqual(await unknownTopic.consumer.fetchAssignedPartitions(), []);
+  assert.equal(unknownTopic.metadataFetchCount(), 1);
+  assert.equal(unknownTopicFetchCount, 2);
+
+  const networkRetry = makeAssignedConsumer({
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0, errorCode: 0, highWatermark: 0n, lastStableOffset: 0n,
+      abortedTransactions: null, records: null,
+    }] }]),
+  });
+  const originalRequest = networkRetry.client.requestBrokerWithVersion;
+  let networkFailure = true;
+  networkRetry.client.requestBrokerWithVersion = async (...args) => {
+    if (args[1] === 1 && networkFailure) {
+      networkFailure = false;
+      throw new KafkaTransportError('temporary Fetch network failure');
+    }
+    return originalRequest(...args);
+  };
+  assert.deepEqual(await networkRetry.consumer.fetchAssignedPartitions(), []);
+  assert.equal(networkRetry.metadataFetchCount(), 1);
+  assert.equal(networkFailure, false);
+
+  const noLeaderMetadata = metadata(1);
+  noLeaderMetadata.topics[0].partitions[0].leaderId = -1;
+  const noLeader = makeAssignedConsumer({ metadataValue: noLeaderMetadata });
+  await assert.rejects(noLeader.consumer.fetchResetPositions([{ topic: 'orders', partition: 0 }]),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+
+  const missingLeaderAddress = metadata(1);
+  missingLeaderAddress.topics[0].partitions[0].leaderId = 9;
+  const missingAddress = makeAssignedConsumer({ metadataValue: missingLeaderAddress });
+  await assert.rejects(missingAddress.consumer.fetchResetPositions([{ topic: 'orders', partition: 0 }]),
+    /no address for leader 9/u);
+});
+
+test('consumer skips records returned before its requested fetch offset', async () => {
+  const { consumer, requests } = makeAssignedConsumer({
+    fetchResponse: () => encodeFetchResponse(16, [{
+      topicId,
+      partitions: [{
+        partitionIndex: 0,
+        errorCode: 0,
+        highWatermark: 5n,
+        lastStableOffset: 5n,
+        abortedTransactions: null,
+        records: encodeRecordBatch([{ key: 'old', value: 'before-position' }], 1024, {
+          partitionLeaderEpoch: 5,
+          baseOffset: 4n,
+          baseTimestamp: 1,
+        }),
+      }],
+    }]),
+  });
+  consumer.positions.set('orders\u00000', 5n);
+
+  assert.deepEqual(await consumer.fetchAssignedPartitionsWithCurrentMetadata(), []);
+  const fetchRequest = requests.find(({ apiKey }) => apiKey === 1);
+  assert.ok(fetchRequest);
+  assert.equal(decodeFetchRequest(fetchRequest.apiVersion, fetchRequest.body).topics[0]?.partitions[0]?.fetchOffset, 5n);
+});
+
+test('consumer surfaces group join, sync, commit, and leave protocol errors', async () => {
+  const makeJoinConsumer = ({ joinResponse, syncResponse } = {}) => {
+    const client = {
+      async requestBootstrapBroker() {
+        return { body: encodeFindCoordinatorResponseV0(broker, 0) };
+      },
+      async fetchMetadata() { return metadata(1); },
+      async requestBroker(_coordinator, apiKey) {
+        if (apiKey === 11) {
+          return { body: joinResponse ?? encodeJoinGroupResponseV1({
+            errorCode: 0,
+            generationId: 4,
+            protocolName: 'range',
+            leader: 'member-a',
+            memberId: 'member-a',
+            members: [{ memberId: 'member-a', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+          }) };
+        }
+        assert.equal(apiKey, 14);
+        return { body: syncResponse ?? encodeSyncGroupResponseV0(0, new Uint8Array()) };
+      },
+      async requestBrokerWithVersion(_coordinator, apiKey, versions, bodyForVersion) {
+        const apiVersion = versions.maximum;
+        bodyForVersion(apiVersion);
+        if (apiKey === 11) {
+          const legacyResponse = joinResponse ?? encodeJoinGroupResponseV1({
+            errorCode: 0,
+            generationId: 4,
+            protocolName: 'range',
+            leader: 'member-a',
+            memberId: 'member-a',
+            members: [{ memberId: 'member-a', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+          });
+          return {
+            apiVersion,
+            response: { body: encodeJoinGroupResponse(apiVersion, decodeJoinGroupResponse(1, legacyResponse)) },
+          };
+        }
+        assert.equal(apiKey, 14);
+        return { apiVersion: 0, response: { body: syncResponse ?? encodeSyncGroupResponseV0(0, new Uint8Array()) } };
+      },
+    };
+    const consumer = new KafkaConsumer(client, {
+      groupId: 'group-a',
+      sessionTimeoutMs: 100,
+      heartbeatIntervalMs: 10,
+    });
+    consumer.subscribe(['orders']);
+    return consumer;
+  };
+
+  const failedJoin = makeJoinConsumer({ joinResponse: encodeJoinGroupResponseV1({
+    errorCode: 14,
+    generationId: -1,
+    protocolName: null,
+    leader: '',
+    memberId: '',
+    members: [],
+  }) });
+  await assert.rejects(failedJoin.joinAndSync(), (error) => error instanceof KafkaBrokerError && error.errorCode === 14);
+
+  const unsupportedProtocol = makeJoinConsumer({ joinResponse: encodeJoinGroupResponseV1({
+    errorCode: 0,
+    generationId: 4,
+    protocolName: 'cooperative-sticky',
+    leader: 'member-a',
+    memberId: 'member-a',
+    members: [],
+  }) });
+  await assert.rejects(unsupportedProtocol.joinAndSync(), /selected unsupported consumer protocol/u);
+
+  const failedSync = makeJoinConsumer({ syncResponse: encodeSyncGroupResponseV0(5, new Uint8Array()) });
+  await assert.rejects(failedSync.joinAndSync(), (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+
+  const commitClient = {
+    metadataSnapshot: metadata(1),
+    async requestBrokerWithVersion(_coordinator, _apiKey, _versions, bodyForVersion) {
+      bodyForVersion(10);
+      return { apiVersion: 10, response: { body: encodeOffsetCommitResponse(10, [{
+        topicId: 'AwMDAwMDAwMDAwMDAwMDAw',
+        partitions: [{ partitionIndex: 0, errorCode: 0 }],
+      }]) } };
+    },
+  };
+  const unknownTopicCommit = new KafkaConsumer(commitClient, { groupId: 'group-a' });
+  unknownTopicCommit.currentCoordinator = broker;
+  unknownTopicCommit.memberId = 'member-a';
+  unknownTopicCommit.generationId = 4;
+  unknownTopicCommit.currentAssignment = [{ topic: 'orders', partition: 0 }];
+  unknownTopicCommit.positions.set('orders\u00000', 11n);
+  await assert.rejects(unknownTopicCommit.commit(), /unknown topic ID/u);
+
+  const failedCommitClient = {
+    metadataSnapshot: metadata(1),
+    async requestBrokerWithVersion(_coordinator, _apiKey, _versions, bodyForVersion) {
+      bodyForVersion(2);
+      return { apiVersion: 2, response: { body: encodeOffsetCommitResponse(2, [{
+        name: 'orders',
+        partitions: [{ partitionIndex: 0, errorCode: 5 }],
+      }]) } };
+    },
+  };
+  const failedCommit = new KafkaConsumer(failedCommitClient, { groupId: 'group-a' });
+  failedCommit.currentCoordinator = broker;
+  failedCommit.memberId = 'member-a';
+  failedCommit.generationId = 4;
+  failedCommit.currentAssignment = [{ topic: 'orders', partition: 0 }];
+  failedCommit.positions.set('orders\u00000', 11n);
+  await assert.rejects(failedCommit.commit(), (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+
+  const failedLeave = makeConsumer();
+  failedLeave.consumer.subscribe(['orders']);
+  await failedLeave.consumer.poll();
+  failedLeave.client.requestBrokerWithVersion = async (_coordinator, apiKey) => {
+    assert.equal(apiKey, 13);
+    return { apiVersion: 0, response: { body: encodeLeaveGroupResponse(0, { errorCode: 5 }) } };
+  };
+  await assert.rejects(failedLeave.consumer.close(), (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+});
+
+test('consumer commit and reset-offset paths handle empty and omitted responses', async () => {
+  const idle = new KafkaConsumer({ async requestBrokerWithVersion() {
+    assert.fail('empty positions do not send OffsetCommit');
+  } }, { groupId: 'group-a' });
+  idle.memberId = 'member-a';
+  idle.generationId = 1;
+  await idle.commit();
+
+  const unassigned = new KafkaConsumer({ async requestBrokerWithVersion() {
+    assert.fail('positions outside the current assignment do not send OffsetCommit');
+  } }, { groupId: 'group-a' });
+  unassigned.memberId = 'member-a';
+  unassigned.generationId = 1;
+  unassigned.positions.set('stale\u00000', 9n);
+  await unassigned.commit();
+
+  const omittedResponse = makeAssignedConsumer();
+  omittedResponse.client.requestBrokerWithVersion = async (_broker, _apiKey, _versions, bodyForVersion) => {
+    bodyForVersion(1);
+    return { apiVersion: 1, response: { body: encodeListOffsetsResponse(1, { throttleTimeMs: 0, topics: [] }) } };
+  };
+  await assert.rejects(omittedResponse.consumer.fetchResetPositions([{ topic: 'orders', partition: 0 }]), /ListOffsets response omitted/u);
+
+  const failedResponse = makeAssignedConsumer();
+  failedResponse.client.requestBrokerWithVersion = async (_broker, _apiKey, _versions, bodyForVersion) => {
+    bodyForVersion(1);
+    return { apiVersion: 1, response: { body: encodeListOffsetsResponse(1, {
+      throttleTimeMs: 0,
+      topics: [{ name: 'orders', partitions: [{ partitionIndex: 0, errorCode: 5, timestamp: -1n, offset: -1n }] }],
+    }) } };
+  };
+  await assert.rejects(failedResponse.consumer.fetchResetPositions([{ topic: 'orders', partition: 0 }]),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+});
+
+test('consumer skips missing partition positions and ignores reset results after reassignment', async () => {
+  const { consumer, requests } = makeConsumer();
+  consumer.currentCoordinator = broker;
+  consumer.currentAssignment = [
+    { topic: 'orders', partition: 0 },
+    { topic: 'orders', partition: 1 },
+  ];
+  consumer.memberId = 'member-a';
+  consumer.generationId = 4;
+  consumer.positions.set('orders\u00001', 12n);
+  await consumer.commit();
+  assert.ok(requests.some(({ apiKey }) => apiKey === 8));
+
+  const positionLoader = makeConsumer();
+  positionLoader.consumer.currentCoordinator = broker;
+  positionLoader.consumer.currentAssignment = [{ topic: 'orders', partition: 0 }];
+  positionLoader.consumer.assignmentRevision = 1;
+  const requestBrokerWithVersion = positionLoader.client.requestBrokerWithVersion.bind(positionLoader.client);
+  positionLoader.client.requestBrokerWithVersion = async (...args) => {
+    const result = await requestBrokerWithVersion(...args);
+    if (args[1] === 2) positionLoader.consumer.assignmentRevision += 1;
+    return result;
+  };
+  await positionLoader.consumer.loadPositions();
+  assert.equal(positionLoader.consumer.positions.has('orders\u00000'), false);
+
+  const resetDuringFetch = makeAssignedConsumer({
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0, errorCode: 1, highWatermark: 0n, lastStableOffset: 0n,
+      abortedTransactions: null, records: null,
+    }] }]),
+  });
+  const fetchBrokerWithVersion = resetDuringFetch.client.requestBrokerWithVersion.bind(resetDuringFetch.client);
+  resetDuringFetch.client.requestBrokerWithVersion = async (...args) => {
+    const result = await fetchBrokerWithVersion(...args);
+    if (args[1] === 2) resetDuringFetch.consumer.assignmentRevision += 1;
+    return result;
+  };
+  assert.deepEqual(await resetDuringFetch.consumer.fetchAssignedPartitionsWithCurrentMetadata(), []);
+  assert.equal(resetDuringFetch.consumer.positions.get('orders\u00000'), 0n);
+});
+
+test('consumer retries transient coordinator lookup errors within the session timeout', async () => {
+  let attempts = 0;
+  const consumer = new KafkaConsumer({
+    async requestBootstrapBroker() {
+      attempts += 1;
+      return { body: encodeFindCoordinatorResponseV0(broker, attempts < 3 ? 15 : 0) };
+    },
+  }, { groupId: 'coordinator-retry', sessionTimeoutMs: 300, heartbeatIntervalMs: 50 });
+
+  assert.deepEqual(await consumer.findCoordinator(), broker);
+  assert.equal(attempts, 3);
+  await consumer.close();
+
+  let unavailableAttempts = 0;
+  const unavailable = new KafkaConsumer({
+    async requestBootstrapBroker() {
+      unavailableAttempts += 1;
+      return { body: encodeFindCoordinatorResponseV0(broker, 15) };
+    },
+  }, { groupId: 'missing-coordinator', sessionTimeoutMs: 30, heartbeatIntervalMs: 10 });
+
+  await assert.rejects(unavailable.findCoordinator(),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 15);
+  assert.equal(unavailableAttempts, 2);
+  await unavailable.close();
+});
+
+test('consumer heartbeat and coordinator helpers handle edge paths', async () => {
+  const pollConsumer = new KafkaConsumer({ async connect() {} }, { groupId: 'poll-position-error' });
+  pollConsumer.subscribe(['orders']);
+  pollConsumer.needsRejoin = false;
+  pollConsumer.currentAssignment = [{ topic: 'orders', partition: 0 }];
+  pollConsumer.loadPositions = async () => {};
+  await assert.rejects(pollConsumer.poll(), /could not load positions/u);
+  await pollConsumer.refreshConsumerGroupAssignment();
+  await pollConsumer.leaveConsumerGroup();
+  assert.deepEqual(await pollConsumer.resolveTopicIds([]), new Map());
+  await pollConsumer.close();
+
+  const heartbeatConsumer = new KafkaConsumer({ async connect() {} }, {
+    groupId: 'heartbeat-convergence',
+    groupProtocol: 'consumer',
+  });
+  heartbeatConsumer.subscribedTopics = ['orders'];
+  heartbeatConsumer.memberId = 'member-a';
+  heartbeatConsumer.memberEpoch = 1;
+  heartbeatConsumer.consumerGroupJoined = true;
+  heartbeatConsumer.consumerHeartbeatIntervalMs = 5_000;
+  heartbeatConsumer.heartbeatTimer = setInterval(() => {}, 60_000);
+  let heartbeatAttempts = 0;
+  heartbeatConsumer.requestConsumerGroupHeartbeat = async () => {
+    heartbeatConsumer.consumerGroupAssignment = [{
+      topicId,
+      partitions: [heartbeatAttempts % 2],
+    }];
+    heartbeatAttempts += 1;
+    return {
+      errorCode: 0,
+      errorMessage: null,
+      memberId: 'member-a',
+      memberEpoch: heartbeatAttempts,
+      heartbeatIntervalMs: 5_000,
+      assignment: null,
+    };
+  };
+  await assert.rejects(heartbeatConsumer.runConsumerGroupHeartbeats(), /did not converge/u);
+  assert.equal(heartbeatAttempts, 5);
+  heartbeatConsumer.memberId = '';
+  heartbeatConsumer.consumerGroupJoined = false;
+  await heartbeatConsumer.close();
+
+  const timerConsumer = new KafkaConsumer({ async connect() {} }, { groupId: 'heartbeat-timer' });
+  const originalRunHeartbeatNow = timerConsumer.runHeartbeatNow;
+  let scheduledHeartbeats = 0;
+  timerConsumer.runHeartbeatNow = () => {
+    scheduledHeartbeats += 1;
+    return Promise.resolve();
+  };
+  timerConsumer.startHeartbeats(2);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  timerConsumer.stopHeartbeats();
+  assert.ok(scheduledHeartbeats > 0);
+  timerConsumer.runHeartbeatNow = originalRunHeartbeatNow;
+  const pendingHeartbeat = Promise.resolve();
+  timerConsumer.heartbeatTask = pendingHeartbeat;
+  assert.equal(timerConsumer.runHeartbeatNow(), pendingHeartbeat);
+  timerConsumer.heartbeatTask = undefined;
+  await timerConsumer.close();
+
+  const leavingConsumer = new KafkaConsumer({ async connect() {} }, {
+    groupId: 'leave-error',
+    groupProtocol: 'consumer',
+  });
+  leavingConsumer.memberId = 'member-a';
+  leavingConsumer.consumerGroupJoined = true;
+  leavingConsumer.requestConsumerGroupHeartbeat = async () => ({
+    errorCode: 15,
+    errorMessage: 'coordinator unavailable',
+  });
+  await assert.rejects(leavingConsumer.leaveConsumerGroup(),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 15);
+  leavingConsumer.memberId = '';
+  leavingConsumer.consumerGroupJoined = false;
+  await leavingConsumer.close();
+
+  const routeRequests = [];
+  const routedConsumer = new KafkaConsumer({
+    async requestBootstrapBroker(apiKey) {
+      routeRequests.push(['bootstrap', apiKey]);
+      return { body: encodeFindCoordinatorResponseV0(broker, 0) };
+    },
+    async requestBroker(coordinator, apiKey, versions, body) {
+      routeRequests.push(['broker', coordinator, apiKey, versions, body]);
+      return { body: new Uint8Array() };
+    },
+    async requestBrokerWithVersion(coordinator, apiKey, versions, bodyForVersion) {
+      routeRequests.push(['versioned', coordinator, apiKey, versions, bodyForVersion(0)]);
+      return { apiVersion: 0, response: { body: new Uint8Array() } };
+    },
+  }, { groupId: 'request-routing' });
+  await routedConsumer.requestCoordinator(8, 2, Uint8Array.of(1));
+  await routedConsumer.requestCoordinatorWithVersion(8, { minimum: 0, maximum: 0 }, () => Uint8Array.of(2));
+  assert.deepEqual(routeRequests.map(([kind]) => kind), ['bootstrap', 'broker', 'versioned']);
+  await routedConsumer.close();
+});

@@ -1,0 +1,1031 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { KafkaClient } from '../dist/client/kafka-client.js';
+import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
+import { decodeProduceRequest, encodeProduceResponse } from '../dist/protocol/produce.js';
+import { decodeRecordSetWithPosition } from '../dist/protocol/record-batch.js';
+import { encodeFindCoordinatorResponseV1 } from '../dist/protocol/consumer.js';
+import {
+  decodeAddPartitionsToTxnRequest,
+  decodeAddOffsetsToTxnRequest,
+  decodeEndTxnRequest,
+  decodeTxnOffsetCommitRequest,
+  encodeAddPartitionsToTxnResponse,
+  encodeAddOffsetsToTxnResponse,
+  encodeEndTxnResponse,
+  encodeTxnOffsetCommitResult,
+} from '../dist/protocol/transaction.js';
+import { encodeInitProducerIdResponse } from '../dist/protocol/producer-id.js';
+
+const brokers = [
+  { nodeId: 1, host: 'broker-a', port: 9092 },
+  { nodeId: 2, host: 'broker-b', port: 9093 },
+];
+
+const partition = (partitionIndex, leaderId = 1, errorCode = 0) => ({
+  errorCode,
+  partitionIndex,
+  leaderId,
+  replicas: [leaderId],
+  inSyncReplicas: [leaderId],
+});
+
+function connectedClient(partitions = [partition(0), partition(1), partition(2)], options = {}) {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], ...options });
+  client.connection = { connected: true, close() { this.connected = false; } };
+  client.state = 'connected';
+  client.apiVersionList = [{ apiKey: 0, minVersion: 3, maxVersion: 13 }];
+  client.metadataValue = {
+    brokers,
+    topics: [{ errorCode: 0, name: 'events', partitions }],
+  };
+  client.topicMetadata = async () => client.metadataValue.topics[0];
+  const requests = [];
+  client.requestToBrokerWithVersion = async (broker, apiKey, versions, bodyForVersion, expectResponse = true) => {
+    assert.equal(apiKey, 0);
+    assert.deepEqual(versions, { minimum: 3, maximum: 13 });
+    const apiVersion = 9;
+    const request = decodeProduceRequest(apiVersion, bodyForVersion(apiVersion));
+    requests.push({ broker, request, expectResponse });
+    if (!expectResponse) return { apiVersion, response: undefined };
+    return {
+      apiVersion,
+      response: {
+        body: encodeProduceResponse(apiVersion, {
+          throttleTimeMs: 0,
+          topics: request.topics.map((topic) => ({
+            name: topic.name,
+            partitions: topic.partitions.map(({ partitionIndex }) => ({
+              partitionIndex,
+              errorCode: 0,
+              baseOffset: BigInt(100 + partitionIndex),
+              logAppendTimeMs: -1n,
+              logStartOffset: 0n,
+              recordErrors: [],
+              errorMessage: null,
+            })),
+          })),
+        }),
+      },
+    };
+  };
+  return { client, requests };
+}
+
+function transactionalOffsetClient({
+  addOffsetsError = 0,
+  coordinatorError = 0,
+  commitError = 0,
+  metadataError = 0,
+  metadataTopicId = 'AQEBAQEBAQEBAQEBAQEBAQ',
+} = {}) {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  client.connection = { connected: true, close() { this.connected = false; } };
+  client.state = 'connected';
+  client.apiVersionList = [
+    { apiKey: 25, minVersion: 0, maxVersion: 4 },
+    { apiKey: 28, minVersion: 0, maxVersion: 6 },
+  ];
+  client.producerId = 7n;
+  client.producerEpoch = 2;
+  client.ensureProducerIdentity = async () => {};
+  client.transactionCoordinator = brokers[0];
+  client.fetchMetadata = async (names) => ({
+    brokers,
+    topics: names.map((name) => ({
+      name,
+      errorCode: metadataError,
+      topicId: metadataTopicId,
+      partitions: [],
+    })),
+  });
+  const requests = [];
+  client.requestBroker = async (target, apiKey, versions, body) => {
+    const apiVersion = versions.maximum;
+    requests.push({ target, apiKey, apiVersion, body });
+    if (apiKey === 25) {
+      const request = decodeAddOffsetsToTxnRequest(apiVersion, body);
+      assert.equal(request.transactionalId, 'transaction-a');
+      assert.equal(request.producerId, 7n);
+      assert.equal(request.producerEpoch, 2);
+      return { body: encodeAddOffsetsToTxnResponse(apiVersion, addOffsetsError) };
+    }
+    assert.equal(apiKey, 28);
+    const request = decodeTxnOffsetCommitRequest(apiVersion, body);
+    assert.equal(request.transactionalId, 'transaction-a');
+    assert.equal(request.producerId, 7n);
+    assert.equal(request.producerEpoch, 2);
+    return { body: encodeTxnOffsetCommitResult(apiVersion, [{
+      topicId: metadataTopicId,
+      partitions: [{ partitionIndex: 0, errorCode: commitError }],
+    }]) };
+  };
+  client.requestBootstrapBroker = async (apiKey) => {
+    assert.equal(apiKey, 10);
+    return { body: encodeFindCoordinatorResponseV1(coordinatorError, brokers[0]) };
+  };
+  client.beginTransaction();
+  return { client, requests };
+}
+
+test('client send chooses explicit, keyed, and round-robin partitions and routes leaders', async (t) => {
+  const topicPartitions = [partition(0, 1), partition(1, 2), partition(2, 1), partition(3, 2)];
+  const { client, requests } = connectedClient(topicPartitions);
+  t.after(() => client.disconnect());
+
+  const explicit = await client.send({ topic: 'events', messages: [{ partition: 3, value: 'explicit' }] });
+  const keyed = await client.send({ topic: 'events', messages: [{ key: 'customer-1', value: 'keyed' }] });
+  const roundRobinA = await client.send({ topic: 'events', messages: [{ value: 'round-robin-a' }] });
+  const roundRobinB = await client.send({ topic: 'events', messages: [{ value: 'round-robin-b' }] });
+
+  const sentPartitions = requests.map(({ broker, request }) => ({
+    broker: broker.nodeId,
+    partition: request.topics[0].partitions[0].partitionIndex,
+  }));
+  assert.deepEqual(sentPartitions.map(({ partition: index }) => index), [3, sentPartitions[1].partition, 0, 1]);
+  assert.equal(sentPartitions[0].broker, 2);
+  assert.equal(sentPartitions[1].broker,
+    topicPartitions.find(({ partitionIndex }) => partitionIndex === sentPartitions[1].partition)?.leaderId);
+  assert.deepEqual(sentPartitions.slice(2), [{ broker: 1, partition: 0 }, { broker: 2, partition: 1 }]);
+  assert.ok(sentPartitions[1].partition >= 0 && sentPartitions[1].partition <= 3);
+  assert.deepEqual(explicit.map(({ partition: index, baseOffset }) => [index, baseOffset]), [[3, 103n]]);
+  assert.equal(keyed[0]?.partition, sentPartitions[1].partition);
+  assert.deepEqual(roundRobinA.map(({ partition: index }) => index), [0]);
+  assert.deepEqual(roundRobinB.map(({ partition: index }) => index), [1]);
+});
+
+test('client refreshes metadata until a newly created topic is visible', async (t) => {
+  const { client, requests } = connectedClient([partition(0)], { requestTimeoutMs: 500 });
+  delete client.topicMetadata;
+  client.metadataValue = { brokers, topics: [] };
+  let refreshes = 0;
+  client.fetchMetadata = async (topics) => {
+    assert.deepEqual(topics, ['events']);
+    refreshes += 1;
+    const errorCode = refreshes < 3 ? 3 : 0;
+    client.metadataValue = {
+      brokers,
+      topics: [{ errorCode, name: 'events', partitions: errorCode === 0 ? [partition(0)] : [] }],
+    };
+    return client.metadataValue;
+  };
+  t.after(() => client.disconnect());
+
+  const result = await client.send({ topic: 'events', messages: [{ value: 'visible' }] });
+
+  assert.equal(refreshes, 3);
+  assert.deepEqual(result.map(({ partition: index, baseOffset }) => [index, baseOffset]), [[0, 100n]]);
+  assert.equal(requests.length, 1);
+});
+
+test('client retries NETWORK_EXCEPTION responses for Produce', async (t) => {
+  const { client } = connectedClient([partition(0)], { requestTimeoutMs: 1_000 });
+  t.after(() => client.disconnect());
+  client.fetchMetadata = async () => client.metadataValue;
+  let attempts = 0;
+  client.requestToBrokerWithVersion = async (broker, apiKey, versions, bodyForVersion) => {
+    assert.equal(broker.nodeId, 1);
+    assert.equal(apiKey, 0);
+    assert.deepEqual(versions, { minimum: 3, maximum: 13 });
+    const request = decodeProduceRequest(9, bodyForVersion(9));
+    attempts += 1;
+    return {
+      apiVersion: 9,
+      response: {
+        body: encodeProduceResponse(9, {
+          throttleTimeMs: 0,
+          topics: request.topics.map((topic) => ({
+            name: topic.name,
+            partitions: topic.partitions.map(({ partitionIndex }) => ({
+              partitionIndex,
+              errorCode: attempts === 1 ? 13 : 0,
+              baseOffset: attempts === 1 ? -1n : 42n,
+              logAppendTimeMs: -1n,
+              logStartOffset: 0n,
+              recordErrors: [],
+              errorMessage: null,
+            })),
+          })),
+        }),
+      },
+    };
+  };
+
+  const result = await client.send({ topic: 'events', messages: [{ value: 'retry' }] });
+
+  assert.equal(attempts, 2);
+  assert.deepEqual(result.map(({ partition: index, baseOffset }) => [index, baseOffset]), [[0, 42n]]);
+});
+
+test('client coalesces lingered sends and preserves per-call offsets', async (t) => {
+  const { client, requests } = connectedClient([partition(0)], { lingerMs: 1_000 });
+  t.after(() => client.disconnect());
+
+  const firstValue = Buffer.from('first');
+  const first = client.send({ topic: 'events', messages: [{ value: firstValue }, { value: 'second' }] });
+  const second = client.send({ topic: 'events', messages: [{ value: 'third' }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests.length, 0);
+  firstValue.fill(0x78);
+
+  await client.flush();
+  const [firstMetadata, secondMetadata] = await Promise.all([first, second]);
+  assert.equal(requests.length, 1);
+  const recordSet = requests[0]?.request.topics[0]?.partitions[0]?.recordSet;
+  assert.ok(recordSet);
+  const values = decodeRecordSetWithPosition(recordSet).records.map(({ value }) =>
+    Buffer.from(value ?? []).toString());
+  assert.deepEqual(values, ['first', 'second', 'third']);
+  assert.deepEqual(firstMetadata, [{ topic: 'events', partition: 0, baseOffset: 100n }]);
+  assert.deepEqual(secondMetadata, [{ topic: 'events', partition: 0, baseOffset: 102n }]);
+});
+
+test('client defaults to Kafka 4 producer linger and allows immediate sends', async (t) => {
+  const { client, requests } = connectedClient([partition(0)]);
+  const immediateClient = new KafkaClient({ brokers: ['broker-a:9092'], lingerMs: 0 });
+  t.after(() => client.disconnect());
+  t.after(() => immediateClient.disconnect());
+
+  assert.equal(client.lingerMs, 5);
+  assert.equal(immediateClient.lingerMs, 0);
+  const first = client.send({ topic: 'events', messages: [{ value: 'first' }] });
+  const second = client.send({ topic: 'events', messages: [{ value: 'second' }] });
+  await client.flush();
+  const [firstMetadata, secondMetadata] = await Promise.all([first, second]);
+  assert.equal(requests.length, 1);
+  assert.equal(firstMetadata[0]?.baseOffset, 100n);
+  assert.equal(secondMetadata[0]?.baseOffset, 101n);
+});
+
+test('client flush includes sends still resolving metadata', async (t) => {
+  const { client, requests } = connectedClient([partition(0)], { lingerMs: 1_000 });
+  t.after(() => client.disconnect());
+
+  const pending = client.send({ topic: 'events', messages: [{ value: 'immediate-flush' }] });
+  await client.flush();
+
+  assert.equal(requests.length, 1);
+  assert.equal((await pending)[0]?.baseOffset, 100n);
+});
+
+test('client automatically flushes a lingered send after its timer', async (t) => {
+  const { client, requests } = connectedClient([partition(0)], { lingerMs: 5 });
+  t.after(() => client.disconnect());
+
+  const metadata = await client.send({ topic: 'events', messages: [{ value: 'timed' }] });
+
+  assert.equal(requests.length, 1);
+  assert.equal(metadata[0]?.baseOffset, 100n);
+});
+
+test('client refreshes a moved leader and retries only the affected partition', async (t) => {
+  const initialPartitions = [partition(0, 1), partition(1, 2)];
+  const { client } = connectedClient(initialPartitions);
+  t.after(() => client.disconnect());
+  const attempts = [];
+  client.requestToBrokerWithVersion = async (target, apiKey, versions, bodyForVersion) => {
+    assert.equal(apiKey, 0);
+    assert.deepEqual(versions, { minimum: 3, maximum: 13 });
+    const request = decodeProduceRequest(9, bodyForVersion(9));
+    const partitionIndex = request.topics[0]?.partitions[0]?.partitionIndex;
+    assert.notEqual(partitionIndex, undefined);
+    attempts.push({ brokerId: target.nodeId, partition: partitionIndex });
+    const errorCode = target.nodeId === 1 && partitionIndex === 0 ? 6 : 0;
+    return {
+      apiVersion: 9,
+      response: {
+        body: encodeProduceResponse(9, {
+          throttleTimeMs: 0,
+          topics: request.topics.map((topic) => ({
+            name: topic.name,
+            partitions: topic.partitions.map(({ partitionIndex: responsePartition }) => ({
+              partitionIndex: responsePartition,
+              errorCode,
+              baseOffset: errorCode === 0 ? BigInt(100 + responsePartition) : -1n,
+              logAppendTimeMs: -1n,
+              logStartOffset: 0n,
+              recordErrors: [],
+              errorMessage: null,
+            })),
+          })),
+        }),
+      },
+    };
+  };
+  let metadataRefreshes = 0;
+  client.fetchMetadata = async () => {
+    metadataRefreshes += 1;
+    client.metadataValue = {
+      brokers,
+      topics: [{ errorCode: 0, name: 'events', partitions: [partition(0, 2), partition(1, 2)] }],
+    };
+    return client.metadataValue;
+  };
+
+  const result = await client.send({
+    topic: 'events',
+    messages: [
+      { partition: 0, value: 'moved' },
+      { partition: 1, value: 'accepted' },
+    ],
+  });
+
+  assert.deepEqual(attempts, [
+    { brokerId: 1, partition: 0 },
+    { brokerId: 2, partition: 1 },
+    { brokerId: 2, partition: 0 },
+  ]);
+  assert.equal(metadataRefreshes, 1);
+  assert.deepEqual(result.map(({ partition: partitionIndex, baseOffset }) => [partitionIndex, baseOffset]), [
+    [0, 100n],
+    [1, 101n],
+  ]);
+});
+
+test('client refreshes metadata and retries when it cannot connect to a stale leader', async (t) => {
+  const { client } = connectedClient([partition(0, 1)], { requestTimeoutMs: 500 });
+  t.after(() => client.disconnect());
+  const originalRequest = Object.getPrototypeOf(client).requestToBrokerWithVersion;
+  const originalConnectionForBroker = client.connectionForBroker;
+  const attempts = [];
+  client.requestToBrokerWithVersion = async (target, ...args) => {
+    attempts.push(target.nodeId);
+    if (attempts.length === 1) {
+      client.connectionForBroker = async () => {
+        throw new KafkaTransportError('connection refused');
+      };
+      try {
+        return await originalRequest.call(client, target, ...args);
+      } finally {
+        client.connectionForBroker = originalConnectionForBroker;
+      }
+    }
+    const request = decodeProduceRequest(9, args[2](9));
+    return {
+      apiVersion: 9,
+      response: {
+        body: encodeProduceResponse(9, {
+          throttleTimeMs: 0,
+          topics: request.topics.map((topic) => ({
+            name: topic.name,
+            partitions: topic.partitions.map(({ partitionIndex }) => ({
+              partitionIndex,
+              errorCode: 0,
+              baseOffset: 51n,
+              logAppendTimeMs: -1n,
+              logStartOffset: 0n,
+              recordErrors: [],
+              errorMessage: null,
+            })),
+          })),
+        }),
+      },
+    };
+  };
+  let metadataRefreshes = 0;
+  client.fetchMetadata = async () => {
+    metadataRefreshes += 1;
+    client.metadataValue = {
+      brokers,
+      topics: [{ errorCode: 0, name: 'events', partitions: [partition(0, 2)] }],
+    };
+    return client.metadataValue;
+  };
+
+  const result = await client.send({ topic: 'events', messages: [{ value: 'after-failover' }] });
+
+  assert.deepEqual(attempts, [1, 2]);
+  assert.equal(metadataRefreshes, 1);
+  assert.deepEqual(result, [{ topic: 'events', partition: 0, baseOffset: 51n }]);
+});
+
+test('client send with acks zero sends without waiting for a response', async (t) => {
+  const { client, requests } = connectedClient([partition(0)]);
+  t.after(() => client.disconnect());
+
+  const metadata = await client.send({ topic: 'events', acks: 0, messages: [{ value: 'fire-and-forget' }] });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.expectResponse, false);
+  assert.equal(metadata[0]?.baseOffset, null);
+});
+
+test('client send validates topic, messages, timeout, partitions, and metadata leaders', async (t) => {
+  const { client, requests } = connectedClient([partition(0)], { requestTimeoutMs: 10 });
+  client.fetchMetadata = async () => client.metadataValue;
+  t.after(() => client.disconnect());
+
+  await assert.rejects(client.send({ topic: '', messages: [{ value: 'v' }] }), KafkaProtocolError);
+  await assert.rejects(client.send({ topic: 'events', messages: [] }), KafkaProtocolError);
+  await assert.rejects(client.send({ topic: 'events', timeoutMs: -1, messages: [{ value: 'v' }] }), KafkaProtocolError);
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v', partition: -1 }] }), KafkaProtocolError);
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v', partition: 1 }] }), KafkaProtocolError);
+  assert.equal(requests.length, 0);
+
+  client.metadataValue.topics[0].partitions = [];
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v' }] }),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 3);
+
+  client.metadataValue.topics[0].partitions = [partition(0, -1)];
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v', partition: 0 }] }),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+
+  client.metadataValue.topics[0].partitions = [partition(0, 9)];
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v', partition: 0 }] }), KafkaProtocolError);
+
+  client.metadataValue.topics[0].partitions = [partition(0, 1, 3)];
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v', partition: 0 }] }),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 3);
+
+  client.metadataValue.topics[0].partitions = [partition(0, -1)];
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'no leader' }] }),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+});
+
+test('client send reports missing topic metadata and preserves transactional failures', async (t) => {
+  const missingTopicClient = new KafkaClient({ brokers: ['broker-a:9092'], requestTimeoutMs: 10 });
+  missingTopicClient.connection = { connected: true, close() { this.connected = false; } };
+  missingTopicClient.state = 'connected';
+  missingTopicClient.metadataValue = { brokers, topics: [] };
+  missingTopicClient.fetchMetadata = async () => missingTopicClient.metadataValue;
+  t.after(() => missingTopicClient.disconnect());
+  await assert.rejects(missingTopicClient.send({ topic: 'missing', messages: [{ value: 'v' }] }),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 3);
+
+  const transactionalClient = new KafkaClient({
+    brokers: ['broker-a:9092'],
+    lingerMs: 0,
+    transactionalId: 'transaction-a',
+  });
+  transactionalClient.connection = { connected: true, close() { this.connected = false; } };
+  transactionalClient.state = 'connected';
+  transactionalClient.beginTransaction();
+  t.after(() => transactionalClient.disconnect());
+  const failure = new Error('produce transport failed');
+  transactionalClient.sendIdempotently = async () => { throw failure; };
+  await assert.rejects(transactionalClient.send({ topic: 'events', messages: [{ value: 'v' }] }), failure);
+  assert.equal(transactionalClient.transactionFailure, failure);
+  await assert.rejects(transactionalClient.send({ topic: 'events', messages: [{ value: 'next' }] }), failure);
+});
+
+test('client validates idempotent and transactional send preconditions', async (t) => {
+  assert.throws(() => new KafkaClient({ brokers: ['broker-a:9092'], compression: 'invalid' }),
+    /compression codec must be none, gzip, snappy, lz4, or zstd/u);
+
+  const idempotent = new KafkaClient({ brokers: ['broker-a:9092'] });
+  idempotent.connection = { connected: true, close() { this.connected = false; } };
+  idempotent.state = 'connected';
+  idempotent.idempotent = true;
+  t.after(() => idempotent.disconnect());
+  await assert.rejects(idempotent.send({ topic: 'events', acks: 0, messages: [{ value: 'v' }] }),
+    /requires acks=-1/u);
+
+  const transactional = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  transactional.connection = { connected: true, close() { this.connected = false; } };
+  transactional.state = 'connected';
+  t.after(() => transactional.disconnect());
+  await assert.rejects(transactional.send({ topic: 'events', messages: [{ value: 'v' }] }),
+    /Begin a Kafka transaction/u);
+  await assert.rejects(transactional.commitTransaction(), /No Kafka transaction is active/u);
+  transactional.beginTransaction();
+  transactional.transactionFailure = new Error('transaction already failed');
+  await assert.rejects(transactional.sendOffsetsToTransaction('group-a', [{
+    topic: 'events', partition: 0, offset: 1n,
+  }]), /transaction already failed/u);
+  transactional.transactionFailure = undefined;
+  transactional.ensureProducerIdentity = async () => {};
+  await assert.rejects(transactional.sendOffsetsToTransaction('group-a', [{
+    topic: 'events', partition: 0, offset: 1n,
+  }]), /identity is not initialized/u);
+
+  const unconfigured = new KafkaClient({ brokers: ['broker-a:9092'] });
+  t.after(() => unconfigured.disconnect());
+  await assert.rejects(unconfigured.commitTransaction(), /Configure transactionalId/u);
+});
+
+test('idempotent sends reject empty topics and queued transactional offsets recheck active state', async (t) => {
+  const { client } = connectedClient([]);
+  client.idempotent = true;
+  client.ensureProducerIdentity = async () => {};
+  t.after(() => client.disconnect());
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v' }] }),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 3);
+
+  const transactional = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  transactional.connection = { connected: true, close() { this.connected = false; } };
+  transactional.state = 'connected';
+  transactional.beginTransaction();
+  t.after(() => transactional.disconnect());
+  let releasePendingSend;
+  transactional.idempotentSendTail = new Promise((resolve) => { releasePendingSend = resolve; });
+  const pendingOffsets = transactional.sendOffsetsToTransaction('group-a', [{
+    topic: 'events', partition: 0, offset: 1n,
+  }]);
+  transactional.transactionActive = false;
+  releasePendingSend();
+  await assert.rejects(pendingOffsets, /No Kafka transaction is active/u);
+});
+
+test('client send surfaces missing and failed Produce responses', async (t) => {
+  const { client } = connectedClient([partition(0)]);
+  t.after(() => client.disconnect());
+
+  client.requestToBrokerWithVersion = async () => ({ apiVersion: 9, response: undefined });
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v' }] }), /no Produce response/u);
+
+  client.requestToBrokerWithVersion = async () => ({
+    apiVersion: 9,
+    response: { body: encodeProduceResponse(9, { throttleTimeMs: 0, topics: [] }) },
+  });
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v' }] }), /omitted events partition 0/u);
+
+  client.requestToBrokerWithVersion = async () => ({
+    apiVersion: 9,
+    response: {
+      body: encodeProduceResponse(9, {
+        throttleTimeMs: 0,
+        topics: [{ name: 'events', partitions: [{
+          partitionIndex: 0,
+          errorCode: 10,
+          baseOffset: -1n,
+          logAppendTimeMs: -1n,
+          logStartOffset: 0n,
+          recordErrors: [],
+          errorMessage: null,
+        }] }],
+      }),
+    },
+  });
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v' }] }),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 10);
+});
+
+test('client routes metadata errors and rejects incomplete idempotent Produce exchanges', async (t) => {
+  for (const [partitions, expectedError] of [
+    [[], /has no partitions/u],
+    [[partition(0, 1, 10)], (error) => error instanceof KafkaBrokerError && error.errorCode === 10],
+    [[partition(0, 99)], /no address for leader 99/u],
+  ]) {
+    const { client } = connectedClient(partitions);
+    t.after(() => client.disconnect());
+    if (partitions[0]?.errorCode !== 0) {
+      client.selectPartition = () => partitions[0];
+    }
+    await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v' }] }), expectedError);
+  }
+
+  const omittedPartition = connectedClient([partition(0)]).client;
+  t.after(() => omittedPartition.disconnect());
+  omittedPartition.selectPartition = () => partition(7);
+  await assert.rejects(omittedPartition.send({ topic: 'events', messages: [{ value: 'v' }] }),
+    /metadata omitted partition 7/u);
+
+  for (const response of [
+    undefined,
+    { body: encodeProduceResponse(9, { throttleTimeMs: 0, topics: [] }) },
+  ]) {
+    const { client } = connectedClient([partition(0)]);
+    t.after(() => client.disconnect());
+    client.idempotent = true;
+    client.producerId = 7n;
+    client.producerEpoch = 0;
+    client.requestToBrokerWithVersion = async () => ({ apiVersion: 9, response });
+    await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v' }] }),
+      response ? /omitted events partition 0/u : /no Produce response/u);
+    assert.equal(client.producerId, undefined);
+  }
+});
+
+test('idempotent Produce flush retries broker errors and resets terminal failures', async (t) => {
+  const { client } = connectedClient([partition(0)]);
+  t.after(() => client.disconnect());
+  client.producerId = 7n;
+  client.producerEpoch = 2;
+  const outcomes = [6, 0];
+  let attempts = 0;
+  client.requestToBrokerWithVersion = async (broker, apiKey, versions, bodyForVersion) => {
+    assert.equal(broker.nodeId, 1);
+    assert.equal(apiKey, 0);
+    assert.deepEqual(versions, { minimum: 3, maximum: 13 });
+    const request = decodeProduceRequest(9, bodyForVersion(9));
+    assert.equal(request.acks, -1);
+    assert.equal(request.topics[0]?.name, 'events');
+    attempts += 1;
+    const errorCode = outcomes.shift() ?? 0;
+    return {
+      apiVersion: 9,
+      response: {
+        body: encodeProduceResponse(9, {
+          throttleTimeMs: 0,
+          topics: request.topics.map((topic) => ({
+            name: topic.name,
+            partitions: topic.partitions.map(({ partitionIndex }) => ({
+              partitionIndex,
+              errorCode,
+              baseOffset: errorCode === 0 ? 25n : -1n,
+              logAppendTimeMs: -1n,
+              logStartOffset: 0n,
+              recordErrors: [],
+              errorMessage: null,
+            })),
+          })),
+        }),
+      },
+    };
+  };
+  client.fetchMetadata = async () => client.metadataValue;
+  const firstPending = {
+    key: JSON.stringify(['events', 0]),
+    topic: 'events',
+    partition: 0,
+    recordSet: Uint8Array.of(1),
+    baseSequence: 0,
+    recordCount: 2,
+    timeoutMs: 1_000,
+    transactionalId: null,
+  };
+  client.pendingIdempotentBatches.set(firstPending.key, firstPending);
+  assert.deepEqual(await client.flushIdempotentBatch(firstPending), {
+    topic: 'events', partition: 0, baseOffset: 25n,
+  });
+  assert.equal(attempts, 2);
+  assert.equal(client.producerSequences.get(firstPending.key), 2);
+  assert.equal(client.pendingIdempotentBatches.has(firstPending.key), false);
+
+  outcomes.push(90);
+  client.producerId = 8n;
+  client.producerEpoch = 3;
+  client.producerSequences.set(firstPending.key, 2);
+  const terminalPending = { ...firstPending, baseSequence: 2 };
+  client.pendingIdempotentBatches.set(terminalPending.key, terminalPending);
+  await assert.rejects(client.flushIdempotentBatch(terminalPending),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 90);
+  assert.equal(client.producerId, undefined);
+  assert.equal(client.producerEpoch, -1);
+  assert.equal(client.producerSequences.size, 0);
+  assert.equal(client.pendingIdempotentBatches.size, 0);
+
+  client.metadataValue.brokers = [];
+  await assert.rejects(client.flushIdempotentBatch(firstPending),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+  client.metadataValue.brokers = brokers;
+  client.topicMetadata = async () => ({ errorCode: 0, name: 'events', partitions: [] });
+  await assert.rejects(client.flushIdempotentBatch(firstPending),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 3);
+
+  client.topicMetadata = async () => ({
+    errorCode: 0,
+    name: 'events',
+    partitions: [{ ...partition(0), errorCode: 10 }],
+  });
+  await assert.rejects(client.flushIdempotentBatch(firstPending),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 10);
+  assert.equal(client.producerId, undefined);
+});
+
+test('idempotent Produce continues retrying when metadata refresh fails', async (t) => {
+  const { client } = connectedClient([partition(0)]);
+  t.after(() => client.disconnect());
+  client.producerId = 7n;
+  client.producerEpoch = 0;
+  client.topicMetadata = async () => ({ errorCode: 0, name: 'events', partitions: [partition(0)] });
+  client.requestToBrokerWithVersion = async () => {
+    throw new KafkaBrokerError(6, 'leader changed');
+  };
+  let refreshes = 0;
+  client.fetchMetadata = async () => {
+    refreshes += 1;
+    if (refreshes === 1) {
+      throw 'metadata refresh failed';
+    }
+    throw new Error('metadata refresh still unavailable');
+  };
+  const pending = {
+    key: JSON.stringify(['events', 0]),
+    topic: 'events',
+    partition: 0,
+    recordSet: Uint8Array.of(1),
+    baseSequence: 0,
+    recordCount: 1,
+    timeoutMs: 1_000,
+    transactionalId: null,
+  };
+  await assert.rejects(client.flushIdempotentBatch(pending),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 6);
+  assert.equal(refreshes, 4);
+});
+
+test('idempotent send flushes a queued batch before producing new records', async (t) => {
+  const { client, requests } = connectedClient([partition(0)]);
+  client.idempotent = true;
+  client.producerId = 9n;
+  client.producerEpoch = 2;
+  t.after(() => client.disconnect());
+
+  const key = JSON.stringify(['events', 0]);
+  client.pendingIdempotentBatches.set(key, {
+    key,
+    topic: 'events',
+    partition: 0,
+    recordSet: Uint8Array.of(1, 2, 3),
+    baseSequence: 0,
+    recordCount: 1,
+    timeoutMs: 1_000,
+    transactionalId: null,
+  });
+
+  const metadata = await client.send({
+    topic: 'events',
+    messages: [{ partition: 0, value: 'new-record' }],
+  });
+
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0]?.request.topics[0]?.partitions[0]?.recordSet?.byteLength, 3);
+  const newRecordSet = requests[1]?.request.topics[0]?.partitions[0]?.recordSet;
+  assert.ok(newRecordSet);
+  assert.equal(Buffer.from(decodeRecordSetWithPosition(newRecordSet).records[0]?.value ?? []).toString(), 'new-record');
+  assert.deepEqual(metadata.map(({ partition: index, baseOffset }) => [index, baseOffset]), [[0, 100n]]);
+  assert.equal(client.pendingIdempotentBatches.size, 0);
+  assert.equal(client.producerSequences.get(key), 2);
+});
+
+test('transactional offset validation rejects invalid state, metadata, and duplicate partitions', (t) => {
+  const unconfigured = new KafkaClient({ brokers: ['broker-a:9092'] });
+  t.after(() => unconfigured.disconnect());
+  assert.throws(() => unconfigured.sendOffsetsToTransaction('group-a', [{
+    topic: 'events', partition: 0, offset: 1n,
+  }]), KafkaProtocolError);
+
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  t.after(() => client.disconnect());
+  assert.throws(() => client.sendOffsetsToTransaction('group-a', [{
+    topic: 'events', partition: 0, offset: 1n,
+  }]), KafkaProtocolError);
+  client.beginTransaction();
+  assert.throws(() => client.beginTransaction(), KafkaProtocolError);
+  assert.throws(() => client.sendOffsetsToTransaction('', [{
+    topic: 'events', partition: 0, offset: 1n,
+  }]), KafkaProtocolError);
+  assert.throws(() => client.sendOffsetsToTransaction('group-a', []), KafkaProtocolError);
+  assert.throws(() => client.sendOffsetsToTransaction('group-a', [{
+    topic: 'events', partition: 0, offset: 1n,
+  }], { generationIdOrMemberEpoch: -1, memberId: '' }), KafkaProtocolError);
+  assert.throws(() => client.sendOffsetsToTransaction('group-a', [{
+    topic: 'events', partition: 0, offset: 1n,
+  }], { generationIdOrMemberEpoch: 0, memberId: 'member-a', groupInstanceId: '' }), KafkaProtocolError);
+
+  const invalidOffsets = [
+    [{ topic: '', partition: 0, offset: 1n }],
+    [{ topic: 'x'.repeat(250), partition: 0, offset: 1n }],
+    [{ topic: 'events', partition: -1, offset: 1n }],
+    [{ topic: 'events', partition: 0.5, offset: 1n }],
+    [{ topic: 'events', partition: 0, offset: -1n }],
+    [{ topic: 'events', partition: 0, offset: 0x7fff_ffff_ffff_ffffn + 1n }],
+    [{ topic: 'events', partition: 0, offset: 1n, leaderEpoch: -2 }],
+    [{ topic: 'events', partition: 0, offset: 1n, leaderEpoch: 0x8000_0000 }],
+    [{ topic: 'events', partition: 0, offset: 1n, leaderEpoch: 1.5 }],
+    [{ topic: 'events', partition: 0, offset: 1n, metadata: 7 }],
+    [
+      { topic: 'events', partition: 0, offset: 1n },
+      { topic: 'events', partition: 0, offset: 2n },
+    ],
+  ];
+  for (const offsets of invalidOffsets) {
+    assert.throws(() => client.sendOffsetsToTransaction('group-a', offsets), KafkaProtocolError);
+  }
+});
+
+test('client sends transactional offsets after fencing the transaction coordinator', async (t) => {
+  const { client, requests } = transactionalOffsetClient();
+  t.after(() => client.disconnect());
+  const offsets = [
+    { topic: 'events', partition: 0, offset: 8n, leaderEpoch: 3, metadata: 'checkpoint-a' },
+    { topic: 'events', partition: 1, offset: 9n },
+  ];
+  await client.sendOffsetsToTransaction('group-a', offsets, {
+    generationIdOrMemberEpoch: 4,
+    memberId: 'member-a',
+    groupInstanceId: 'instance-a',
+  });
+
+  assert.deepEqual(requests.map(({ apiKey }) => apiKey), [25, 28]);
+  const commit = requests[1];
+  assert.ok(commit);
+  const decoded = decodeTxnOffsetCommitRequest(commit.apiVersion, commit.body);
+  assert.equal(decoded.groupId, 'group-a');
+  assert.equal(decoded.generationIdOrMemberEpoch, 4);
+  assert.equal(decoded.memberId, 'member-a');
+  assert.equal(decoded.groupInstanceId, 'instance-a');
+  assert.deepEqual(decoded.topics, [{
+    topicId: 'AQEBAQEBAQEBAQEBAQEBAQ',
+    partitions: [
+      { partitionIndex: 0, committedOffset: 8n, committedLeaderEpoch: 3, committedMetadata: 'checkpoint-a' },
+      { partitionIndex: 1, committedOffset: 9n, committedLeaderEpoch: -1, committedMetadata: null },
+    ],
+  }]);
+
+  for (const [options, errorType] of [
+    [{ addOffsetsError: 49 }, KafkaBrokerError],
+    [{ coordinatorError: 15 }, KafkaBrokerError],
+    [{ commitError: 3 }, KafkaBrokerError],
+    [{ metadataError: 3 }, KafkaBrokerError],
+    [{ metadataTopicId: 'AAAAAAAAAAAAAAAAAAAAAA' }, KafkaProtocolError],
+  ]) {
+    const failed = transactionalOffsetClient(options);
+    t.after(() => failed.client.disconnect());
+    await assert.rejects(
+      failed.client.sendOffsetsToTransaction('group-a', offsets),
+      errorType,
+    );
+    assert.ok(failed.client.transactionFailure instanceof errorType);
+  }
+});
+
+test('transaction producer identity initializes once and reports unsupported or failed initialization', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  t.after(() => client.disconnect());
+  client.apiVersionList = [{ apiKey: 22, minVersion: 0, maxVersion: 6 }];
+  client.transactionCoordinator = brokers[1];
+  const requests = [];
+  client.requestBroker = async (target, apiKey, versions, body) => {
+    assert.deepEqual(target, brokers[1]);
+    assert.equal(apiKey, 22);
+    assert.deepEqual(versions, { minimum: 6, maximum: 6 });
+    requests.push(body);
+    return { body: encodeInitProducerIdResponse(6, {
+      throttleTimeMs: 0,
+      errorCode: 0,
+      producerId: 19n,
+      producerEpoch: 4,
+      ongoingTxnProducerId: -1n,
+      ongoingTxnProducerEpoch: -1,
+    }) };
+  };
+
+  await client.ensureProducerIdentity();
+  await client.ensureProducerIdentity();
+  assert.equal(requests.length, 1);
+  assert.equal(client.producerId, 19n);
+  assert.equal(client.producerEpoch, 4);
+
+  const unsupported = new KafkaClient({
+    brokers: ['broker-a:9092'], transactionalId: 'transaction-2pc', enable2Pc: true,
+  });
+  t.after(() => unsupported.disconnect());
+  unsupported.apiVersionList = [{ apiKey: 22, minVersion: 0, maxVersion: 5 }];
+  await assert.rejects(unsupported.ensureProducerIdentity(), /does not support InitProducerId v6/u);
+
+  const failed = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-failed' });
+  t.after(() => failed.disconnect());
+  failed.apiVersionList = [{ apiKey: 22, minVersion: 0, maxVersion: 1 }];
+  failed.transactionCoordinator = brokers[0];
+  failed.requestBroker = async () => ({ body: encodeInitProducerIdResponse(1, {
+    throttleTimeMs: 0, errorCode: 53, producerId: -1n, producerEpoch: -1,
+  }) });
+  await assert.rejects(failed.ensureProducerIdentity(),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 53);
+  assert.equal(failed.producerId, undefined);
+});
+
+test('transaction coordinator lookup caches successful routes and reports lookup failures', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  t.after(() => client.disconnect());
+  const calls = [];
+  client.requestBootstrapBroker = async (apiKey, versions, body) => {
+    calls.push({ apiKey, versions, body });
+    return { body: encodeFindCoordinatorResponseV1(0, brokers[1]) };
+  };
+
+  assert.deepEqual(await client.findTransactionCoordinator(), brokers[1]);
+  assert.deepEqual(await client.findTransactionCoordinator(), brokers[1]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.apiKey, 10);
+  assert.deepEqual(calls[0]?.versions, { minimum: 1, maximum: 1 });
+
+  const failed = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-failed' });
+  t.after(() => failed.disconnect());
+  failed.requestBootstrapBroker = async () => ({ body: encodeFindCoordinatorResponseV1(15, brokers[0]) });
+  await assert.rejects(failed.findTransactionCoordinator(),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 15);
+
+  const unconfigured = new KafkaClient({ brokers: ['broker-a:9092'] });
+  t.after(() => unconfigured.disconnect());
+  await assert.rejects(unconfigured.findTransactionCoordinator(), /Configure transactionalId/u);
+});
+
+test('transaction partition registration caches successes and reports incomplete or failed results', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  t.after(() => client.disconnect());
+  client.apiVersionList = [{ apiKey: 24, minVersion: 0, maxVersion: 3 }];
+  client.producerId = 7n;
+  client.producerEpoch = 2;
+  client.transactionCoordinator = brokers[0];
+  const requests = [];
+  client.requestBroker = async (target, apiKey, versions, body) => {
+    assert.deepEqual(target, brokers[0]);
+    assert.equal(apiKey, 24);
+    assert.deepEqual(versions, { minimum: 3, maximum: 3 });
+    requests.push(decodeAddPartitionsToTxnRequest(3, body));
+    return { body: encodeAddPartitionsToTxnResponse(3, [{
+      name: 'events', partitions: [{ partitionIndex: 2, errorCode: 0 }],
+    }]) };
+  };
+
+  await client.addTransactionalPartition('events', 2);
+  await client.addTransactionalPartition('events', 2);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0], {
+    transactionalId: 'transaction-a',
+    producerId: 7n,
+    producerEpoch: 2,
+    topics: [{ name: 'events', partitions: [2] }],
+  });
+
+  client.transactionPartitions.clear();
+  client.requestBroker = async () => ({ body: encodeAddPartitionsToTxnResponse(3, []) });
+  await assert.rejects(client.addTransactionalPartition('events', 2), /omitted events partition 2/u);
+  client.requestBroker = async () => ({ body: encodeAddPartitionsToTxnResponse(3, [{
+    name: 'events', partitions: [{ partitionIndex: 2, errorCode: 3 }],
+  }]) });
+  await assert.rejects(client.addTransactionalPartition('events', 2),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 3);
+
+  const invalidIdentity = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  t.after(() => invalidIdentity.disconnect());
+  await assert.rejects(invalidIdentity.addTransactionalPartition('events', 2), /identity is not initialized/u);
+});
+
+test('transactional partition registration refreshes a stale coordinator route', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  t.after(() => client.disconnect());
+  client.apiVersionList = [{ apiKey: 24, minVersion: 0, maxVersion: 3 }];
+  client.producerId = 7n;
+  client.producerEpoch = 2;
+  client.transactionCoordinator = brokers[0];
+  let lookups = 0;
+  client.requestBootstrapBroker = async (apiKey) => {
+    assert.equal(apiKey, 10);
+    lookups += 1;
+    return { body: encodeFindCoordinatorResponseV1(0, brokers[1]) };
+  };
+  const targets = [];
+  client.requestBroker = async (target, apiKey, versions, body) => {
+    assert.equal(apiKey, 24);
+    targets.push(target.nodeId);
+    const request = decodeAddPartitionsToTxnRequest(versions.maximum, body);
+    assert.equal(request.transactionalId, 'transaction-a');
+    const errorCode = targets.length === 1 ? 16 : 0;
+    return { body: encodeAddPartitionsToTxnResponse(versions.maximum, [{
+      name: 'events', partitions: [{ partitionIndex: 2, errorCode }],
+    }]) };
+  };
+
+  await client.addTransactionalPartition('events', 2);
+  assert.deepEqual(targets, [1, 2]);
+  assert.equal(lookups, 1);
+  assert.equal(client.transactionPartitions.has('["events",2]'), true);
+});
+
+test('transaction commit updates producer state and abort clears a failed transaction', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-a' });
+  t.after(() => client.disconnect());
+  client.apiVersionList = [{ apiKey: 26, minVersion: 0, maxVersion: 5 }];
+  client.producerId = 7n;
+  client.producerEpoch = 2;
+  client.transactionCoordinator = brokers[0];
+  const requests = [];
+  client.requestBroker = async (target, apiKey, versions, body) => {
+    assert.deepEqual(target, brokers[0]);
+    assert.equal(apiKey, 26);
+    const version = versions.maximum;
+    requests.push(decodeEndTxnRequest(version, body));
+    return { body: encodeEndTxnResponse(version, 0, 0, 8n, 3) };
+  };
+
+  client.beginTransaction();
+  client.transactionPartitions.add('["events",2]');
+  client.producerSequences.set('["events",2]', 5);
+  await client.commitTransaction();
+  assert.deepEqual(requests[0], {
+    transactionalId: 'transaction-a', producerId: 7n, producerEpoch: 2, committed: true,
+  });
+  assert.equal(client.producerId, 8n);
+  assert.equal(client.producerEpoch, 3);
+  assert.equal(client.producerSequences.size, 0);
+  assert.equal(client.transactionActive, false);
+  assert.equal(client.transactionPartitions.size, 0);
+
+  client.beginTransaction();
+  client.transactionFailure = new Error('produce failed');
+  await assert.rejects(client.commitTransaction(), /produce failed/u);
+  await client.abortTransaction();
+  assert.equal(requests[1]?.committed, false);
+  assert.equal(client.transactionActive, false);
+  assert.equal(client.transactionFailure, undefined);
+
+  client.beginTransaction();
+  client.requestBroker = async () => ({ body: encodeEndTxnResponse(5, 47, 0, 8n, 3) });
+  await assert.rejects(client.commitTransaction(),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 47);
+  assert.equal(client.transactionActive, true);
+});

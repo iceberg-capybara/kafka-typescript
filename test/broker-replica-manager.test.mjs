@@ -1,0 +1,521 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
+import test from 'node:test';
+import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
+import { encodeRecordBatch } from '../dist/protocol/produce.js';
+import { encodeFetchResponse, fetchApiKey } from '../dist/protocol/fetch.js';
+import { KafkaFrameDecoder, encodeFrame } from '../dist/protocol/frame.js';
+import { KafkaReplicaManager } from '../dist/broker/replica-manager.js';
+
+test('replica manager starts once, skips unavailable or ineligible replicas, and closes idempotently', async () => {
+  let topicListReads = 0;
+  const partitions = [
+    undefined,
+    { leaderId: -1, replicas: [1] },
+    { leaderId: 1, replicas: [1] },
+    { leaderId: 2, replicas: [2] },
+    { leaderId: 3, replicas: [1, 3] },
+  ];
+  const logManager = {
+    listTopics: () => {
+      topicListReads += 1;
+      return [{ name: 'orders', partitions: [undefined, {}, {}, {}, {}] }];
+    },
+    getTopicPartitionMetadata: () => partitions.map((metadata, partition) => metadata && ({
+      partition,
+      ...metadata,
+    })),
+  };
+  const manager = new KafkaReplicaManager({
+    nodeId: 1,
+    brokers: [],
+    logManager,
+    maxBatchBytes: 1_000_000,
+  });
+
+  manager.start();
+  manager.start();
+  await manager.close();
+  await manager.close();
+  manager.start();
+  assert.equal(topicListReads, 1);
+});
+
+test('replica manager closes an in-flight follower connection when its leader is unavailable', async () => {
+  const partitionLog = {};
+  const metadata = { partition: 0, leaderId: 2, leaderEpoch: 0, replicas: [1, 2] };
+  const logManager = {
+    listTopics: () => [{ name: 'orders', partitions: [partitionLog] }],
+    getTopicPartitionMetadata: () => [metadata],
+    getTopic: () => [partitionLog],
+    getTopicId: () => 'AQEBAQEBAQEBAQEBAQEBAQ',
+  };
+  const manager = new KafkaReplicaManager({
+    nodeId: 1,
+    brokers: [{ nodeId: 2, host: '127.0.0.1', port: 1 }],
+    logManager,
+    maxBatchBytes: 1_000_000,
+  });
+  manager.start();
+  await manager.close();
+});
+
+test('replica worker rejects incomplete connection and Fetch responses', async () => {
+  const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+  const log = {
+    logEndOffset: 0n,
+    highWatermark: 0n,
+    logStartOffset: 0n,
+    latestLeaderEpoch: undefined,
+  };
+  const metadata = { partition: 0, leaderId: 2, leaderEpoch: 1, replicas: [1, 2] };
+  let resolvedTopicId = topicId;
+  const logManager = {
+    getTopicPartitionMetadata: () => [metadata],
+    getTopic: () => [log],
+    getTopicId: () => resolvedTopicId,
+  };
+  const manager = new KafkaReplicaManager({
+    nodeId: 1,
+    brokers: [{ nodeId: 2, host: '127.0.0.1', port: 9092 }],
+    logManager,
+    maxBatchBytes: 1_000_000,
+  });
+
+  const runWith = async (fetchApiVersion, response, topicIdForRun = topicId) => {
+    resolvedTopicId = topicIdForRun === null ? undefined : topicIdForRun;
+    const controller = new AbortController();
+    const requests = [];
+    const connection = {
+      async request(request) {
+        requests.push(request);
+        return { body: response };
+      },
+      close() { controller.abort(); },
+    };
+    const worker = {
+      topic: 'orders',
+      partition: 0,
+      leaderId: 2,
+      controller,
+      connection,
+      fetchApiVersion,
+    };
+    await manager.runWorker(worker);
+    assert.equal(controller.signal.aborted, true);
+    assert.equal(worker.connection, undefined);
+    return requests;
+  };
+
+  assert.deepEqual(await runWith(undefined, new Uint8Array()), []);
+  assert.deepEqual(await runWith(13, new Uint8Array(), null), []);
+  assert.equal((await runWith(16, encodeFetchResponse(16, []))).length, 1);
+  assert.equal((await runWith(16, encodeFetchResponse(16, [{
+    topicId,
+    partitions: [{
+      partitionIndex: 0,
+      errorCode: 5,
+      highWatermark: 0n,
+      lastStableOffset: 0n,
+      logStartOffset: 0n,
+      abortedTransactions: [],
+      preferredReadReplica: -1,
+      records: null,
+    }],
+  }]))).length, 1);
+});
+
+test('replica worker exits when local partition metadata or its leader is unavailable', async () => {
+  const localLog = { logEndOffset: 0n };
+  const runWorker = async ({ metadata, log = localLog, brokers = [{ nodeId: 2, host: '127.0.0.1', port: 9092 }] }) => {
+    const logManager = {
+      getTopicPartitionMetadata: () => metadata === undefined ? [] : [metadata],
+      getTopic: () => log === null ? [] : [log],
+    };
+    const manager = new KafkaReplicaManager({
+      nodeId: 1,
+      brokers,
+      logManager,
+      maxBatchBytes: 1_000_000,
+    });
+    const worker = {
+      topic: 'orders',
+      partition: 0,
+      leaderId: 2,
+      controller: new AbortController(),
+      connection: undefined,
+      fetchApiVersion: undefined,
+    };
+    await manager.runWorker(worker);
+    assert.equal(worker.connection, undefined);
+  };
+
+  await runWorker({});
+  await runWorker({ metadata: { leaderId: 2, replicas: [1, 2] }, log: null });
+  await runWorker({ metadata: { leaderId: 3, replicas: [1, 2] } });
+  await runWorker({ metadata: { leaderId: 2, replicas: [2] } });
+  await runWorker({ metadata: { leaderId: 2, replicas: [1, 2] }, brokers: [] });
+});
+
+test('replica manager negotiates Fetch and applies follower records and watermarks', async (t) => {
+  const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+  const leaderFrames = [];
+  const server = createServer((socket) => {
+    const frames = new KafkaFrameDecoder();
+    socket.on('data', (chunk) => {
+      for (const frame of frames.push(chunk)) {
+        const request = new KafkaDecoder(frame);
+        const apiKey = request.readInt16();
+        const apiVersion = request.readInt16();
+        const correlationId = request.readInt32();
+        leaderFrames.push({ apiKey, apiVersion });
+        let body;
+        if (apiKey === 18) {
+          body = new KafkaEncoder().writeInt16(0).writeArray([{ apiKey: fetchApiKey, minVersion: 12, maxVersion: 16 }],
+            (version, output) => output.writeInt16(version.apiKey).writeInt16(version.minVersion).writeInt16(version.maxVersion))
+            .toUint8Array();
+        } else {
+          body = encodeFetchResponse(apiVersion, [{
+            topicId,
+            partitions: [{
+              partitionIndex: 0,
+              errorCode: 0,
+              highWatermark: 1n,
+              lastStableOffset: 1n,
+              logStartOffset: 0n,
+              abortedTransactions: [],
+              preferredReadReplica: -1,
+              records: leaderFrames.filter(({ apiKey: key }) => key === fetchApiKey).length === 1
+                ? encodeRecordBatch([{ key: 'replicated', value: 'value' }], 1_000_000, {
+                  baseTimestamp: 1,
+                  partitionLeaderEpoch: 0,
+                })
+                : null,
+            }],
+          }], { throttleTimeMs: 0, errorCode: 0, sessionId: 0 });
+        }
+        const response = new KafkaEncoder().writeInt32(correlationId);
+        if (apiKey === fetchApiKey && apiVersion >= 6) {
+          response.writeTaggedFields();
+        }
+        socket.write(encodeFrame(response.writeRawBytes(body).toUint8Array()));
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const partitionLog = {
+    logEndOffset: 0n,
+    highWatermark: 0n,
+    logStartOffset: 0n,
+    latestLeaderEpoch: undefined,
+    async appendAsFollower(records, leaderEpoch) {
+      assert.ok(records.byteLength > 0);
+      this.logEndOffset = 1n;
+      this.latestLeaderEpoch = leaderEpoch;
+    },
+    async advanceHighWatermark(offset) {
+      this.highWatermark = offset;
+    },
+  };
+  const metadata = { partition: 0, leaderId: 2, leaderEpoch: 1, replicas: [1, 2] };
+  let notified = 0;
+  const logManager = {
+    listTopics: () => [{ name: 'orders', partitions: [partitionLog] }],
+    getTopicPartitionMetadata: () => [metadata],
+    getTopic: () => [partitionLog],
+    getTopicId: () => topicId,
+    notifyRecordsAppended: () => { notified += 1; },
+  };
+  const manager = new KafkaReplicaManager({
+    nodeId: 1,
+    brokers: [{ nodeId: 2, host: '127.0.0.1', port: address.port }],
+    logManager,
+    maxBatchBytes: 1_000_000,
+  });
+  t.after(async () => {
+    await manager.close();
+    await new Promise((resolve) => server.close(() => resolve()));
+  });
+
+  manager.start();
+  const deadline = Date.now() + 2_000;
+  while (partitionLog.highWatermark < 1n && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(partitionLog.logEndOffset, 1n);
+  assert.equal(partitionLog.highWatermark, 1n);
+  assert.deepEqual(leaderFrames.slice(0, 2), [{ apiKey: 18, apiVersion: 0 }, { apiKey: 1, apiVersion: 16 }]);
+  assert.ok(notified >= 2);
+});
+
+test('replica manager reconciles divergent epochs, out-of-range offsets, and failed fetch responses', async (t) => {
+  const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+  const requests = [];
+  let fetchCount = 0;
+  const server = createServer((socket) => {
+    const frames = new KafkaFrameDecoder();
+    socket.on('data', (chunk) => {
+      for (const frame of frames.push(chunk)) {
+        const request = new KafkaDecoder(frame);
+        const apiKey = request.readInt16();
+        const apiVersion = request.readInt16();
+        const correlationId = request.readInt32();
+        requests.push({ apiKey, apiVersion });
+        let body;
+        if (apiKey === 18) {
+          body = new KafkaEncoder().writeInt16(0).writeArray([{ apiKey: fetchApiKey, minVersion: 12, maxVersion: 16 }],
+            (version, output) => output.writeInt16(version.apiKey).writeInt16(version.minVersion).writeInt16(version.maxVersion))
+            .toUint8Array();
+        } else {
+          fetchCount += 1;
+          const partition = {
+            partitionIndex: 0,
+            errorCode: 0,
+            highWatermark: 1n,
+            lastStableOffset: 1n,
+            logStartOffset: 0n,
+            abortedTransactions: [],
+            preferredReadReplica: -1,
+            records: null,
+          };
+          if (fetchCount === 1) {
+            partition.divergingEpoch = { epoch: 5, endOffset: 2n };
+          } else if (fetchCount === 2) {
+            partition.divergingEpoch = { epoch: 7, endOffset: 2n };
+          } else if (fetchCount === 3) {
+            partition.errorCode = 1;
+            partition.highWatermark = 1n;
+            partition.logStartOffset = 0n;
+          } else if (fetchCount === 4) {
+            partition.errorCode = 1;
+            partition.highWatermark = 3n;
+            partition.logStartOffset = 3n;
+          }
+          body = encodeFetchResponse(apiVersion, fetchCount === 5 ? [] : [{
+            topicId,
+            partitions: [partition],
+          }], { throttleTimeMs: 0, errorCode: 0, sessionId: 0 });
+        }
+        const response = new KafkaEncoder().writeInt32(correlationId);
+        if (apiKey === fetchApiKey && apiVersion >= 6) {
+          response.writeTaggedFields();
+        }
+        socket.write(encodeFrame(response.writeRawBytes(body).toUint8Array()));
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const partitionLog = {
+    logEndOffset: 4n,
+    highWatermark: 1n,
+    logStartOffset: 0n,
+    latestLeaderEpoch: 6,
+    endOffsetForEpoch() { return { epoch: 5, endOffset: 3n }; },
+    hasLeaderEpoch(epoch) { return epoch === 5; },
+    async truncateTo(offset) {
+      this.logEndOffset = offset;
+      if (this.highWatermark > offset) this.highWatermark = offset;
+    },
+    async advanceHighWatermark(offset) { this.highWatermark = offset; },
+    async advanceLogStartOffset(offset) { this.logStartOffset = offset; },
+  };
+  const metadata = { partition: 0, leaderId: 2, leaderEpoch: 1, replicas: [1, 2] };
+  const fullTruncations = [];
+  const notifications = [];
+  const logManager = {
+    listTopics: () => [{ name: 'orders', partitions: [partitionLog] }],
+    getTopicPartitionMetadata: () => [metadata],
+    getTopic: () => [partitionLog],
+    getTopicId: () => topicId,
+    async truncateReplicaFullyAndStartAt(topic, partition, offset) {
+      fullTruncations.push({ topic, partition, offset });
+      partitionLog.logEndOffset = offset;
+      partitionLog.logStartOffset = offset;
+      partitionLog.highWatermark = offset;
+    },
+    notifyRecordsAppended: () => notifications.push(fetchCount),
+  };
+  const manager = new KafkaReplicaManager({
+    nodeId: 1,
+    brokers: [{ nodeId: 2, host: '127.0.0.1', port: address.port }],
+    logManager,
+    maxBatchBytes: 1_000_000,
+  });
+  t.after(async () => {
+    await manager.close();
+    await new Promise((resolve) => server.close(() => resolve()));
+  });
+
+  manager.start();
+  const deadline = Date.now() + 2_000;
+  while (fetchCount < 5 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(fetchCount, 5);
+  assert.deepEqual(partitionLog.logEndOffset, 3n);
+  assert.deepEqual(partitionLog.logStartOffset, 3n);
+  assert.deepEqual(fullTruncations, [{ topic: 'orders', partition: 0, offset: 3n }]);
+  assert.ok(notifications.length >= 2);
+  assert.deepEqual(requests.slice(0, 2), [{ apiKey: 18, apiVersion: 0 }, { apiKey: 1, apiVersion: 16 }]);
+  metadata.leaderId = 3;
+  manager.reconcileWorkers();
+  assert.equal(manager.workers.size, 0);
+  await manager.close();
+});
+
+test('replica worker repairs diverging offsets and advances follower log watermarks', async () => {
+  const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+
+  const runWorker = async ({ log, response, afterResponse = () => {}, metadataAfterResponse }) => {
+    const metadata = { partition: 0, leaderId: 2, leaderEpoch: 1, replicas: [1, 2] };
+    let metadataReads = 0;
+    const controller = new AbortController();
+    let requests = 0;
+    const logManager = {
+      getTopicPartitionMetadata: () => {
+        metadataReads += 1;
+        if (metadataReads > 1 && metadataAfterResponse) return [metadataAfterResponse];
+        return [metadata];
+      },
+      getTopic: () => [log],
+      getTopicId: () => topicId,
+      truncateReplicaFullyAndStartAt: async (...args) => afterResponse('truncate', args),
+      notifyRecordsAppended: () => afterResponse('notify', []),
+    };
+    const manager = new KafkaReplicaManager({
+      nodeId: 1,
+      brokers: [{ nodeId: 2, host: '127.0.0.1', port: 9092 }],
+      logManager,
+      maxBatchBytes: 1_000_000,
+    });
+    const worker = {
+      topic: 'orders',
+      partition: 0,
+      leaderId: 2,
+      controller,
+      connection: {
+        async request() {
+          requests += 1;
+          if (requests > 1) {
+            controller.abort();
+            return { body: encodeFetchResponse(16, []) };
+          }
+          return { body: encodeFetchResponse(16, [{ topicId, partitions: [response] }]) };
+        },
+        close() { controller.abort(); },
+      },
+      fetchApiVersion: 16,
+    };
+    await manager.runWorker(worker);
+    return { requests, metadataReads };
+  };
+
+  const divergentActions = [];
+  const divergentLog = {
+    logEndOffset: 4n,
+    highWatermark: 3n,
+    logStartOffset: 3n,
+    latestLeaderEpoch: 6,
+    endOffsetForEpoch: () => ({ epoch: 5, endOffset: 1n }),
+    hasLeaderEpoch: () => true,
+  };
+  await runWorker({
+    log: divergentLog,
+    response: {
+      partitionIndex: 0,
+      errorCode: 0,
+      highWatermark: 3n,
+      lastStableOffset: 3n,
+      logStartOffset: 2n,
+      abortedTransactions: [],
+      preferredReadReplica: -1,
+      records: null,
+      divergingEpoch: { epoch: 5, endOffset: 2n },
+    },
+    afterResponse: (kind, args) => divergentActions.push({ kind, args }),
+  });
+  assert.deepEqual(divergentActions, [{ kind: 'truncate', args: ['orders', 0, 2n] }]);
+
+  const recoveredOffsets = [];
+  const outOfRangeLog = {
+    logEndOffset: 4n,
+    highWatermark: 0n,
+    logStartOffset: 0n,
+    latestLeaderEpoch: undefined,
+    async truncateTo(offset) { this.logEndOffset = offset; },
+    async advanceHighWatermark(offset) { recoveredOffsets.push(['high-watermark', offset]); this.highWatermark = offset; },
+    async advanceLogStartOffset(offset) { recoveredOffsets.push(['log-start', offset]); this.logStartOffset = offset; },
+  };
+  await runWorker({
+    log: outOfRangeLog,
+    response: {
+      partitionIndex: 0,
+      errorCode: 1,
+      highWatermark: 3n,
+      lastStableOffset: 3n,
+      logStartOffset: 2n,
+      abortedTransactions: [],
+      preferredReadReplica: -1,
+      records: null,
+    },
+  });
+  assert.deepEqual(recoveredOffsets, [['high-watermark', 3n], ['log-start', 2n]]);
+
+  const successfulOffsets = [];
+  const successfulLog = {
+    logEndOffset: 2n,
+    highWatermark: 1n,
+    logStartOffset: 0n,
+    latestLeaderEpoch: undefined,
+    async advanceHighWatermark(offset) { successfulOffsets.push(['high-watermark', offset]); this.highWatermark = offset; },
+    async advanceLogStartOffset(offset) { successfulOffsets.push(['log-start', offset]); this.logStartOffset = offset; },
+  };
+  await runWorker({
+    log: successfulLog,
+    response: {
+      partitionIndex: 0,
+      errorCode: 0,
+      highWatermark: 2n,
+      lastStableOffset: 2n,
+      logStartOffset: 1n,
+      abortedTransactions: [],
+      preferredReadReplica: -1,
+      records: null,
+    },
+  });
+  assert.deepEqual(successfulOffsets, [['high-watermark', 2n], ['log-start', 1n]]);
+
+  const metadataChangeLog = {
+    logEndOffset: 0n,
+    highWatermark: 0n,
+    logStartOffset: 0n,
+    latestLeaderEpoch: undefined,
+  };
+  const changedMetadata = { partition: 0, leaderId: 2, leaderEpoch: 2, replicas: [1, 2] };
+  const metadataChange = await runWorker({
+    log: metadataChangeLog,
+    metadataAfterResponse: changedMetadata,
+    response: {
+      partitionIndex: 0,
+      errorCode: 0,
+      highWatermark: 0n,
+      lastStableOffset: 0n,
+      logStartOffset: 0n,
+      abortedTransactions: [],
+      preferredReadReplica: -1,
+      records: null,
+    },
+  });
+  assert.equal(metadataChange.requests, 2);
+});

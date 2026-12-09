@@ -1,0 +1,426 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
+import test from 'node:test';
+import { KafkaClient, parseBrokerAddress } from '../dist/client/kafka-client.js';
+import { KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
+import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
+import {
+  KafkaFrameDecoder,
+  encodeFrame,
+  requestHeaderVersionForApi,
+} from '../dist/protocol/frame.js';
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        reject(new Error('Expected a TCP server address'));
+      } else {
+        resolve(address.port);
+      }
+    });
+  });
+}
+
+function apiVersionsResponse(correlationId, apiVersion, errorCode = 0, versionRanges = [
+    { apiKey: 3, minVersion: 0, maxVersion: 0 },
+    { apiKey: 18, minVersion: 0, maxVersion: 5 },
+  ]) {
+  const versions = versionRanges;
+  if (apiVersion === 0) {
+    return new KafkaEncoder().writeInt32(correlationId).writeInt16(0)
+      .writeArray(versions, (version, output) => {
+        output.writeInt16(version.apiKey)
+          .writeInt16(version.minVersion)
+          .writeInt16(version.maxVersion);
+      })
+      .toUint8Array();
+  }
+  const flexibleBody = new KafkaEncoder()
+    .writeInt16(errorCode)
+    .writeCompactArray(versions, (version, output) => {
+      output.writeInt16(version.apiKey)
+        .writeInt16(version.minVersion)
+        .writeInt16(version.maxVersion)
+        .writeTaggedFields();
+    })
+    .writeInt32(0)
+    .writeTaggedFields()
+    .toUint8Array();
+  return new KafkaEncoder()
+    .writeInt32(correlationId)
+    .writeTaggedFields()
+    .writeRawBytes(flexibleBody)
+    .toUint8Array();
+}
+
+function apiVersionsServer(versionRanges) {
+  let connections = 0;
+  const server = createServer((socket) => {
+    connections += 1;
+    const frames = new KafkaFrameDecoder();
+    socket.on('data', (chunk) => {
+      for (const frame of frames.push(chunk)) {
+        const request = new KafkaDecoder(frame);
+        const apiKey = request.readInt16();
+        const apiVersion = request.readInt16();
+        const correlationId = request.readInt32();
+        const headerVersion = requestHeaderVersionForApi(apiKey, apiVersion);
+        if (headerVersion === 1) {
+          request.readNullableString();
+        } else {
+          request.readNullableString();
+          request.readTaggedFields();
+        }
+        assert.equal(apiKey, 18);
+        assert.equal(apiVersion, 0);
+        request.expectEnd('ApiVersions request');
+        socket.write(encodeFrame(apiVersionsResponse(correlationId, 0, 0, versionRanges)));
+      }
+    });
+  });
+  return { server, get connections() { return connections; } };
+}
+
+function metadataResponse(correlationId, port) {
+  return new KafkaEncoder()
+    .writeInt32(correlationId)
+    .writeArray([{ nodeId: 1, host: '127.0.0.1', port }], (broker, output) => {
+      output.writeInt32(broker.nodeId).writeString(broker.host).writeInt32(broker.port);
+    })
+    .writeArray([{
+      errorCode: 0,
+      name: 'events',
+      partitions: [{
+        errorCode: 0,
+        partitionIndex: 0,
+        leaderId: 1,
+        replicas: [1],
+        inSyncReplicas: [1],
+      }],
+    }], (topic, output) => {
+      output.writeInt16(topic.errorCode).writeString(topic.name)
+        .writeArray(topic.partitions, (partition, partitionOutput) => {
+          partitionOutput.writeInt16(partition.errorCode)
+            .writeInt32(partition.partitionIndex)
+            .writeInt32(partition.leaderId)
+            .writeArray(partition.replicas, (id, replicaOutput) => replicaOutput.writeInt32(id))
+            .writeArray(partition.inSyncReplicas, (id, replicaOutput) => replicaOutput.writeInt32(id));
+        });
+    })
+    .toUint8Array();
+}
+
+test('bootstrap negotiates API versions and loads broker and topic metadata', async (t) => {
+  const requestedTopics = [];
+  let port = 0;
+  const server = createServer((socket) => {
+    const frames = new KafkaFrameDecoder();
+    socket.on('data', (chunk) => {
+      for (const frame of frames.push(chunk)) {
+        const request = new KafkaDecoder(frame);
+        const apiKey = request.readInt16();
+        const apiVersion = request.readInt16();
+        const correlationId = request.readInt32();
+        const headerVersion = requestHeaderVersionForApi(apiKey, apiVersion);
+        if (headerVersion === 1) {
+          request.readNullableString();
+        } else {
+          request.readNullableString();
+          request.readTaggedFields();
+        }
+        if (apiKey === 18) {
+          if (apiVersion === 0) {
+            request.expectEnd('ApiVersions request');
+          } else {
+            assert.equal(apiVersion, 3);
+            request.readCompactString();
+            request.readCompactString();
+            request.readTaggedFields();
+            request.expectEnd('ApiVersions v3 request');
+          }
+          socket.write(encodeFrame(apiVersionsResponse(correlationId, apiVersion)));
+        } else if (apiKey === 3) {
+          assert.equal(apiVersion, 0);
+          const topics = request.readArray((input) => input.readString());
+          request.expectEnd('Metadata request');
+          requestedTopics.push(topics);
+          socket.write(encodeFrame(metadataResponse(correlationId, port)));
+        } else {
+          throw new Error(`Unexpected Kafka API key: ${apiKey}`);
+        }
+      }
+    });
+  });
+  port = await listen(server);
+  const client = new KafkaClient({
+    brokers: [`127.0.0.1:${port}`],
+    requestTimeoutMs: 2_000,
+  });
+  t.after(() => {
+    client.disconnect();
+    server.close();
+  });
+
+  await client.connect();
+  assert.equal(client.connected, true);
+  assert.equal(client.apiVersions.find(({ apiKey }) => apiKey === 18)?.maxVersion, 5);
+  assert.equal(client.metadataSnapshot?.brokers[0]?.port, port);
+  assert.equal(client.metadataSnapshot?.topics[0]?.name, 'events');
+
+  const metadata = await client.fetchMetadata(['events']);
+  assert.deepEqual(requestedTopics, [[], ['events']]);
+  assert.deepEqual(metadata.topics[0]?.partitions[0], {
+    errorCode: 0,
+    partitionIndex: 0,
+    leaderId: 1,
+    replicas: [1],
+    inSyncReplicas: [1],
+  });
+});
+
+test('metadata requests fail when connection setup completes without a bootstrap socket', async (t) => {
+  const client = new KafkaClient({ brokers: ['127.0.0.1:9092'] });
+  t.after(() => client.disconnect());
+  client.connect = async () => {};
+  await assert.rejects(client.fetchMetadata(), /bootstrap connection is unavailable/u);
+});
+
+test('broker connection setup replaces stale sockets and reuses an in-flight connection', async (t) => {
+  const fixture = apiVersionsServer([
+    { apiKey: 3, minVersion: 0, maxVersion: 0 },
+    { apiKey: 18, minVersion: 0, maxVersion: 0 },
+  ]);
+  const port = await listen(fixture.server);
+  const client = new KafkaClient({
+    brokers: [`127.0.0.1:${port}`],
+    requestTimeoutMs: 2_000,
+  });
+  t.after(async () => {
+    await client.disconnect();
+    await new Promise((resolve, reject) => fixture.server.close((error) => error ? reject(error) : resolve()));
+  });
+
+  const broker = { nodeId: 2, host: '127.0.0.1', port };
+  const first = await client.connectionForBroker(broker);
+  assert.equal(first.connection.connected, true);
+  assert.equal(first.apiVersions.find(({ apiKey }) => apiKey === 18)?.maxVersion, 0);
+  first.connection.close();
+
+  const second = await client.connectionForBroker(broker);
+  assert.notEqual(second.connection, first.connection);
+  assert.equal(fixture.connections, 2);
+  const pendingBroker = { ...broker, nodeId: 3 };
+  client.pendingNodeConnections.set(pendingBroker.nodeId, Promise.resolve(second));
+  assert.equal(await client.connectionForBroker(pendingBroker), second);
+  client.pendingNodeConnections.delete(pendingBroker.nodeId);
+
+  await client.disconnect();
+  await assert.rejects(client.connectionForBroker(broker), /client is closed/u);
+});
+
+test('bootstrap retries brokers and falls back to legacy versions when the flexible request fails', async (t) => {
+  const unavailableServer = createServer();
+  const unavailablePort = await listen(unavailableServer);
+  await new Promise((resolve, reject) => unavailableServer.close((error) => error ? reject(error) : resolve()));
+  const server = createServer((socket) => {
+    const frames = new KafkaFrameDecoder();
+    socket.on('data', (chunk) => {
+      for (const frame of frames.push(chunk)) {
+        const request = new KafkaDecoder(frame);
+        const apiKey = request.readInt16();
+        const apiVersion = request.readInt16();
+        const correlationId = request.readInt32();
+        const headerVersion = requestHeaderVersionForApi(apiKey, apiVersion);
+        if (headerVersion === 1) {
+          request.readNullableString();
+        } else {
+          request.readNullableString();
+          request.readTaggedFields();
+        }
+        if (apiKey === 18) {
+          if (apiVersion === 0) {
+            request.expectEnd('ApiVersions request');
+            socket.write(encodeFrame(apiVersionsResponse(correlationId, 0)));
+          } else {
+            assert.equal(apiVersion, 3);
+            request.readCompactString();
+            request.readCompactString();
+            request.readTaggedFields();
+            socket.write(encodeFrame(apiVersionsResponse(correlationId, 3, 42)));
+          }
+        } else if (apiKey === 3) {
+          assert.equal(apiVersion, 0);
+          request.readArray((input) => input.readString());
+          request.expectEnd('Metadata request');
+          socket.write(encodeFrame(metadataResponse(correlationId, port)));
+        } else {
+          throw new Error(`Unexpected Kafka API key: ${apiKey}`);
+        }
+      }
+    });
+  });
+  const port = await listen(server);
+  const client = new KafkaClient({
+    brokers: [`127.0.0.1:${unavailablePort}`, `127.0.0.1:${port}`],
+    requestTimeoutMs: 2_000,
+  });
+  t.after(() => {
+    client.disconnect();
+    server.close();
+  });
+
+  await client.connect();
+  assert.equal(client.connected, true);
+  assert.equal(client.apiVersions.find(({ apiKey }) => apiKey === 18)?.maxVersion, 5);
+  assert.equal(client.metadataSnapshot?.brokers[0]?.port, port);
+});
+
+test('bootstrap reports a flexible ApiVersions failure after the broker closes the socket', async (t) => {
+  const server = createServer((socket) => {
+    const frames = new KafkaFrameDecoder();
+    socket.on('data', (chunk) => {
+      for (const frame of frames.push(chunk)) {
+        const request = new KafkaDecoder(frame);
+        const apiKey = request.readInt16();
+        const apiVersion = request.readInt16();
+        const correlationId = request.readInt32();
+        const headerVersion = requestHeaderVersionForApi(apiKey, apiVersion);
+        if (headerVersion === 1) {
+          request.readNullableString();
+        } else {
+          request.readNullableString();
+          request.readTaggedFields();
+        }
+        assert.equal(apiKey, 18);
+        if (apiVersion === 0) {
+          request.expectEnd('ApiVersions request');
+          const versions = [
+            { apiKey: 3, minVersion: 0, maxVersion: 0 },
+            { apiKey: 18, minVersion: 0, maxVersion: 3 },
+          ];
+          socket.write(encodeFrame(apiVersionsResponse(correlationId, 0, 0, versions)));
+        } else {
+          assert.equal(apiVersion, 3);
+          socket.destroy();
+        }
+      }
+    });
+  });
+  const port = await listen(server);
+  const client = new KafkaClient({
+    brokers: [`127.0.0.1:${port}`],
+    requestTimeoutMs: 1_000,
+  });
+  t.after(() => {
+    client.disconnect();
+    server.close();
+  });
+
+  await assert.rejects(client.connect(), AggregateError);
+  assert.equal(client.connected, false);
+});
+
+test('controller bootstrap retries endpoints, coalesces concurrent opens, and reconnects stale connections', async (t) => {
+  const unavailableServer = createServer();
+  const unavailablePort = await listen(unavailableServer);
+  await new Promise((resolve, reject) => unavailableServer.close((error) => error ? reject(error) : resolve()));
+
+  const incompatible = apiVersionsServer([{ apiKey: 3, minVersion: 0, maxVersion: 0 }]);
+  const incompatiblePort = await listen(incompatible.server);
+  const compatible = apiVersionsServer([{ apiKey: 18, minVersion: 0, maxVersion: 0 }]);
+  const compatiblePort = await listen(compatible.server);
+  const client = new KafkaClient({
+    brokers: [],
+    controllers: [
+      `127.0.0.1:${unavailablePort}`,
+      `127.0.0.1:${incompatiblePort}`,
+      `127.0.0.1:${compatiblePort}`,
+    ],
+    connectionTimeoutMs: 500,
+    requestTimeoutMs: 500,
+  });
+  t.after(() => {
+    client.disconnect();
+    incompatible.server.close();
+    compatible.server.close();
+  });
+
+  const [first, concurrent] = await Promise.all([
+    client.connectionForControllerBootstrap(),
+    client.connectionForControllerBootstrap(),
+  ]);
+  assert.equal(first, concurrent);
+  assert.equal(incompatible.connections, 1);
+  assert.equal(compatible.connections, 1);
+  assert.equal(await client.connectionForControllerBootstrap(), first);
+
+  first.connection.close();
+  const reopened = await client.connectionForControllerBootstrap();
+  assert.notEqual(reopened, first);
+  assert.equal(compatible.connections, 2);
+
+  client.disconnect();
+  await assert.rejects(client.connectionForControllerBootstrap(), /client is closed/u);
+
+  const noControllers = new KafkaClient({ brokers: ['127.0.0.1:9092'] });
+  t.after(() => noControllers.disconnect());
+  await assert.rejects(noControllers.connectionForControllerBootstrap(), /Controller bootstrap addresses are required/u);
+});
+
+test('bootstrap addresses accept hostnames, IPv4, and bracketed IPv6', () => {
+  assert.deepEqual(parseBrokerAddress('broker.example:9092'), {
+    host: 'broker.example',
+    port: 9092,
+  });
+  assert.deepEqual(parseBrokerAddress('127.0.0.1:9093'), {
+    host: '127.0.0.1',
+    port: 9093,
+  });
+  assert.deepEqual(parseBrokerAddress('[::1]:9094'), {
+    host: '::1',
+    port: 9094,
+  });
+  assert.throws(() => parseBrokerAddress('broker.example'), /Invalid Kafka bootstrap port/u);
+  assert.throws(() => parseBrokerAddress('::1:9092'), /Invalid Kafka bootstrap address/u);
+});
+
+test('client reports failed bootstrap routes and missing broker responses', async (t) => {
+  const broker = { nodeId: 1, host: '127.0.0.1', port: 9092 };
+  const unavailableServer = createServer();
+  const unavailablePort = await listen(unavailableServer);
+  await new Promise((resolve, reject) => unavailableServer.close((error) => error ? reject(error) : resolve()));
+  const unavailable = new KafkaClient({
+    brokers: [`127.0.0.1:${unavailablePort}`],
+    connectionTimeoutMs: 100,
+    requestTimeoutMs: 100,
+  });
+  t.after(() => unavailable.disconnect());
+  await assert.rejects(unavailable.connect(), AggregateError);
+
+  const controllerOnly = new KafkaClient({ controllers: ['127.0.0.1:9093'] });
+  t.after(() => controllerOnly.disconnect());
+  await assert.rejects(controllerOnly.connect(), /broker bootstrap addresses are required/u);
+
+  const withoutConnection = new KafkaClient({ brokers: ['127.0.0.1:9092'] });
+  withoutConnection.connect = async () => {};
+  await assert.rejects(withoutConnection.requestBootstrapBroker(3, { minimum: 0, maximum: 0 }, new Uint8Array()),
+    KafkaTransportError);
+  withoutConnection.requestToBroker = async () => undefined;
+  await assert.rejects(withoutConnection.requestBroker(broker, 3, { minimum: 0, maximum: 0 }, new Uint8Array()),
+    KafkaProtocolError);
+
+  const lostBrokerConnection = new KafkaClient({ brokers: ['127.0.0.1:9092'] });
+  lostBrokerConnection.connect = async () => {};
+  lostBrokerConnection.connectionForBroker = async () => ({
+    apiVersions: [{ apiKey: 55, minVersion: 0, maxVersion: 0 }],
+    connection: { connected: false, async request() { throw new Error('connection closed'); } },
+  });
+  lostBrokerConnection.nodeConnections.set(broker.nodeId, { stale: true });
+  await assert.rejects(lostBrokerConnection.requestBrokerWithVersion(broker, 55, { minimum: 0, maximum: 0 }, () => new Uint8Array()),
+    /connection closed/u);
+  assert.equal(lostBrokerConnection.nodeConnections.has(broker.nodeId), false);
+});

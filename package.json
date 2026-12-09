@@ -1,0 +1,76 @@
+{
+  "name": "kafka-typescript",
+  "version": "0.1.0",
+  "description": "A TypeScript Kafka broker and client built on the Apache Kafka protocol",
+  "keywords": [
+    "apache-kafka",
+    "kafka",
+    "kafka-broker",
+    "kafka-client",
+    "producer",
+    "consumer",
+    "typescript"
+  ],
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "files": [
+    "dist/",
+    "docs/",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol/index.d.ts",
+      "default": "./dist/protocol/index.js"
+    },
+    "./protocol/*": {
+      "types": "./dist/protocol/*.d.ts",
+      "default": "./dist/protocol/*.js"
+    }
+  },
+  "bin": {
+    "kafka-server": "./dist/bin/kafka-server.js",
+    "kafka-storage": "./dist/bin/kafka-storage.js"
+  },
+  "scripts": {
+    "prebuild": "node scripts/clean-dist.mjs",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "start": "node dist/bin/kafka-server.js",
+    "coverage": "npm run build && node --test --experimental-test-coverage \"test/**/*.test.mjs\"",
+    "test": "npm run build && node --test \"test/**/*.test.mjs\"",
+    "test:kafka4": "npm run build && node --test test/compat/kafka4.integration.mjs test/compat/kafka4-broker.integration.mjs",
+    "test:multi-broker": "npm run build && node --test test/compat/multi-broker.integration.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/lz4js": "^0.2.2",
+    "@types/node": "^22.20.0",
+    "@types/snappyjs": "^0.7.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0"
+  },
+  "dependencies": {
+    "lz4js": "^0.2.0",
+    "re2js": "^2.10.0",
+    "snappyjs": "^0.7.0"
+  }
+}

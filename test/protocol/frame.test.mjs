@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { KafkaProtocolError } from '../../dist/errors.js';
+import { KafkaDecoder, KafkaEncoder } from '../../dist/protocol/codec.js';
+import {
+  KafkaFrameDecoder,
+  decodeResponseBody,
+  encodeFrame,
+  encodeRequestFrame,
+  requestHeaderVersionForApi,
+  responseHeaderVersionForApi,
+} from '../../dist/protocol/frame.js';
+
+test('frame encoding prefixes the message length as a big-endian int32', () => {
+  assert.deepEqual(encodeFrame(Uint8Array.of(1, 2, 3)), Uint8Array.of(0, 0, 0, 3, 1, 2, 3));
+});
+
+test('frame decoder handles partial reads and multiple frames in one read', () => {
+  const first = encodeFrame(Uint8Array.of(1, 2));
+  const second = encodeFrame(Uint8Array.of(3, 4, 5));
+  const decoder = new KafkaFrameDecoder();
+
+  assert.deepEqual(decoder.push(first.subarray(0, 2)), []);
+  assert.deepEqual(decoder.push(first.subarray(2)), [Uint8Array.of(1, 2)]);
+  assert.deepEqual(decoder.push(second), [Uint8Array.of(3, 4, 5)]);
+});
+
+test('frame decoder retains a partial body after reading a complete header', () => {
+  const frame = encodeFrame(Uint8Array.of(1, 2, 3));
+  const decoder = new KafkaFrameDecoder();
+  assert.deepEqual(decoder.push(frame.subarray(0, 5)), []);
+  assert.deepEqual(decoder.push(frame.subarray(5)), [Uint8Array.of(1, 2, 3)]);
+});
+
+test('frame decoder assembles large bodies across incremental reads', () => {
+  const body = Uint8Array.from({ length: 1024 * 1024 }, (_, index) => index & 0xff);
+  const frame = encodeFrame(body, body.byteLength);
+  const decoder = new KafkaFrameDecoder(body.byteLength);
+  const frames = [];
+
+  for (let offset = 0; offset < frame.byteLength; offset += 4_096) {
+    frames.push(...decoder.push(frame.subarray(offset, offset + 4_096)));
+  }
+
+  assert.deepEqual(frames, [body]);
+});
+
+test('frame decoder releases drained buffers above its idle retention limit', () => {
+  const body = new Uint8Array(256 * 1024);
+  const decoder = new KafkaFrameDecoder(body.byteLength);
+
+  assert.deepEqual(decoder.push(encodeFrame(body, body.byteLength)), [body]);
+  assert.equal(decoder.pending.byteLength, 0);
+});
+
+test('frame decoder validates declared lengths', () => {
+  const decoder = new KafkaFrameDecoder(4);
+  assert.throws(() => decoder.push(Uint8Array.of(0xff, 0xff, 0xff, 0xff)), KafkaProtocolError);
+  assert.throws(() => decoder.push(Uint8Array.of(0, 0, 0, 5)), KafkaProtocolError);
+});
+
+test('frame decoder checks dynamic size limits before buffering declared frame bodies', () => {
+  let maxFrameBytes = 4;
+  const decoder = new KafkaFrameDecoder(() => maxFrameBytes);
+  assert.throws(() => decoder.push(Uint8Array.of(0, 0, 0, 5)), /Invalid Kafka frame length: 5/u);
+
+  assert.deepEqual(decoder.push(Uint8Array.of(0, 0, 0, 4)), []);
+  maxFrameBytes = 3;
+  assert.throws(() => decoder.push(Uint8Array.of(1)), /Invalid Kafka frame length: 4/u);
+  assert.throws(() => new KafkaFrameDecoder(() => 0), /positive safe integer/u);
+});
+
+test('frame limits, reset, and API header version mappings are enforced', () => {
+  assert.throws(() => encodeFrame(new Uint8Array(), -1), /non-negative safe integer/u);
+  assert.throws(() => encodeFrame(Uint8Array.of(1), 0), /exceeds the configured size limit/u);
+  assert.throws(() => new KafkaFrameDecoder(0), /positive safe integer/u);
+
+  const decoder = new KafkaFrameDecoder(4);
+  assert.deepEqual(decoder.push(new Uint8Array()), []);
+  assert.deepEqual(decoder.push(Uint8Array.of(0, 0)), []);
+  decoder.reset();
+  assert.deepEqual(decoder.push(encodeFrame(Uint8Array.of(5), 4)), [Uint8Array.of(5)]);
+
+  assert.equal(requestHeaderVersionForApi(0, 9), 2);
+  assert.equal(requestHeaderVersionForApi(0, 8), 1);
+  assert.equal(requestHeaderVersionForApi(999, 100), 1);
+  assert.equal(responseHeaderVersionForApi(18, 9), 0);
+  assert.equal(responseHeaderVersionForApi(0, 9), 1);
+  assert.equal(responseHeaderVersionForApi(0, 8), 0);
+});
+
+test('request headers encode classic and flexible client IDs', () => {
+  const classic = encodeRequestFrame({
+    apiKey: 3,
+    apiVersion: 1,
+    correlationId: 9,
+    clientId: 'client',
+    headerVersion: 1,
+  }, Uint8Array.of(0xaa));
+  const classicDecoder = new KafkaDecoder(classic.subarray(4));
+  assert.equal(classicDecoder.readInt16(), 3);
+  assert.equal(classicDecoder.readInt16(), 1);
+  assert.equal(classicDecoder.readInt32(), 9);
+  assert.equal(classicDecoder.readNullableString(), 'client');
+  assert.deepEqual(classicDecoder.readRawBytes(classicDecoder.remaining), Uint8Array.of(0xaa));
+
+  const flexible = encodeRequestFrame({
+    apiKey: 3,
+    apiVersion: 9,
+    correlationId: 10,
+    clientId: 'client',
+    headerVersion: 2,
+  }, new Uint8Array(0));
+  const flexibleDecoder = new KafkaDecoder(flexible.subarray(4));
+  assert.equal(flexibleDecoder.readInt16(), 3);
+  assert.equal(flexibleDecoder.readInt16(), 9);
+  assert.equal(flexibleDecoder.readInt32(), 10);
+  assert.deepEqual([...flexible.subarray(12, 14)], [0, 6]);
+  assert.equal(flexibleDecoder.readNullableString(), 'client');
+  assert.deepEqual([...flexibleDecoder.readTaggedFields()], []);
+  flexibleDecoder.expectEnd();
+});
+
+test('response decoding validates correlation IDs and flexible headers', () => {
+  const response = new KafkaEncoder()
+    .writeInt32(42)
+    .writeTaggedFields(new Map([[2, Uint8Array.of(7)]]))
+    .writeInt16(5)
+    .toUint8Array();
+
+  assert.deepEqual(decodeResponseBody(response, 42, 1), Uint8Array.of(0, 5));
+  assert.throws(() => decodeResponseBody(response, 43, 1), KafkaProtocolError);
+  assert.deepEqual(decodeResponseBody(new KafkaEncoder().writeInt32(7).writeInt8(9).toUint8Array(), 7, 0),
+    Uint8Array.of(9));
+});
+
+test('request header version zero omits the client ID field and rejects unknown versions', () => {
+  const frame = encodeRequestFrame({
+    apiKey: 3,
+    apiVersion: 0,
+    correlationId: 11,
+    clientId: 'ignored',
+    headerVersion: 0,
+  }, Uint8Array.of(4));
+  const decoder = new KafkaDecoder(frame.subarray(4));
+  assert.equal(decoder.readInt16(), 3);
+  assert.equal(decoder.readInt16(), 0);
+  assert.equal(decoder.readInt32(), 11);
+  assert.deepEqual(decoder.readRawBytes(decoder.remaining), Uint8Array.of(4));
+  assert.throws(() => encodeRequestFrame({
+    apiKey: 3,
+    apiVersion: 0,
+    correlationId: 11,
+    clientId: null,
+    headerVersion: 3,
+  }, new Uint8Array()), /Unsupported Kafka request header version/u);
+});

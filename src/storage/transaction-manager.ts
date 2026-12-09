@@ -1,0 +1,1255 @@
+import { mkdir, readFile, rename } from 'node:fs/promises';
+import { join } from 'node:path';
+import { RE2JS } from 're2js';
+import { KafkaProduceError, KafkaProtocolError } from '../errors.js';
+import { decodeTransactionLogRecord, encodeTransactionLogKey, encodeTransactionLogValue,
+  transactionStatePartition, type KafkaTransactionLogState, type KafkaTransactionPartition,
+  type KafkaTransactionStatus } from '../protocol/transaction-state.js';
+import { encodeRecordBatch, type KafkaProduceMessage } from '../protocol/produce.js';
+import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
+import type {
+  KafkaDescribeTransactionState,
+  KafkaListTransactionsRequest,
+  KafkaListTransactionsResponse,
+  KafkaListedTransaction,
+} from '../protocol/transaction-admin.js';
+import type { KafkaLogManager } from './log-manager.js';
+import type { KafkaPartitionLog } from './partition-log.js';
+import type { KafkaProducerIdManager } from './producer-id-manager.js';
+
+const stateFilename = 'transaction-state.json';
+const transactionStateTopic = '__transaction_state';
+const transactionStateTopicPartitions = 50;
+const consumerOffsetsTopic = '__consumer_offsets';
+const invalidRequest = 42;
+const coordinatorNotAvailable = 15;
+const requestTimedOut = 7;
+const notCoordinator = 16;
+const invalidTransactionState = 48;
+const concurrentTransactions = 51;
+const invalidTransactionTimeout = 50;
+const invalidProducerIdMapping = 58;
+const producerFenced = 90;
+const unsupportedVersion = 35;
+const transactionalIdAuthorizationFailed = 53;
+const defaultMaxTransactionTimeoutMs = 900_000;
+const maxTransactionTimeoutMs = 0x7fff_ffff;
+const transactionalIdNotFound = 105;
+const invalidRegularExpression = 128;
+const transactionStateWriteTimeoutMs = 30_000;
+
+const transactionStateNames: Readonly<Record<KafkaTransactionStatus, string>> = {
+  empty: 'Empty',
+  ongoing: 'Ongoing',
+  preparing_commit: 'PrepareCommit',
+  preparing_abort: 'PrepareAbort',
+  complete_commit: 'CompleteCommit',
+  complete_abort: 'CompleteAbort',
+};
+const validTransactionStateNames = new Set([
+  ...Object.values(transactionStateNames),
+  'Dead',
+  'PrepareEpochFence',
+]);
+
+type TransactionPartition = KafkaTransactionPartition;
+
+interface TransactionState extends KafkaTransactionLogState {
+  readonly previousProducerId: bigint;
+  readonly nextProducerId: bigint;
+  readonly nextProducerEpoch: number;
+  readonly clientTransactionVersion: number;
+  readonly lastOutcome: 'commit' | 'abort' | null;
+}
+
+interface PersistedTransactionState {
+  readonly version: 1;
+  readonly transactions: readonly {
+    readonly transactionalId: string;
+    readonly producerId: string;
+    readonly producerEpoch: number;
+    readonly previousProducerId?: string;
+    readonly nextProducerId?: string;
+    readonly nextProducerEpoch?: number;
+    readonly clientTransactionVersion?: number;
+    readonly transactionTimeoutMs: number;
+    readonly transactionStartTimeMs: number | null;
+    readonly status: KafkaTransactionStatus;
+    readonly partitions: readonly TransactionPartition[];
+    readonly lastOutcome: 'commit' | 'abort' | null;
+    readonly lastUpdateTimeMs?: number;
+  }[];
+}
+
+export interface KafkaTransactionProducerIdentity {
+  readonly errorCode: number;
+  readonly producerId: bigint;
+  readonly producerEpoch: number;
+}
+
+export interface KafkaTransactionManagerOptions {
+  readonly brokerId?: number;
+  readonly maxTransactionTimeoutMs?: number;
+  readonly transaction2PcEnabled?: boolean;
+  readonly writeTransactionMarkers: (request: KafkaTransactionMarkerDispatch) => Promise<void>;
+}
+
+export interface KafkaTransactionMarkerDispatch {
+  readonly transactionalId: string;
+  readonly producerId: bigint;
+  readonly producerEpoch: number;
+  readonly committed: boolean;
+  readonly coordinatorEpoch: number;
+  readonly transactionVersion: number;
+  readonly partitions: readonly KafkaTransactionPartition[];
+}
+
+export class KafkaTransactionManager {
+  private transactions: Map<string, TransactionState>;
+  private tail: Promise<void> = Promise.resolve();
+  private expirationTimer: ReturnType<typeof setInterval> | undefined;
+  private expirationCheckPending = false;
+  private closed = false;
+  private readonly loadedStateOffsets: Map<number, bigint>;
+  private readonly loadedCoordinatorEpochs: Map<number, number>;
+  private readonly transactionStatePartitionById: Map<string, number>;
+
+  private constructor(
+    private readonly logDirectory: string,
+    private readonly logManager: KafkaLogManager,
+    private readonly producerIdManager: KafkaProducerIdManager,
+    transactions: Map<string, TransactionState>,
+    loadedStateOffsets: Map<number, bigint>,
+    loadedCoordinatorEpochs: Map<number, number>,
+    transactionStatePartitionById: Map<string, number>,
+    private readonly brokerId: number | undefined,
+    private readonly maxTransactionTimeoutMs: number,
+    private readonly transaction2PcEnabled: boolean,
+    private readonly writeTransactionMarkers: (request: KafkaTransactionMarkerDispatch) => Promise<void>,
+  ) {
+    this.transactions = transactions;
+    this.loadedStateOffsets = loadedStateOffsets;
+    this.loadedCoordinatorEpochs = loadedCoordinatorEpochs;
+    this.transactionStatePartitionById = transactionStatePartitionById;
+  }
+
+  static async open(
+    logDirectory: string,
+    logManager: KafkaLogManager,
+    producerIdManager: KafkaProducerIdManager,
+    isControllerLeader = true,
+    options: KafkaTransactionManagerOptions,
+  ): Promise<KafkaTransactionManager> {
+    if (options.brokerId !== undefined &&
+      (!Number.isSafeInteger(options.brokerId) || options.brokerId < 0 || options.brokerId > 0x7fff_ffff)) {
+      throw new KafkaProtocolError('Kafka transaction coordinator broker ID must be a non-negative INT32');
+    }
+    const maxTransactionTimeoutMs = options.maxTransactionTimeoutMs ?? defaultMaxTransactionTimeoutMs;
+    const transaction2PcEnabled = options.transaction2PcEnabled ?? false;
+    if (!Number.isSafeInteger(maxTransactionTimeoutMs) || maxTransactionTimeoutMs < 1 ||
+      maxTransactionTimeoutMs > 0x7fff_ffff) {
+      throw new KafkaProtocolError('Kafka maximum transaction timeout must be a positive INT32');
+    }
+    await mkdir(logDirectory, { recursive: true });
+    const localTopic = logManager.getTopic(transactionStateTopic);
+    const statePartitions = localTopic ?? (isControllerLeader
+      ? await logManager.ensureTopic(transactionStateTopic, transactionStateTopicPartitions)
+      : []);
+    const transactions = new Map<string, TransactionState>();
+    const loadedStateOffsets = new Map<number, bigint>();
+    const loadedCoordinatorEpochs = new Map<number, number>();
+    const transactionStatePartitionById = new Map<string, number>();
+    let stateTopicHasRecords = false;
+    for (const [partitionIndex, partitionLog] of statePartitions.entries()) {
+      if (!partitionLog) {
+        continue;
+      }
+      const committedEndOffset = partitionLog.highWatermark;
+      if (committedEndOffset < partitionLog.logStartOffset || committedEndOffset > partitionLog.logEndOffset) {
+        throw new KafkaProtocolError('Kafka transaction state high watermark is outside the log bounds');
+      }
+      let offset = partitionLog.logStartOffset;
+      while (offset < committedEndOffset) {
+        const fetched = await partitionLog.fetch(offset, logManager.maxBatchBytes);
+        if (!fetched.records) {
+          throw new KafkaProtocolError('Kafka transaction state log ended before its high watermark');
+        }
+        const decoded = decodeRecordSetWithPosition(fetched.records);
+        if (decoded.nextOffset === null || decoded.nextOffset <= offset || decoded.nextOffset > committedEndOffset) {
+          throw new KafkaProtocolError('Kafka transaction state log has an invalid offset sequence');
+        }
+        for (const record of decoded.records) {
+          if (record.key === null) {
+            throw new KafkaProtocolError('Kafka transaction state log contains a null key');
+          }
+          stateTopicHasRecords = true;
+          const decodedRecord = decodeTransactionLogRecord(record.key, record.value);
+          if (decodedRecord.state === null) {
+            transactions.delete(decodedRecord.transactionalId);
+            transactionStatePartitionById.delete(decodedRecord.transactionalId);
+          } else {
+            transactions.set(decodedRecord.transactionalId, {
+              ...decodedRecord.state,
+              previousProducerId: decodedRecord.state.previousProducerId ?? -1n,
+              nextProducerId: decodedRecord.state.nextProducerId ?? -1n,
+              nextProducerEpoch: decodedRecord.state.nextProducerEpoch ?? -1,
+              clientTransactionVersion: decodedRecord.state.clientTransactionVersion ?? 0,
+              lastOutcome: outcomeFor(decodedRecord.state.status),
+            });
+            transactionStatePartitionById.set(decodedRecord.transactionalId, partitionIndex);
+          }
+        }
+        offset = decoded.nextOffset;
+      }
+      loadedStateOffsets.set(partitionIndex, committedEndOffset);
+      const stateMetadata = logManager.getTopicPartitionMetadata(transactionStateTopic);
+      const coordinatorEpoch = stateMetadata[partitionIndex]?.leaderEpoch;
+      if (coordinatorEpoch !== undefined) {
+        loadedCoordinatorEpochs.set(partitionIndex, coordinatorEpoch);
+      }
+    }
+    const manager = new KafkaTransactionManager(
+      logDirectory,
+      logManager,
+      producerIdManager,
+      transactions,
+      loadedStateOffsets,
+      loadedCoordinatorEpochs,
+      transactionStatePartitionById,
+      options.brokerId,
+      maxTransactionTimeoutMs,
+      transaction2PcEnabled,
+      options.writeTransactionMarkers,
+    );
+    if (!stateTopicHasRecords && statePartitions.length > 0) {
+      const legacyStates = await manager.readLegacyStates();
+      for (const state of legacyStates) {
+        await manager.replaceState(state.transactionalId, state);
+      }
+      if (legacyStates.length > 0) {
+        await manager.archiveLegacyState();
+      }
+    }
+    manager.expirationTimer = setInterval(() => {
+      if (manager.expirationCheckPending) {
+        return;
+      }
+      manager.expirationCheckPending = true;
+      void manager.enqueue(() => manager.abortExpiredTransactions())
+        .catch(() => undefined)
+        .finally(() => {
+          manager.expirationCheckPending = false;
+        });
+    }, 1_000);
+    manager.expirationTimer.unref?.();
+    return manager;
+  }
+
+  initProducerId(
+    transactionalId: string,
+    transactionTimeoutMs: number,
+    options: {
+      readonly enable2Pc?: boolean;
+      readonly keepPreparedTxn?: boolean;
+      readonly expectedProducerId?: bigint;
+      readonly expectedProducerEpoch?: number;
+    } = {},
+  ): Promise<KafkaTransactionProducerIdentity> {
+    return this.enqueue(async () => {
+      if (transactionalId.length === 0) {
+        return { errorCode: invalidRequest, producerId: -1n, producerEpoch: -1 };
+      }
+      try {
+        await this.refreshCoordinatorState(transactionalId);
+      } catch (cause) {
+        return {
+          errorCode: cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable,
+          producerId: -1n,
+          producerEpoch: -1,
+        };
+      }
+      if (options.enable2Pc && !this.transaction2PcEnabled) {
+        return { errorCode: transactionalIdAuthorizationFailed, producerId: -1n, producerEpoch: -1 };
+      }
+      if (options.keepPreparedTxn) {
+        return { errorCode: unsupportedVersion, producerId: -1n, producerEpoch: -1 };
+      }
+      if (!options.enable2Pc && (!Number.isSafeInteger(transactionTimeoutMs) || transactionTimeoutMs < 1 ||
+        transactionTimeoutMs > this.maxTransactionTimeoutMs)) {
+        return { errorCode: invalidTransactionTimeout, producerId: -1n, producerEpoch: -1 };
+      }
+
+      const existing = this.transactions.get(transactionalId);
+      const expectedProducerId = options.expectedProducerId;
+      const expectedProducerEpoch = options.expectedProducerEpoch;
+      if ((expectedProducerId === undefined) !== (expectedProducerEpoch === undefined)) {
+        return { errorCode: invalidRequest, producerId: -1n, producerEpoch: -1 };
+      }
+      if (existing && expectedProducerId !== undefined &&
+        (expectedProducerId !== existing.producerId || expectedProducerEpoch !== existing.producerEpoch)) {
+        return { errorCode: producerFenced, producerId: -1n, producerEpoch: -1 };
+      }
+      if (existing) {
+        if (existing.status === 'ongoing') {
+          await this.finishTransaction(existing, false, this.transactionVersionLevel());
+        } else if (existing.status === 'preparing_commit' || existing.status === 'preparing_abort') {
+          await this.finishTransaction(existing, existing.status === 'preparing_commit');
+        }
+      }
+      const settled = this.transactions.get(transactionalId);
+      let producerId: bigint;
+      let producerEpoch: number;
+      if (!settled) {
+        producerId = await this.producerIdManager.allocate();
+        producerEpoch = 0;
+      } else if (settled.producerEpoch >= 0x7ffe) {
+        producerId = await this.producerIdManager.allocate();
+        producerEpoch = 0;
+      } else {
+        producerId = settled.producerId;
+        producerEpoch = settled.producerEpoch + 1;
+      }
+      const next: TransactionState = {
+        transactionalId,
+        producerId,
+        producerEpoch,
+        previousProducerId: settled?.producerId ?? -1n,
+        nextProducerId: -1n,
+        nextProducerEpoch: -1,
+        clientTransactionVersion: 0,
+        transactionTimeoutMs: options.enable2Pc ? maxTransactionTimeoutMs : transactionTimeoutMs,
+        transactionStartTimeMs: null,
+        status: 'empty',
+        partitions: [],
+        lastOutcome: null,
+        lastUpdateTimeMs: Date.now(),
+      };
+      await this.replaceState(transactionalId, next);
+      return { errorCode: 0, producerId, producerEpoch };
+    });
+  }
+
+  transactionCoordinatorError(transactionalId: string): number {
+    try {
+      this.assertStateTopicAvailable(transactionalId);
+      return 0;
+    } catch (cause) {
+      return cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
+    }
+  }
+
+  describeTransaction(transactionalId: string): KafkaDescribeTransactionState {
+    const emptyResult: KafkaDescribeTransactionState = {
+      errorCode: 0,
+      transactionalId,
+      transactionState: '',
+      transactionTimeoutMs: 0,
+      transactionStartTimeMs: -1n,
+      producerId: -1n,
+      producerEpoch: -1,
+      topics: [],
+    };
+    if (transactionalId.length === 0) {
+      return { ...emptyResult, errorCode: invalidRequest };
+    }
+    const coordinatorError = this.transactionCoordinatorError(transactionalId);
+    if (coordinatorError !== 0) {
+      return { ...emptyResult, errorCode: coordinatorError };
+    }
+    const state = this.transactions.get(transactionalId);
+    if (!state) {
+      return { ...emptyResult, errorCode: transactionalIdNotFound };
+    }
+    const groupedPartitions = new Map<string, number[]>();
+    for (const partition of state.partitions) {
+      const partitions = groupedPartitions.get(partition.topic) ?? [];
+      partitions.push(partition.partition);
+      groupedPartitions.set(partition.topic, partitions);
+    }
+    const topics = [...groupedPartitions]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([name, partitions]) => ({ name, partitions: partitions.sort((left, right) => left - right) }));
+    return {
+      errorCode: 0,
+      transactionalId,
+      transactionState: transactionStateNames[state.status],
+      transactionTimeoutMs: state.transactionTimeoutMs,
+      transactionStartTimeMs: BigInt(state.transactionStartTimeMs ?? -1),
+      producerId: state.producerId,
+      producerEpoch: state.producerEpoch,
+      topics,
+    };
+  }
+
+  describeTransactionAsync(transactionalId: string): Promise<KafkaDescribeTransactionState> {
+    return this.enqueue(async () => {
+      if (transactionalId.length === 0) {
+        return this.describeTransaction(transactionalId);
+      }
+      try {
+        await this.refreshCoordinatorState(transactionalId);
+      } catch (cause) {
+        const errorCode = cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
+        return {
+          errorCode,
+          transactionalId,
+          transactionState: '',
+          transactionTimeoutMs: 0,
+          transactionStartTimeMs: -1n,
+          producerId: -1n,
+          producerEpoch: -1,
+          topics: [],
+        };
+      }
+      return this.describeTransaction(transactionalId);
+    });
+  }
+
+  listTransactions(request: KafkaListTransactionsRequest): KafkaListTransactionsResponse {
+    const partitions = this.logManager.getTopic(transactionStateTopic);
+    if (!partitions || partitions.length === 0) {
+      return {
+        throttleTimeMs: 0,
+        errorCode: coordinatorNotAvailable,
+        unknownStateFilters: [],
+        transactionStates: [],
+      };
+    }
+
+    const stateFilters = request.stateFilters ?? [];
+    const acceptedStateFilters = new Set(stateFilters.filter((state) => validTransactionStateNames.has(state)));
+    const unknownStateFilters = [...new Set(stateFilters.filter((state) => !validTransactionStateNames.has(state)))];
+    const producerIdFilters = new Set(request.producerIdFilters ?? []);
+    const durationFilterMs = request.durationFilterMs ?? -1n;
+    let transactionIdPattern: RE2JS | undefined;
+    if (request.transactionalIdPattern) {
+      try {
+        transactionIdPattern = RE2JS.compile(request.transactionalIdPattern);
+      } catch {
+        return {
+          throttleTimeMs: 0,
+          errorCode: invalidRegularExpression,
+          unknownStateFilters: [],
+          transactionStates: [],
+        };
+      }
+    }
+
+    const now = BigInt(Date.now());
+    const transactionStates: KafkaListedTransaction[] = [];
+    for (const state of this.transactions.values()) {
+      const partition = transactionStatePartition(state.transactionalId, partitions.length);
+      if (this.brokerId !== undefined) {
+        const leaderId = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[partition]?.leaderId;
+        if (leaderId !== this.brokerId) {
+          continue;
+        }
+      }
+      const stateName = transactionStateNames[state.status];
+      if (producerIdFilters.size > 0 && !producerIdFilters.has(state.producerId)) {
+        continue;
+      }
+      if (stateFilters.length > 0 && !acceptedStateFilters.has(stateName)) {
+        continue;
+      }
+      if (durationFilterMs >= 0n && now - BigInt(state.transactionStartTimeMs ?? -1) <= durationFilterMs) {
+        continue;
+      }
+      if (transactionIdPattern && !transactionIdPattern.testExact(state.transactionalId)) {
+        continue;
+      }
+      transactionStates.push({
+        transactionalId: state.transactionalId,
+        producerId: state.producerId,
+        transactionState: stateName,
+      });
+    }
+    transactionStates.sort((left, right) => left.transactionalId.localeCompare(right.transactionalId));
+    return { throttleTimeMs: 0, errorCode: 0, unknownStateFilters, transactionStates };
+  }
+
+  listTransactionsAsync(request: KafkaListTransactionsRequest): Promise<KafkaListTransactionsResponse> {
+    return this.enqueue(async () => {
+      const current = this.listTransactions(request);
+      if (current.errorCode !== 0) {
+        return current;
+      }
+      try {
+        await this.refreshAllCoordinatorPartitions();
+      } catch (cause) {
+        return {
+          ...current,
+          errorCode: cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable,
+          transactionStates: [],
+        };
+      }
+      return this.listTransactions(request);
+    });
+  }
+
+  validateTransactionalOffsetCommit(
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+  ): Promise<number> {
+    return this.enqueue(async () => {
+      try {
+        await this.refreshCoordinatorState(transactionalId);
+      } catch (cause) {
+        return cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
+      }
+      const current = this.transactions.get(transactionalId);
+      const identityError = validateProducer(current, producerId, producerEpoch);
+      if (identityError !== 0 || !current) {
+        return identityError;
+      }
+      return current.status === 'ongoing' ? 0 : invalidTransactionState;
+    });
+  }
+
+  addPartitions(
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+    partitions: readonly TransactionPartition[],
+  ): Promise<number> {
+    return this.enqueue(async () => {
+      try {
+        await this.refreshCoordinatorState(transactionalId);
+      } catch (cause) {
+        return cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
+      }
+      const current = this.transactions.get(transactionalId);
+      if (!current) {
+        return invalidProducerIdMapping;
+      }
+      const identityError = validateProducer(current, producerId, producerEpoch);
+      if (identityError !== 0) {
+        return identityError;
+      }
+      if (current.status === 'preparing_commit' || current.status === 'preparing_abort') {
+        return concurrentTransactions;
+      }
+      const nextPartitions = new Map(current.partitions.map((partition) => [partitionKey(partition), partition]));
+      for (const partition of partitions) {
+        nextPartitions.set(partitionKey(partition), partition);
+      }
+      if ((current.status === 'ongoing' || current.status === 'complete_commit' ||
+        current.status === 'complete_abort' || current.status === 'empty') &&
+        partitions.length === 0) {
+        return 0;
+      }
+      if (current.status === 'ongoing' && nextPartitions.size === current.partitions.length) {
+        return 0;
+      }
+      await this.replaceState(transactionalId, {
+        ...current,
+        status: 'ongoing',
+        previousProducerId: current.producerId,
+        nextProducerId: -1n,
+        nextProducerEpoch: -1,
+        clientTransactionVersion: 0,
+        transactionStartTimeMs: current.status !== 'ongoing' && partitions.length > 0
+          ? Date.now()
+          : current.transactionStartTimeMs,
+        partitions: [...nextPartitions.values()],
+      });
+      return 0;
+    });
+  }
+
+  addOffsetsToTransaction(
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+    groupOffsetPartition: number,
+  ): Promise<number> {
+    return this.addPartitions(transactionalId, producerId, producerEpoch, [{
+      topic: consumerOffsetsTopic,
+      partition: groupOffsetPartition,
+    }]);
+  }
+
+  appendTransactional(
+    transactionalId: string,
+    topic: string,
+    partition: number,
+    recordSet: Uint8Array,
+    leaderEpoch: number,
+  ): Promise<bigint> {
+    return this.enqueue(async () => {
+      if (this.brokerId === undefined) {
+        this.assertStateTopicAvailable(transactionalId);
+      } else if (transactionalId.length === 0) {
+        throw new KafkaProduceError(invalidTransactionState, 'Kafka transactional Produce ID is empty');
+      }
+      const batches = decodeRecordSetWithPosition(recordSet).batches;
+      const producerId = batches[0]?.producerId;
+      const producerEpoch = batches[0]?.producerEpoch;
+      if (producerId === undefined || producerEpoch === undefined || batches.length === 0 ||
+        batches.some((batch) => !batch.isTransactional || batch.isControlBatch ||
+          batch.producerId !== producerId || batch.producerEpoch !== producerEpoch)) {
+        throw new KafkaProduceError(invalidTransactionState,
+          'Kafka transactional Produce batch metadata is invalid');
+      }
+      if (this.brokerId === undefined) {
+        const current = this.transactions.get(transactionalId);
+        const identityError = validateProducer(current, producerId, producerEpoch);
+        if (identityError !== 0 || current?.status !== 'ongoing' ||
+          !current.partitions.some((entry) => entry.topic === topic && entry.partition === partition)) {
+          throw new KafkaProduceError(identityError || invalidTransactionState,
+            'Kafka transactional Produce request does not match an active transaction');
+        }
+      }
+      const log = this.logManager.getTopic(topic)?.[partition];
+      if (!log) {
+        throw new KafkaProduceError(3, `Kafka topic ${topic} partition ${partition} does not exist`);
+      }
+      const offset = await log.appendTransactional(recordSet, producerId, producerEpoch, leaderEpoch);
+      this.logManager.notifyRecordsAppended();
+      return offset;
+    });
+  }
+
+  appendCoordinatorGeneratedTransactionalBatch(
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+    topic: string,
+    partition: number,
+    messages: readonly KafkaProduceMessage[],
+  ): Promise<bigint> {
+    return this.enqueue(async () => {
+      if (this.brokerId === undefined) {
+        this.assertStateTopicAvailable(transactionalId);
+        const current = this.transactions.get(transactionalId);
+        const identityError = validateProducer(current, producerId, producerEpoch);
+        if (identityError !== 0 || current?.status !== 'ongoing' ||
+          !current.partitions.some((entry) => entry.topic === topic && entry.partition === partition)) {
+          throw new KafkaProduceError(identityError || invalidTransactionState,
+            'Kafka transactional coordinator append does not match an active transaction');
+        }
+      } else if (transactionalId.length === 0) {
+        throw new KafkaProduceError(invalidTransactionState, 'Kafka transactional Produce ID is empty');
+      }
+      const log = this.logManager.getTopic(topic)?.[partition];
+      if (!log) {
+        throw new KafkaProduceError(3, `Kafka topic ${topic} partition ${partition} does not exist`);
+      }
+      const leaderEpoch = this.logManager.getTopicPartitionMetadata(topic)[partition]?.leaderEpoch;
+      if (leaderEpoch === undefined) {
+        throw new KafkaProduceError(3, `Kafka topic ${topic} partition ${partition} has no leader metadata`);
+      }
+      const recordSet = encodeRecordBatch(messages, this.logManager.maxBatchBytes, {
+        producerId,
+        producerEpoch,
+        baseSequence: -1,
+        isTransactional: true,
+        coordinatorGenerated: true,
+      });
+      const offset = await log.appendCoordinatorGeneratedTransactionalBatch(
+        recordSet,
+        producerId,
+        producerEpoch,
+        leaderEpoch,
+      );
+      this.logManager.notifyRecordsAppended();
+      return offset;
+    });
+  }
+
+  endTransaction(
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+    committed: boolean,
+    apiVersion = 4,
+  ): Promise<KafkaTransactionProducerIdentity> {
+    return this.enqueue(async () => {
+      try {
+        await this.refreshCoordinatorState(transactionalId);
+      } catch (cause) {
+        return transactionIdentityError(cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable);
+      }
+      const current = this.transactions.get(transactionalId);
+      if (!current) {
+        return transactionIdentityError(invalidProducerIdMapping);
+      }
+      const supportsEpochBump = apiVersion >= 5;
+      const isPreparing = current.status === 'preparing_commit' || current.status === 'preparing_abort';
+      const preparedOutcome = current.status === 'preparing_commit';
+      const retryOnPreparedEpochBump = supportsEpochBump && isPreparing && current.clientTransactionVersion >= 2 &&
+        current.producerId === producerId && current.producerEpoch === producerEpoch + 1;
+      if (retryOnPreparedEpochBump) {
+        if (preparedOutcome !== committed) {
+          return transactionIdentityError(invalidTransactionState);
+        }
+        try {
+          await this.finishTransaction(current, committed);
+        } catch (cause) {
+          if (cause instanceof KafkaProduceError) {
+            return transactionIdentityError(cause.errorCode);
+          }
+          throw cause;
+        }
+        const completed = this.transactions.get(transactionalId);
+        return completed ? transactionIdentitySuccess(completed) : transactionIdentityError(coordinatorNotAvailable);
+      }
+      const isCompleted = current.status === 'complete_commit' || current.status === 'complete_abort';
+      const retryOnEpochBump = supportsEpochBump && isCompleted && current.clientTransactionVersion >= 2 &&
+        current.producerId === producerId && current.producerEpoch === producerEpoch + 1;
+      const retryOnOverflow = supportsEpochBump && isCompleted && current.previousProducerId === producerId &&
+        producerEpoch === 0x7ffe && current.producerId !== producerId && current.producerEpoch === 0;
+      const matchesLastOutcome = committed
+        ? current.status === 'complete_commit'
+        : current.status === 'complete_abort';
+      if (retryOnEpochBump || retryOnOverflow) {
+        return matchesLastOutcome ? transactionIdentitySuccess(current) : transactionIdentityError(invalidTransactionState);
+      }
+
+      const identityError = validateProducer(current, producerId, producerEpoch);
+      if (identityError !== 0) {
+        return transactionIdentityError(identityError);
+      }
+
+      if (!supportsEpochBump) {
+        if (current.status === 'complete_commit') {
+          return committed ? transactionIdentitySuccess(current) : transactionIdentityError(invalidTransactionState);
+        }
+        if (current.status === 'complete_abort') {
+          return committed ? transactionIdentityError(invalidTransactionState) : transactionIdentitySuccess(current);
+        }
+        if (current.status === 'empty') {
+          return transactionIdentityError(invalidTransactionState);
+        }
+        if (current.status === 'preparing_commit' || current.status === 'preparing_abort') {
+          const preparedOutcome = current.status === 'preparing_commit';
+          if (preparedOutcome !== committed) {
+            return transactionIdentityError(concurrentTransactions);
+          }
+        } else if (current.status !== 'ongoing') {
+          return transactionIdentityError(invalidTransactionState);
+        }
+      } else {
+        if (current.status === 'preparing_commit' || current.status === 'preparing_abort') {
+          const preparedOutcome = current.status === 'preparing_commit';
+          return preparedOutcome === committed
+            ? transactionIdentityError(concurrentTransactions)
+            : transactionIdentityError(invalidTransactionState);
+        }
+        if (current.status === 'empty' && committed) {
+          return transactionIdentityError(invalidTransactionState);
+        }
+        if (current.status === 'complete_commit' && committed) {
+          return transactionIdentityError(invalidTransactionState);
+        }
+        if (current.status === 'complete_abort' && committed) {
+          return transactionIdentityError(invalidTransactionState);
+        }
+        if (current.status !== 'ongoing' && current.status !== 'empty' &&
+          current.status !== 'complete_commit' && current.status !== 'complete_abort') {
+          return transactionIdentityError(invalidTransactionState);
+        }
+      }
+      try {
+        await this.finishTransaction(current, committed, supportsEpochBump ? 2 : 0);
+      } catch (cause) {
+        if (cause instanceof KafkaProduceError) {
+          return transactionIdentityError(cause.errorCode);
+        }
+        throw cause;
+      }
+      const completed = this.transactions.get(transactionalId);
+      return completed ? transactionIdentitySuccess(completed) : transactionIdentityError(coordinatorNotAvailable);
+    });
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    if (this.expirationTimer !== undefined) {
+      clearInterval(this.expirationTimer);
+      this.expirationTimer = undefined;
+    }
+    await this.tail;
+  }
+
+  private async abortExpiredTransactions(): Promise<void> {
+    const localCoordinatorPartitions = await this.refreshAllCoordinatorPartitions();
+    const now = Date.now();
+    for (const previous of [...this.transactions.values()]) {
+      try {
+        const partition = this.transactionStatePartitionById.get(previous.transactionalId);
+        const transaction = this.transactions.get(previous.transactionalId);
+        if (partition === undefined || !localCoordinatorPartitions.has(partition) || !transaction) {
+          continue;
+        }
+        if (transaction.status === 'preparing_commit' || transaction.status === 'preparing_abort') {
+          await this.finishTransaction(transaction, transaction.status === 'preparing_commit');
+        } else if (transaction.status === 'ongoing' && transaction.transactionStartTimeMs !== null &&
+          transaction.transactionTimeoutMs !== maxTransactionTimeoutMs &&
+          now - transaction.transactionStartTimeMs >= transaction.transactionTimeoutMs) {
+          await this.finishTransaction(transaction, false, this.transactionVersionLevel());
+        }
+      } catch (cause) {
+        if (!(cause instanceof KafkaProduceError)) {
+          throw cause;
+        }
+      }
+    }
+  }
+
+  private async finishTransaction(
+    transaction: TransactionState,
+    committed: boolean,
+    clientTransactionVersion = transaction.clientTransactionVersion,
+  ): Promise<void> {
+    let prepared = transaction;
+    if (transaction.status !== 'preparing_commit' && transaction.status !== 'preparing_abort') {
+      const epochExhausted = transaction.producerEpoch >= 0x7ffe;
+      const nextProducerId = clientTransactionVersion >= 2 && epochExhausted
+        ? await this.producerIdManager.allocate()
+        : -1n;
+      prepared = {
+        ...transaction,
+        status: committed ? 'preparing_commit' : 'preparing_abort',
+        producerEpoch: clientTransactionVersion >= 2 && transaction.producerEpoch < 0x7fff
+          ? transaction.producerEpoch + 1
+          : transaction.producerEpoch,
+        previousProducerId: transaction.producerId,
+        nextProducerId,
+        nextProducerEpoch: nextProducerId === -1n ? -1 : 0,
+        clientTransactionVersion,
+        transactionStartTimeMs: transaction.transactionStartTimeMs ?? Date.now(),
+      };
+      await this.replaceState(transaction.transactionalId, prepared);
+    }
+    if (prepared.partitions.length > 0) {
+      const statePartitions = this.logManager.getTopic(transactionStateTopic) ?? [];
+      if (statePartitions.length === 0) {
+        throw new KafkaProduceError(coordinatorNotAvailable,
+          'Kafka transaction state coordinator is not available');
+      }
+      const statePartition = transactionStatePartition(prepared.transactionalId, statePartitions.length);
+      const coordinatorEpoch = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[statePartition]?.leaderEpoch;
+      if (coordinatorEpoch === undefined) {
+        throw new KafkaProduceError(coordinatorNotAvailable,
+          'Kafka transaction coordinator epoch is not available');
+      }
+      try {
+        await this.writeTransactionMarkers({
+          transactionalId: prepared.transactionalId,
+          producerId: prepared.producerId,
+          producerEpoch: prepared.producerEpoch,
+          committed,
+          coordinatorEpoch,
+          transactionVersion: prepared.clientTransactionVersion,
+          partitions: prepared.partitions,
+        });
+      } catch (cause) {
+        if (cause instanceof KafkaProduceError) {
+          throw cause;
+        }
+        throw new KafkaProduceError(coordinatorNotAvailable,
+          'Kafka transaction markers could not be delivered', undefined, undefined);
+      }
+    }
+    const completedProducerId = prepared.clientTransactionVersion >= 2 && prepared.nextProducerId !== -1n
+      ? prepared.nextProducerId
+      : prepared.producerId;
+    const completedProducerEpoch = prepared.clientTransactionVersion >= 2 && prepared.nextProducerId !== -1n
+      ? (prepared.nextProducerEpoch === -1 ? 0 : prepared.nextProducerEpoch)
+      : prepared.producerEpoch;
+    await this.replaceState(prepared.transactionalId, {
+      ...prepared,
+      producerId: completedProducerId,
+      producerEpoch: completedProducerEpoch,
+      previousProducerId: prepared.previousProducerId,
+      nextProducerId: -1n,
+      nextProducerEpoch: -1,
+      status: committed ? 'complete_commit' : 'complete_abort',
+      transactionStartTimeMs: null,
+      partitions: [],
+      lastOutcome: committed ? 'commit' : 'abort',
+    });
+  }
+
+  private async replaceState(transactionalId: string, next: TransactionState): Promise<void> {
+    const persisted: TransactionState = { ...next, lastUpdateTimeMs: Date.now() };
+    const nextTransactions = new Map(this.transactions);
+    nextTransactions.set(transactionalId, persisted);
+    await this.persist(persisted);
+    this.transactions = nextTransactions;
+    this.transactionStatePartitionById.set(
+      transactionalId,
+      transactionStatePartition(transactionalId, (this.logManager.getTopic(transactionStateTopic) ?? []).length),
+    );
+  }
+
+  private async persist(state: TransactionState): Promise<void> {
+    const partitions = this.logManager.getTopic(transactionStateTopic) ?? [];
+    if (partitions.length === 0) {
+      throw new KafkaProduceError(coordinatorNotAvailable, 'Kafka transaction state coordinator is not available');
+    }
+    const partition = transactionStatePartition(state.transactionalId, partitions.length);
+    const log = partitions[partition];
+    if (!log) {
+      throw new KafkaProduceError(coordinatorNotAvailable, 'Kafka transaction state partition is not available');
+    }
+    this.assertStateTopicAvailable(state.transactionalId);
+    const coordinatorMetadata = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[partition];
+    if (!coordinatorMetadata || coordinatorMetadata.leaderEpoch === undefined) {
+      throw new KafkaProduceError(coordinatorNotAvailable, 'Kafka transaction state partition has no leader epoch');
+    }
+    await this.waitForStatePartitionHighWatermark(partition, log, coordinatorMetadata.leaderEpoch);
+    const batch = encodeRecordBatch([{
+      key: encodeTransactionLogKey(state.transactionalId),
+      value: encodeTransactionLogValue(state),
+      timestamp: state.lastUpdateTimeMs,
+    }], this.logManager.maxBatchBytes, { partitionLeaderEpoch: coordinatorMetadata.leaderEpoch });
+    let appendOffset: bigint;
+    try {
+      appendOffset = await log.append(batch, coordinatorMetadata.leaderEpoch);
+      this.logManager.notifyRecordsAppended();
+      const replicated = await this.logManager.waitForHighWatermark(
+        log,
+        appendOffset + 1n,
+        transactionStateWriteTimeoutMs,
+      );
+      if (!replicated) {
+        throw new KafkaProduceError(
+          requestTimedOut,
+          'Kafka transaction state was not replicated before the coordinator timeout',
+        );
+      }
+    } catch (cause) {
+      if (cause instanceof KafkaProduceError) {
+        throw cause;
+      }
+      throw new KafkaProtocolError('Kafka transaction state could not be appended to __transaction_state', { cause });
+    }
+    const currentCoordinatorMetadata = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[partition];
+    if (this.brokerId !== undefined && (currentCoordinatorMetadata?.leaderId !== this.brokerId ||
+      currentCoordinatorMetadata.leaderEpoch !== coordinatorMetadata.leaderEpoch)) {
+      throw new KafkaProduceError(notCoordinator, 'Kafka transaction coordinator changed during state replication');
+    }
+    this.loadedStateOffsets.set(partition, appendOffset + 1n);
+    if (this.brokerId !== undefined) {
+      const coordinatorEpoch = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[partition]?.leaderEpoch;
+      if (coordinatorEpoch !== undefined) {
+        this.loadedCoordinatorEpochs.set(partition, coordinatorEpoch);
+      }
+    }
+    this.transactionStatePartitionById.set(state.transactionalId, partition);
+  }
+
+  private async readLegacyStates(): Promise<TransactionState[]> {
+    const statePath = join(this.logDirectory, stateFilename);
+    try {
+      const parsed: unknown = JSON.parse(await readFile(statePath, 'utf8'));
+      if (!isPersistedState(parsed, maxTransactionTimeoutMs)) {
+        throw new KafkaProtocolError('Kafka legacy transaction state has invalid data');
+      }
+      return parsed.transactions.map((persisted) => ({
+        ...persisted,
+        producerId: BigInt(persisted.producerId),
+        previousProducerId: persisted.previousProducerId === undefined ? -1n : BigInt(persisted.previousProducerId),
+        nextProducerId: persisted.nextProducerId === undefined ? -1n : BigInt(persisted.nextProducerId),
+        nextProducerEpoch: persisted.nextProducerEpoch ?? -1,
+        clientTransactionVersion: persisted.clientTransactionVersion ?? 0,
+        lastUpdateTimeMs: persisted.lastUpdateTimeMs ?? Date.now(),
+      }));
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+        return [];
+      }
+      if (cause instanceof KafkaProtocolError) {
+        throw cause;
+      }
+      throw new KafkaProtocolError('Kafka legacy transaction state could not be read', { cause });
+    }
+  }
+
+  private async archiveLegacyState(): Promise<void> {
+    const statePath = join(this.logDirectory, stateFilename);
+    const archivePath = `${statePath}.migrated`;
+    try {
+      await readFile(archivePath);
+      return;
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new KafkaProtocolError('Kafka transaction state archive could not be checked', { cause });
+      }
+    }
+    await rename(statePath, archivePath).catch((cause: unknown) => {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new KafkaProtocolError('Kafka legacy transaction state could not be archived', { cause });
+      }
+    });
+  }
+
+  private transactionVersionLevel(): number {
+    return this.logManager.getFeatureLevel('transaction.version');
+  }
+
+  private assertStateTopicAvailable(transactionalId: string): void {
+    if (transactionalId.length === 0) {
+      throw new KafkaProduceError(invalidRequest, 'Kafka transactional ID must not be empty');
+    }
+    const partitions = this.logManager.getTopic(transactionStateTopic);
+    if (!partitions || partitions.length === 0) {
+      throw new KafkaProduceError(coordinatorNotAvailable, 'Kafka transaction state coordinator is not available');
+    }
+    const partitionIndex = transactionStatePartition(transactionalId, partitions.length);
+    if (!partitions[partitionIndex]) {
+      throw new KafkaProduceError(coordinatorNotAvailable, 'Kafka transaction state partition is not available');
+    }
+    if (this.brokerId === undefined) {
+      return;
+    }
+    const metadata = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[partitionIndex];
+    if (!metadata || metadata.leaderId < 0 || metadata.leaderEpoch === undefined) {
+      throw new KafkaProduceError(coordinatorNotAvailable, 'Kafka transaction state partition has no leader');
+    }
+    if (metadata.leaderId !== this.brokerId) {
+      throw new KafkaProduceError(notCoordinator, 'Kafka broker is not the transaction coordinator');
+    }
+  }
+
+  private async refreshCoordinatorState(transactionalId: string): Promise<void> {
+    this.assertStateTopicAvailable(transactionalId);
+    if (this.brokerId === undefined) {
+      return;
+    }
+    const partitions = this.logManager.getTopic(transactionStateTopic) ?? [];
+    const partitionIndex = transactionStatePartition(transactionalId, partitions.length);
+    await this.refreshCoordinatorPartition(partitionIndex);
+  }
+
+  private async refreshAllCoordinatorPartitions(): Promise<Set<number>> {
+    const localCoordinatorPartitions = new Set<number>();
+    if (this.brokerId === undefined) {
+      return localCoordinatorPartitions;
+    }
+    const metadata = this.logManager.getTopicPartitionMetadata(transactionStateTopic);
+    for (const partition of metadata) {
+      if (partition.leaderId === this.brokerId) {
+        await this.refreshCoordinatorPartition(partition.partition);
+        localCoordinatorPartitions.add(partition.partition);
+      }
+    }
+    return localCoordinatorPartitions;
+  }
+
+  private async waitForStatePartitionHighWatermark(
+    partitionIndex: number,
+    log: KafkaPartitionLog,
+    leaderEpoch: number,
+  ): Promise<void> {
+    const deadline = Date.now() + transactionStateWriteTimeoutMs;
+    while (true) {
+      if (log.highWatermark > log.logEndOffset) {
+        throw new KafkaProtocolError('Kafka transaction state high watermark is beyond the log end offset');
+      }
+      if (log.highWatermark >= log.logEndOffset) {
+        break;
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new KafkaProduceError(
+          requestTimedOut,
+          'Kafka transaction state log did not replicate before the coordinator timeout',
+        );
+      }
+      const targetOffset = log.logEndOffset;
+      await this.logManager.waitForHighWatermark(log, targetOffset, remainingMs);
+      const metadata = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[partitionIndex];
+      if (!metadata || metadata.leaderEpoch !== leaderEpoch ||
+        (this.brokerId !== undefined && metadata.leaderId !== this.brokerId)) {
+        throw new KafkaProduceError(notCoordinator, 'Kafka transaction coordinator changed during state recovery');
+      }
+    }
+    const metadata = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[partitionIndex];
+    if (!metadata || metadata.leaderEpoch !== leaderEpoch ||
+      (this.brokerId !== undefined && metadata.leaderId !== this.brokerId)) {
+      throw new KafkaProduceError(notCoordinator, 'Kafka transaction coordinator changed during state recovery');
+    }
+  }
+
+  private async refreshCoordinatorPartition(partitionIndex: number): Promise<void> {
+    const partitions = this.logManager.getTopic(transactionStateTopic) ?? [];
+    const log = partitions[partitionIndex];
+    if (!log) {
+      throw new KafkaProduceError(coordinatorNotAvailable, 'Kafka transaction state partition is not available');
+    }
+    const metadata = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[partitionIndex];
+    if (!metadata || metadata.leaderEpoch === undefined) {
+      throw new KafkaProduceError(coordinatorNotAvailable, 'Kafka transaction state partition has no leader epoch');
+    }
+    if (this.brokerId !== undefined && metadata.leaderId !== this.brokerId) {
+      throw new KafkaProduceError(notCoordinator, 'Kafka broker is not the transaction coordinator');
+    }
+    await this.waitForStatePartitionHighWatermark(partitionIndex, log, metadata.leaderEpoch);
+    const committedEndOffset = log.highWatermark;
+    if (committedEndOffset < log.logStartOffset || committedEndOffset > log.logEndOffset) {
+      throw new KafkaProtocolError('Kafka transaction state high watermark is outside the log bounds');
+    }
+    const previousOffset = this.loadedStateOffsets.get(partitionIndex);
+    const previousEpoch = this.loadedCoordinatorEpochs.get(partitionIndex);
+    const reload = previousOffset === undefined || previousEpoch !== metadata.leaderEpoch ||
+      previousOffset < log.logStartOffset || previousOffset > committedEndOffset;
+    let offset = reload ? log.logStartOffset : (previousOffset ?? log.logStartOffset);
+    if (reload) {
+      for (const [knownId, knownPartition] of this.transactionStatePartitionById) {
+        if (knownPartition === partitionIndex) {
+          this.transactions.delete(knownId);
+          this.transactionStatePartitionById.delete(knownId);
+        }
+      }
+    }
+    while (offset < committedEndOffset) {
+      const fetched = await log.fetch(offset, this.logManager.maxBatchBytes);
+      if (!fetched.records) {
+        throw new KafkaProtocolError('Kafka transaction state log ended before its high watermark');
+      }
+      const decoded = decodeRecordSetWithPosition(fetched.records);
+      if (decoded.nextOffset === null || decoded.nextOffset <= offset || decoded.nextOffset > committedEndOffset) {
+        throw new KafkaProtocolError('Kafka transaction state log has an invalid offset sequence');
+      }
+      for (const record of decoded.records) {
+        if (record.key === null) {
+          throw new KafkaProtocolError('Kafka transaction state log contains a null key');
+        }
+        const decodedRecord = decodeTransactionLogRecord(record.key, record.value);
+        if (transactionStatePartition(decodedRecord.transactionalId, partitions.length) !== partitionIndex) {
+          throw new KafkaProtocolError('Kafka transaction state record is stored in the wrong partition');
+        }
+        if (decodedRecord.state === null) {
+          this.transactions.delete(decodedRecord.transactionalId);
+          this.transactionStatePartitionById.delete(decodedRecord.transactionalId);
+        } else {
+          this.transactions.set(decodedRecord.transactionalId, {
+            ...decodedRecord.state,
+            previousProducerId: decodedRecord.state.previousProducerId ?? -1n,
+            nextProducerId: decodedRecord.state.nextProducerId ?? -1n,
+            nextProducerEpoch: decodedRecord.state.nextProducerEpoch ?? -1,
+            clientTransactionVersion: decodedRecord.state.clientTransactionVersion ?? 0,
+            lastOutcome: outcomeFor(decodedRecord.state.status),
+          });
+          this.transactionStatePartitionById.set(decodedRecord.transactionalId, partitionIndex);
+        }
+      }
+      offset = decoded.nextOffset;
+    }
+    const currentMetadata = this.logManager.getTopicPartitionMetadata(transactionStateTopic)[partitionIndex];
+    if (!currentMetadata || currentMetadata.leaderEpoch !== metadata.leaderEpoch ||
+      (this.brokerId !== undefined && currentMetadata.leaderId !== this.brokerId)) {
+      throw new KafkaProduceError(notCoordinator, 'Kafka transaction coordinator changed during state recovery');
+    }
+    if (log.highWatermark < committedEndOffset) {
+      throw new KafkaProduceError(requestTimedOut, 'Kafka transaction state high watermark changed during recovery');
+    }
+    this.loadedStateOffsets.set(partitionIndex, committedEndOffset);
+    this.loadedCoordinatorEpochs.set(partitionIndex, metadata.leaderEpoch);
+  }
+
+  private enqueue<Value>(operation: () => Promise<Value>): Promise<Value> {
+    const result = this.tail.then(async () => {
+      if (this.closed) {
+        throw new KafkaProtocolError('Kafka transaction manager is closed');
+      }
+      return operation();
+    });
+    this.tail = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}
+
+function outcomeFor(status: KafkaTransactionStatus): 'commit' | 'abort' | null {
+  if (status === 'complete_commit') {
+    return 'commit';
+  }
+  if (status === 'complete_abort') {
+    return 'abort';
+  }
+  return null;
+}
+
+function transactionIdentitySuccess(state: TransactionState): KafkaTransactionProducerIdentity {
+  return { errorCode: 0, producerId: state.producerId, producerEpoch: state.producerEpoch };
+}
+
+function transactionIdentityError(errorCode: number): KafkaTransactionProducerIdentity {
+  return { errorCode, producerId: -1n, producerEpoch: -1 };
+}
+
+function validateProducer(
+  state: TransactionState | undefined,
+  producerId: bigint,
+  producerEpoch: number,
+): number {
+  if (!state || state.producerId !== producerId) {
+    return invalidProducerIdMapping;
+  }
+  if (state.producerEpoch !== producerEpoch) {
+    return producerFenced;
+  }
+  return 0;
+}
+
+function partitionKey(partition: TransactionPartition): string {
+  return JSON.stringify([partition.topic, partition.partition]);
+}
+
+function isPersistedState(value: unknown, maximumTimeoutMs: number): value is PersistedTransactionState {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.version !== 1 || !Array.isArray(record.transactions)) {
+    return false;
+  }
+  return record.transactions.every((transaction) => {
+    if (typeof transaction !== 'object' || transaction === null) {
+      return false;
+    }
+    const entry = transaction as Record<string, unknown>;
+    const validOptionalProducerId = (producerId: unknown) => producerId === undefined ||
+      (typeof producerId === 'string' && /^-?(0|[1-9][0-9]*)$/u.test(producerId) &&
+        BigInt(producerId) >= -1n && BigInt(producerId) <= 0x7fff_ffff_ffff_ffffn);
+    return typeof entry.transactionalId === 'string' && entry.transactionalId.length > 0 &&
+      typeof entry.producerId === 'string' && /^(0|[1-9][0-9]*)$/u.test(entry.producerId) &&
+      BigInt(entry.producerId) <= 0x7fff_ffff_ffff_ffffn &&
+      validOptionalProducerId(entry.previousProducerId) && validOptionalProducerId(entry.nextProducerId) &&
+      (entry.nextProducerEpoch === undefined ||
+        (Number.isSafeInteger(entry.nextProducerEpoch) && Number(entry.nextProducerEpoch) >= -1 &&
+          Number(entry.nextProducerEpoch) <= 0x7fff)) &&
+      (entry.clientTransactionVersion === undefined ||
+        (Number.isSafeInteger(entry.clientTransactionVersion) && Number(entry.clientTransactionVersion) >= 0 &&
+          Number(entry.clientTransactionVersion) <= 2)) &&
+      Number.isSafeInteger(entry.producerEpoch) && Number(entry.producerEpoch) >= 0 &&
+      Number(entry.producerEpoch) <= 0x7fff &&
+      Number.isSafeInteger(entry.transactionTimeoutMs) && Number(entry.transactionTimeoutMs) >= 1 &&
+      Number(entry.transactionTimeoutMs) <= maximumTimeoutMs &&
+      (entry.transactionStartTimeMs === null ||
+        (Number.isSafeInteger(entry.transactionStartTimeMs) && Number(entry.transactionStartTimeMs) >= 0)) &&
+      (entry.status === 'empty' || entry.status === 'ongoing' ||
+        entry.status === 'preparing_commit' || entry.status === 'preparing_abort' ||
+        entry.status === 'complete_commit' || entry.status === 'complete_abort') &&
+      (entry.status === 'empty'
+        ? entry.transactionStartTimeMs === null
+        : entry.status === 'ongoing' || entry.status === 'preparing_commit' || entry.status === 'preparing_abort'
+          ? entry.transactionStartTimeMs !== null
+          : entry.transactionStartTimeMs === null) &&
+      (entry.lastOutcome === null || entry.lastOutcome === 'commit' || entry.lastOutcome === 'abort') &&
+      (entry.lastUpdateTimeMs === undefined ||
+        (Number.isSafeInteger(entry.lastUpdateTimeMs) && Number(entry.lastUpdateTimeMs) >= 0)) &&
+      Array.isArray(entry.partitions) && entry.partitions.every((partition) => {
+        if (typeof partition !== 'object' || partition === null) {
+          return false;
+        }
+        const item = partition as Record<string, unknown>;
+        return typeof item.topic === 'string' && item.topic.length > 0 &&
+          Number.isSafeInteger(item.partition) && Number(item.partition) >= 0;
+      });
+  });
+}

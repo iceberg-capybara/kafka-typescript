@@ -1,0 +1,326 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { KafkaShareStateManager, shareCoordinatorPartition } from '../dist/broker/share-state-manager.js';
+import { encodeRecordBatch } from '../dist/protocol/produce.js';
+import { KafkaLogManager } from '../dist/storage/log-manager.js';
+import { formatKafkaStorage } from '../dist/storage/storage-format.js';
+
+const clusterId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+const broker = { nodeId: 1, host: 'localhost', port: 9092 };
+const fallback = { nodeId: 2, host: 'backup', port: 9093 };
+
+async function openLogManager(root) {
+  const logDirectory = join(root, 'store');
+  await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+  return KafkaLogManager.open({
+    logDirectory,
+    nodeId: 1,
+    maxBatchBytes: 1_000_000,
+    defaultPartitions: 1,
+    logRetentionCheckIntervalMs: 60_000,
+  });
+}
+
+async function createFixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-share-state-manager-'));
+  let logManager = await openLogManager(root);
+  await logManager.createTopicIfAbsent('orders', 2, 100);
+  let stateManager = await KafkaShareStateManager.open(logManager, 1, true);
+  t.after(async () => {
+    await stateManager.close();
+    await logManager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  return {
+    root,
+    get logManager() { return logManager; },
+    get stateManager() { return stateManager; },
+    async reopen() {
+      await stateManager.close();
+      await logManager.close();
+      logManager = await KafkaLogManager.open({
+        logDirectory: join(root, 'store'),
+        nodeId: 1,
+        maxBatchBytes: 1_000_000,
+        defaultPartitions: 1,
+        logRetentionCheckIntervalMs: 60_000,
+      });
+      stateManager = await KafkaShareStateManager.open(logManager, 1, false);
+    },
+  };
+}
+
+function snapshot(overrides = {}) {
+  return {
+    snapshotEpoch: 7,
+    stateEpoch: 3,
+    leaderEpoch: 2,
+    startOffset: 12n,
+    deliveryCompleteCount: 1,
+    createTimestamp: 100n,
+    writeTimestamp: 200n,
+    stateBatches: [],
+    ...overrides,
+  };
+}
+
+test('share coordinator partition is stable and rejects invalid inputs', () => {
+  const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+  const partition = shareCoordinatorPartition('group-a', topicId, 1, 50);
+  assert.ok(partition >= 0 && partition < 50);
+  assert.equal(shareCoordinatorPartition('group-a', topicId, 1, 50), partition);
+  assert.equal(shareCoordinatorPartition('', topicId, 0, 50), -1);
+  assert.equal(shareCoordinatorPartition('group-a', topicId, -1, 50), -1);
+  assert.equal(shareCoordinatorPartition('group-a', topicId, 0x8000_0000, 50), -1);
+  assert.equal(shareCoordinatorPartition('group-a', topicId, 0, 0), -1);
+  assert.equal(shareCoordinatorPartition('group-a', topicId, 0, Number.MAX_SAFE_INTEGER + 1), -1);
+  assert.equal(shareCoordinatorPartition('group-a', 'invalid-topic-id', 0, 50), -1);
+});
+
+test('share state manager initializes, routes, fences epochs, merges ranges, deletes, and recovers state', async (t) => {
+  const fixture = await createFixture(t);
+  const { logManager, stateManager } = fixture;
+  const topicId = logManager.getTopicId('orders');
+  assert.ok(topicId);
+  const identity = { groupId: 'share-group', topicId, partition: 0 };
+
+  assert.deepEqual(stateManager.findCoordinator(identity, [broker], fallback), { errorCode: 0, broker });
+  assert.deepEqual(stateManager.findCoordinator(identity, [], fallback), { errorCode: 15, broker: fallback });
+  assert.deepEqual(stateManager.findCoordinator(identity, [{ ...broker, port: 0 }], fallback), {
+    errorCode: 15, broker: fallback,
+  });
+  assert.equal(await stateManager.readState(identity), undefined);
+
+  const updateOnlyIdentity = { ...identity, groupId: 'share-group-from-update' };
+  await stateManager.writeUpdate(updateOnlyIdentity, {
+    snapshotEpoch: 4,
+    leaderEpoch: -1,
+    startOffset: -1n,
+    deliveryCompleteCount: 0,
+    stateBatches: [],
+  });
+  assert.deepEqual(await stateManager.readState(updateOnlyIdentity), {
+    snapshotEpoch: 4,
+    stateEpoch: 0,
+    leaderEpoch: -1,
+    startOffset: -1n,
+    deliveryCompleteCount: 0,
+    createTimestamp: 0n,
+    writeTimestamp: 0n,
+    stateBatches: [],
+  });
+
+  assert.equal(await stateManager.initializeCoordinatorState(identity, -1, 0n), 42);
+  assert.equal(await stateManager.initializeCoordinatorState(identity, 1, -2n), 42);
+  assert.equal(await stateManager.initializeCoordinatorState(identity, 1, 10n), 0);
+  assert.equal(await stateManager.initializeCoordinatorState(identity, 0, 20n), 124);
+  assert.deepEqual((await stateManager.readCoordinatorState(identity, -1)), { errorCode: 42 });
+
+  const unknownTopic = { ...identity, topicId: 'AgICAgICAgICAgICAgICAg' };
+  assert.equal(await stateManager.initializeCoordinatorState(unknownTopic, 1, 0n), 3);
+  assert.equal((await stateManager.readCoordinatorState(unknownTopic, 1)).errorCode, 3);
+  assert.equal(await stateManager.writeCoordinatorState(unknownTopic, {
+    stateEpoch: 0, leaderEpoch: 1, startOffset: 0n, deliveryCompleteCount: 0, stateBatches: [],
+  }), 3);
+  const remoteManager = await KafkaShareStateManager.open(logManager, 2, false);
+  assert.equal(await remoteManager.initializeCoordinatorState(identity, 1, 10n), 16);
+  assert.equal(await remoteManager.deleteCoordinatorState(identity), 16);
+  await remoteManager.close();
+
+  const firstRead = await stateManager.readCoordinatorState(identity, 1);
+  assert.equal(firstRead.errorCode, 0);
+  assert.equal(firstRead.state?.leaderEpoch, 1);
+  assert.equal((await stateManager.readCoordinatorState(identity, 0)).errorCode, 74);
+  assert.equal(await stateManager.writeCoordinatorState(identity, {
+    stateEpoch: -1, leaderEpoch: 1, startOffset: 10n, deliveryCompleteCount: 0, stateBatches: [],
+  }), 42);
+  assert.equal(await stateManager.writeCoordinatorState(identity, {
+    stateEpoch: 1, leaderEpoch: 0, startOffset: 10n, deliveryCompleteCount: 0, stateBatches: [],
+  }), 74);
+  assert.equal(await stateManager.writeCoordinatorState(identity, {
+    stateEpoch: 0, leaderEpoch: 1, startOffset: 10n, deliveryCompleteCount: 0, stateBatches: [],
+  }), 124);
+
+  assert.equal(await stateManager.writeCoordinatorState(identity, {
+    stateEpoch: 1,
+    leaderEpoch: 1,
+    startOffset: 10n,
+    deliveryCompleteCount: 1,
+    stateBatches: [
+      { firstOffset: 0n, lastOffset: 4n, deliveryState: 0, deliveryCount: 0 },
+      { firstOffset: 5n, lastOffset: 9n, deliveryState: 2, deliveryCount: 1 },
+      { firstOffset: 10n, lastOffset: 15n, deliveryState: 2, deliveryCount: 1 },
+    ],
+  }), 0);
+  assert.deepEqual((await stateManager.readState(identity))?.stateBatches, [
+    { firstOffset: 10n, lastOffset: 15n, deliveryState: 2, deliveryCount: 1 },
+  ]);
+
+  assert.equal(await stateManager.writeCoordinatorState(identity, {
+    stateEpoch: 1,
+    leaderEpoch: 1,
+    startOffset: 12n,
+    deliveryCompleteCount: 0,
+    stateBatches: [{ firstOffset: 14n, lastOffset: 18n, deliveryState: 2, deliveryCount: 1 }],
+  }), 0);
+  assert.equal(await stateManager.writeCoordinatorState(identity, {
+    stateEpoch: 1,
+    leaderEpoch: 1,
+    startOffset: -1n,
+    deliveryCompleteCount: 0,
+    stateBatches: [{ firstOffset: 13n, lastOffset: 14n, deliveryState: 4, deliveryCount: 2 }],
+  }), 0);
+  assert.deepEqual((await stateManager.readState(identity))?.stateBatches, [
+    { firstOffset: 12n, lastOffset: 12n, deliveryState: 2, deliveryCount: 1 },
+    { firstOffset: 13n, lastOffset: 14n, deliveryState: 4, deliveryCount: 2 },
+    { firstOffset: 15n, lastOffset: 18n, deliveryState: 2, deliveryCount: 1 },
+  ]);
+
+  assert.equal(await stateManager.writeCoordinatorState(identity, {
+    stateEpoch: 2,
+    leaderEpoch: 1,
+    startOffset: 13n,
+    deliveryCompleteCount: 2,
+    stateBatches: [{ firstOffset: 17n, lastOffset: 20n, deliveryState: 2, deliveryCount: 1 }],
+  }), 0);
+  assert.deepEqual((await stateManager.readState(identity))?.stateBatches, [
+    { firstOffset: 13n, lastOffset: 14n, deliveryState: 4, deliveryCount: 2 },
+    { firstOffset: 15n, lastOffset: 20n, deliveryState: 2, deliveryCount: 1 },
+  ]);
+
+  assert.equal(await stateManager.deleteCoordinatorState(identity), 0);
+  assert.equal(await stateManager.readState(identity), undefined);
+  await stateManager.writeSnapshot(identity, snapshot({ stateBatches: [
+    { firstOffset: 10n, lastOffset: 12n, deliveryState: 2, deliveryCount: 1 },
+    { firstOffset: 13n, lastOffset: 14n, deliveryState: 4, deliveryCount: 2 },
+    { firstOffset: 15n, lastOffset: 18n, deliveryState: 2, deliveryCount: 1 },
+  ] }));
+  await stateManager.writeUpdate(identity, {
+    snapshotEpoch: 7,
+    leaderEpoch: -1,
+    startOffset: -1n,
+    deliveryCompleteCount: 3,
+    stateBatches: [{ firstOffset: 15n, lastOffset: 16n, deliveryState: 2, deliveryCount: 1 }],
+  });
+  assert.equal((await stateManager.readState(identity))?.deliveryCompleteCount, 3);
+  assert.deepEqual((await stateManager.readState(identity))?.stateBatches, [
+    { firstOffset: 12n, lastOffset: 12n, deliveryState: 2, deliveryCount: 1 },
+    { firstOffset: 13n, lastOffset: 14n, deliveryState: 4, deliveryCount: 2 },
+    { firstOffset: 15n, lastOffset: 18n, deliveryState: 2, deliveryCount: 1 },
+  ]);
+
+  const secondManager = await KafkaShareStateManager.open(logManager, 1, false);
+  assert.equal((await secondManager.readState(identity))?.snapshotEpoch, 7);
+  await stateManager.writeUpdate(identity, {
+    snapshotEpoch: 7,
+    leaderEpoch: 2,
+    startOffset: 17n,
+    deliveryCompleteCount: 4,
+    stateBatches: [{ firstOffset: 17n, lastOffset: 18n, deliveryState: 4, deliveryCount: 2 }],
+  });
+  assert.equal((await secondManager.readState(identity))?.startOffset, 17n);
+  await secondManager.close();
+
+  await fixture.reopen();
+  assert.equal((await fixture.stateManager.readState(identity))?.snapshotEpoch, 7);
+  assert.equal((await fixture.stateManager.readState(identity))?.deliveryCompleteCount, 4);
+  await fixture.stateManager.deleteState(identity);
+  assert.equal(await fixture.stateManager.readState(identity), undefined);
+});
+
+test('share state manager reports missing topics and rejects work after close', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-share-state-empty-'));
+  const logManager = await openLogManager(root);
+  t.after(async () => {
+    await logManager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const manager = await KafkaShareStateManager.open(logManager, 1, false);
+  const identity = { groupId: 'share-group', topicId: 'AQEBAQEBAQEBAQEBAQEBAQ', partition: 0 };
+  assert.deepEqual(manager.findCoordinator(identity, [broker], fallback), { errorCode: 15, broker: fallback });
+  await assert.rejects(manager.readState(identity), /not available/u);
+  await manager.close();
+  await assert.rejects(manager.readState(identity), /closed/u);
+  assert.throws(() => manager.writeSnapshot(identity, snapshot()), /closed/u);
+});
+
+test('share state manager rejects stale recovery cursors and drains queued work on close', async (t) => {
+  const fixture = await createFixture(t);
+  const { logManager, stateManager } = fixture;
+  const topicId = logManager.getTopicId('orders');
+  assert.ok(topicId);
+  const identity = { groupId: 'share-group', topicId, partition: 0 };
+  const statePartition = shareCoordinatorPartition(
+    identity.groupId,
+    identity.topicId,
+    identity.partition,
+    logManager.getTopicPartitionMetadata('__share_group_state').length,
+  );
+  stateManager.cursors.set(statePartition, -1n);
+  await assert.rejects(stateManager.readState(identity), /start offset advanced/u);
+  stateManager.cursors.set(statePartition, 0n);
+
+  let releaseQueue;
+  const queueBarrier = new Promise((resolve) => { releaseQueue = resolve; });
+  stateManager.partitionTails.set(statePartition, queueBarrier);
+  const pendingRead = stateManager.readState(identity);
+  const closing = stateManager.close();
+  releaseQueue();
+  await closing;
+  await assert.rejects(pendingRead, /state manager is closed/u);
+});
+
+test('share state manager closes after replaying a malformed state record fails', async (t) => {
+  const fixture = await createFixture(t);
+  const { logManager } = fixture;
+  const stateLog = logManager.getTopic('__share_group_state')?.[0];
+  assert.ok(stateLog);
+  await stateLog.append(encodeRecordBatch([{ key: Uint8Array.of(1), value: Uint8Array.of(1) }], 1_000_000));
+  await stateLog.advanceHighWatermark(stateLog.logEndOffset);
+
+  await assert.rejects(KafkaShareStateManager.open(logManager, 1, false), /ended before a field was complete/u);
+});
+
+test('share state manager reports state topic configuration failures and missing state writes', async (t) => {
+  const { logManager, stateManager } = await createFixture(t);
+  const topicId = logManager.getTopicId('orders');
+  assert.ok(topicId);
+  const identity = { groupId: 'uninitialized-share-group', topicId, partition: 0 };
+  const update = {
+    stateEpoch: 0,
+    leaderEpoch: 0,
+    startOffset: -1n,
+    deliveryCompleteCount: -1,
+    stateBatches: [],
+  };
+
+  assert.equal(await stateManager.writeCoordinatorState(identity, update), 42);
+
+  const originalGetTopicConfigValues = logManager.getTopicConfigValues;
+  const originalAlterTopicConfigs = logManager.alterTopicConfigs;
+  let outcome = 'timeout';
+  let alterCalls = 0;
+  logManager.getTopicConfigValues = () => new Map([
+    ['cleanup.policy', 'compact'],
+    ['retention.ms', '60000'],
+  ]);
+  logManager.alterTopicConfigs = async () => {
+    alterCalls += 1;
+    return outcome;
+  };
+  try {
+    await assert.rejects(KafkaShareStateManager.open(logManager, 1, true));
+    outcome = 'invalid';
+    await assert.rejects(KafkaShareStateManager.open(logManager, 1, true), /configuration could not be committed/u);
+    outcome = 'updated';
+    const repaired = await KafkaShareStateManager.open(logManager, 1, true);
+    await repaired.close();
+    assert.equal(alterCalls, 3);
+  } finally {
+    logManager.getTopicConfigValues = originalGetTopicConfigValues;
+    logManager.alterTopicConfigs = originalAlterTopicConfigs;
+  }
+});

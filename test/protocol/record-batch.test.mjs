@@ -1,0 +1,346 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { gzipSync, zstdCompressSync } from 'node:zlib';
+import { KafkaCorruptMessageError } from '../../dist/errors.js';
+import { crc32c } from '../../dist/protocol/crc32c.js';
+import { KafkaEncoder } from '../../dist/protocol/codec.js';
+import { encodeKafkaLz4 } from '../../dist/protocol/lz4.js';
+import { encodeKafkaSnappy } from '../../dist/protocol/snappy.js';
+import {
+  decodeRecordSet,
+  decodeRecordSetWithPosition,
+  filterRecordBatchByRemovedOffsets,
+  filterRecordBatchFromOffset,
+  filterRecordBatchRange,
+} from '../../dist/protocol/record-batch.js';
+import { encodeRecordBatch } from '../../dist/protocol/produce.js';
+
+const messages = [
+  { key: 'k0', value: 'alpha', timestamp: 100, headers: [{ key: 'trace', value: 'one' }, { key: 'nil', value: null }] },
+  { key: 'k1', value: 'beta', timestamp: 110, headers: [{ key: 'rebased', value: 'data' }] },
+  { key: 'tombstone', value: null, timestamp: 105 },
+];
+
+function batch(options = {}) {
+  return encodeRecordBatch(messages, 1_000_000, {
+    baseOffset: 10n,
+    partitionLeaderEpoch: 2,
+    baseTimestamp: 100,
+    ...options,
+  });
+}
+
+function bytesText(value) {
+  return value === null ? null : Buffer.from(value).toString('utf8');
+}
+
+function recordProjection(records) {
+  return records.map(({ offset, timestamp, key, value, headers, producerId, isTransactional, isControlBatch }) => ({
+    offset,
+    timestamp,
+    key: bytesText(key),
+    value: bytesText(value),
+    headers: headers.map(({ key: headerKey, value: headerValue }) => ({ key: headerKey, value: bytesText(headerValue) })),
+    producerId,
+    isTransactional,
+    isControlBatch,
+  }));
+}
+
+function rewriteBatch(recordSet, edit) {
+  const result = Buffer.from(recordSet);
+  edit(result);
+  result.writeUInt32BE(crc32c(result.subarray(21)), 17);
+  return result;
+}
+
+function withCompression(recordSet, codec) {
+  const source = Buffer.from(recordSet);
+  const encodedRecords = source.subarray(61);
+  const compressed = codec === 1
+    ? gzipSync(encodedRecords)
+    : codec === 2
+      ? encodeKafkaSnappy(encodedRecords)
+      : codec === 3
+        ? encodeKafkaLz4(encodedRecords)
+        : codec === 4
+          ? zstdCompressSync(encodedRecords)
+          : encodedRecords;
+  const attributes = source.readInt16BE(21) | codec;
+  const attributesBytes = Buffer.from(source.subarray(21, 23));
+  attributesBytes.writeInt16BE(attributes);
+  const attributesAndRecords = Buffer.concat([
+    attributesBytes,
+    source.subarray(23, 61),
+    Buffer.from(compressed),
+  ]);
+  const header = Buffer.from(source.subarray(0, 17));
+  header.writeInt32BE(9 + attributesAndRecords.byteLength, 8);
+  const checksum = Buffer.alloc(4);
+  checksum.writeUInt32BE(crc32c(attributesAndRecords));
+  return Buffer.concat([header, checksum, attributesAndRecords]);
+}
+
+function withRawRecords(recordSet, rawRecords, recordCount, lastOffsetDelta = 2) {
+  const source = Buffer.from(recordSet);
+  const attributesAndRecords = Buffer.from(source.subarray(21, 61));
+  attributesAndRecords.writeInt32BE(lastOffsetDelta, 2);
+  attributesAndRecords.writeInt32BE(recordCount, 36);
+  const body = Buffer.concat([attributesAndRecords, Buffer.from(rawRecords)]);
+  const header = Buffer.from(source.subarray(0, 17));
+  header.writeInt32BE(9 + body.byteLength, 8);
+  const checksum = Buffer.alloc(4);
+  checksum.writeUInt32BE(crc32c(body));
+  return Buffer.concat([header, checksum, body]);
+}
+
+test('Record batches decode values, headers, tombstones, positions, and producer metadata', () => {
+  const recordSet = batch({ producerId: 42n, producerEpoch: 3, baseSequence: 8, isTransactional: true });
+  const decoded = decodeRecordSetWithPosition(recordSet);
+  assert.equal(decoded.nextOffset, 13n);
+  assert.equal(decoded.records.length, 3);
+  assert.equal(decoded.records[0]?.offset, 10n);
+  assert.equal(decoded.records[0]?.timestamp, 100n);
+  assert.equal(decoded.records[0]?.producerId, 42n);
+  assert.equal(decoded.records[0]?.isTransactional, true);
+  assert.equal(bytesText(decoded.records[0]?.key ?? null), 'k0');
+  assert.equal(bytesText(decoded.records[0]?.value ?? null), 'alpha');
+  assert.deepEqual(decoded.records[0]?.headers, [
+    { key: 'trace', value: Uint8Array.from(Buffer.from('one')) },
+    { key: 'nil', value: null },
+  ]);
+  assert.equal(decoded.records[2]?.value, null);
+  assert.deepEqual(decodeRecordSet(recordSet), decoded.records);
+  assert.deepEqual(decoded.batches[0], {
+    baseOffset: 10n, leaderEpoch: 2, lastOffsetDelta: 2, maxTimestamp: 110n,
+    producerId: 42n, producerEpoch: 3, baseSequence: 8, recordCount: 3,
+    checksum: decoded.batches[0].checksum, isTransactional: true, isControlBatch: false,
+    deleteHorizonMs: null,
+  });
+
+  const logAppendTimeBatch = rewriteBatch(batch(), (bytes) => bytes.writeInt16BE(bytes.readInt16BE(21) | 0x08, 21));
+  const logAppendTime = decodeRecordSetWithPosition(logAppendTimeBatch);
+  assert.equal(logAppendTime.records[0]?.timestamp, 110n);
+});
+
+test('record sets keep complete batches before an incomplete final fetch batch', () => {
+  const completeBatch = batch();
+  const incompleteBatch = batch({ baseOffset: 13n, baseTimestamp: 120 });
+  const partialRecordSet = Buffer.concat([
+    Buffer.from(completeBatch),
+    Buffer.from(incompleteBatch.subarray(0, incompleteBatch.byteLength - 8)),
+  ]);
+
+  assert.throws(() => decodeRecordSetWithPosition(partialRecordSet), /invalid length/u);
+  const decoded = decodeRecordSetWithPosition(partialRecordSet, { allowIncompleteLastBatch: true });
+  assert.deepEqual(recordProjection(decoded.records), recordProjection(decodeRecordSet(completeBatch)));
+  assert.equal(decoded.nextOffset, 13n);
+
+  const partialHeader = Buffer.concat([Buffer.from(completeBatch), Buffer.from(incompleteBatch.subarray(0, 8))]);
+  assert.throws(() => decodeRecordSetWithPosition(partialHeader), /incomplete batch header/u);
+  assert.equal(
+    decodeRecordSetWithPosition(partialHeader, { allowIncompleteLastBatch: true }).nextOffset,
+    13n,
+  );
+});
+
+test('Record batches round trip every supported compression codec and reject corrupt compressed data', () => {
+  for (const codec of [0, 1, 2, 3, 4]) {
+    const compressed = withCompression(batch(), codec);
+    assert.deepEqual(recordProjection(decodeRecordSet(compressed)), recordProjection(decodeRecordSet(batch())));
+  }
+
+  const invalidCompression = rewriteBatch(batch(), (bytes) => bytes.writeInt16BE(5, 21));
+  assert.throws(() => decodeRecordSet(invalidCompression), /unsupported compression codec 5/);
+
+  const invalidGzip = withCompression(batch(), 1);
+  const corruptGzip = rewriteBatch(invalidGzip, (bytes) => bytes.fill(0, 61));
+  assert.throws(() => decodeRecordSet(corruptGzip), /invalid gzip data/);
+
+  const corruptZstd = rewriteBatch(withCompression(batch(), 4), (bytes) => bytes.fill(0, 61));
+  assert.throws(() => decodeRecordSet(corruptZstd), /invalid Zstandard data/);
+});
+
+test('Record batch encoder writes each configured compression codec', () => {
+  for (const [codec, expectedType] of Object.entries({
+    none: 0,
+    gzip: 1,
+    snappy: 2,
+    lz4: 3,
+    zstd: 4,
+  })) {
+    const encoded = batch({ compression: codec });
+    const attributes = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength).getInt16(21, false);
+    assert.equal(attributes & 0x07, expectedType);
+    assert.deepEqual(recordProjection(decodeRecordSet(encoded)), recordProjection(decodeRecordSet(batch())));
+  }
+});
+
+test('Control batches expose marker metadata only when requested', () => {
+  const marker = encodeRecordBatch([{
+    key: Uint8Array.of(0, 0, 0, 1),
+    value: Uint8Array.of(0, 1, 0, 0, 0, 7),
+  }], 10_000, {
+    baseOffset: 5n, baseTimestamp: 50, producerId: 99n, producerEpoch: 2,
+    isTransactional: true, isControlBatch: true,
+  });
+  const normal = decodeRecordSetWithPosition(marker);
+  assert.equal(normal.records.length, 0);
+  assert.equal(normal.batches[0]?.controlRecordType, 1);
+  assert.equal(normal.batches[0]?.coordinatorEpoch, 7);
+  const included = decodeRecordSetWithPosition(marker, { includeControlRecords: true });
+  assert.equal(included.records.length, 1);
+  assert.equal(included.records[0]?.isControlBatch, true);
+});
+
+test('Record batch filtering preserves range boundaries and rewrites retained records', () => {
+  const original = batch();
+  assert.equal(filterRecordBatchRange(original, 10n), original);
+  assert.equal(filterRecordBatchFromOffset(original, 10n), original);
+  assert.equal(filterRecordBatchRange(original, 20n), null);
+  assert.equal(filterRecordBatchRange(original, 10n, 9n), null);
+
+  const filtered = filterRecordBatchRange(original, 11n, 11n);
+  assert.deepEqual(decodeRecordSet(filtered).map(({ offset, value }) => ({ offset, value: bytesText(value) })), [
+    { offset: 11n, value: 'beta' },
+  ]);
+  assert.equal(decodeRecordSetWithPosition(filtered).nextOffset, 12n);
+  assert.throws(() => filterRecordBatchRange(Buffer.concat([Buffer.from(original), Buffer.from(original)]), 10n), /exactly one batch/);
+
+  for (const codec of [1, 2, 3, 4]) {
+    const compressedFiltered = filterRecordBatchRange(withCompression(original, codec), 11n, 12n);
+    assert.deepEqual(
+      decodeRecordSet(compressedFiltered).map(({ offset }) => offset),
+      [11n, 12n],
+    );
+  }
+});
+
+test('Record compaction removes offsets, rebases timestamps, and applies delete horizons', () => {
+  const original = batch();
+  assert.equal(filterRecordBatchByRemovedOffsets(original, new Set()), original);
+  const noRecords = filterRecordBatchByRemovedOffsets(original, new Set([10n, 11n, 12n]));
+  assert.deepEqual(decodeRecordSet(noRecords), []);
+  const compacted = filterRecordBatchByRemovedOffsets(original, new Set([10n]));
+  const records = decodeRecordSet(compacted);
+  assert.deepEqual(records.map(({ offset }) => offset), [11n, 12n]);
+  assert.equal(records[0]?.timestamp, 110n);
+  assert.equal(records[1]?.timestamp, 105n);
+  assert.equal(filterRecordBatchByRemovedOffsets(original, new Set([99n])), original);
+
+  const tombstoneBatch = encodeRecordBatch([
+    { key: 'key', value: null, timestamp: 100 },
+    { key: 'later', value: 'value', timestamp: 120 },
+  ], 10_000, { baseOffset: 30n, baseTimestamp: 100 });
+  const horizon = filterRecordBatchByRemovedOffsets(tombstoneBatch, new Set(), { deleteHorizonMs: 90n });
+  const decoded = decodeRecordSetWithPosition(horizon, { includeControlRecords: true });
+  assert.equal(decoded.batches[0]?.deleteHorizonMs, 90n);
+  assert.equal(decoded.records[0]?.timestamp, 100n);
+  const alreadyMarked = filterRecordBatchByRemovedOffsets(horizon, new Set([1n]), { deleteHorizonMs: 91n });
+  assert.equal(decodeRecordSetWithPosition(alreadyMarked).batches[0]?.deleteHorizonMs, 90n);
+  const noTombstone = encodeRecordBatch([{ key: 'key', value: 'value', timestamp: 100 }], 10_000, { baseTimestamp: 100 });
+  assert.doesNotThrow(() => filterRecordBatchByRemovedOffsets(noTombstone, new Set(), { deleteHorizonMs: -1n }));
+  assert.throws(() => filterRecordBatchByRemovedOffsets(tombstoneBatch, new Set(), { deleteHorizonMs: -1n }), /delete horizon/);
+  assert.throws(() => filterRecordBatchByRemovedOffsets(tombstoneBatch, new Set(), { deleteHorizonMs: 0x8000_0000_0000_0000n }), /delete horizon/);
+
+  const control = encodeRecordBatch([{ value: 'marker' }], 10_000, {
+    producerId: 2n, producerEpoch: 1, isControlBatch: true,
+  });
+  assert.equal(filterRecordBatchByRemovedOffsets(control, new Set([0n])), control);
+  assert.throws(() => filterRecordBatchByRemovedOffsets(
+    Buffer.concat([Buffer.from(original), Buffer.from(original)]), new Set([10n]),
+  ), /exactly one batch/u);
+});
+
+test('Record batch framing, checksums, metadata, and record encodings reject malformed data', () => {
+  assert.deepEqual(decodeRecordSetWithPosition(new Uint8Array()), { records: [], batches: [], nextOffset: null });
+  assert.throws(() => decodeRecordSet(Uint8Array.of(1)), /incomplete batch header/);
+  assert.throws(() => decodeRecordSet(batch().subarray(0, 20)), /invalid length/);
+
+  const badCrc = Uint8Array.from(batch());
+  badCrc[17] ^= 1;
+  assert.throws(() => decodeRecordSet(badCrc), KafkaCorruptMessageError);
+
+  const badMagic = rewriteBatch(batch(), (bytes) => { bytes[16] = 1; });
+  assert.throws(() => decodeRecordSet(badMagic), /unsupported magic/);
+
+  for (const edit of [
+    (bytes) => bytes.writeInt32BE(-2, 12),
+    (bytes) => bytes.writeInt32BE(-1, 57),
+    (bytes) => bytes.writeBigInt64BE(-2n, 45),
+  ]) {
+    assert.throws(() => decodeRecordSet(rewriteBatch(batch(), edit)), /invalid producer metadata or offset fields/);
+  }
+
+  const corruptAttributes = rewriteBatch(batch(), (bytes) => bytes.writeInt16BE(0, 21));
+  corruptAttributes[62] = 2;
+  corruptAttributes.writeUInt32BE(crc32c(corruptAttributes.subarray(21)), 17);
+  assert.throws(() => decodeRecordSet(corruptAttributes), /unsupported attributes/);
+
+  const negativeHeaderCount = batch();
+  const decodedRecord = new KafkaEncoder().writeInt8(0).writeVarLong(0n).writeVarInt(0)
+    .writeVarInt(-1).writeVarInt(-1).writeVarInt(-1).toUint8Array();
+  const malformedRecords = new KafkaEncoder().writeVarInt(decodedRecord.byteLength).writeRawBytes(decodedRecord).toUint8Array();
+  const malformedBatch = Buffer.from(negativeHeaderCount);
+  malformedBatch.writeInt32BE(9 + 40 + malformedRecords.byteLength, 8);
+  const recordsBody = Buffer.concat([malformedBatch.subarray(21, 61), Buffer.from(malformedRecords)]);
+  recordsBody.writeInt32BE(1, 36);
+  const header = malformedBatch.subarray(0, 17);
+  const checksum = Buffer.alloc(4);
+  checksum.writeUInt32BE(crc32c(recordsBody));
+  assert.throws(() => decodeRecordSet(Buffer.concat([header, checksum, recordsBody])), /invalid header count/);
+
+  const negativeOffsetDelta = new KafkaEncoder().writeInt8(0).writeVarLong(0n).writeVarInt(-1)
+    .writeVarInt(-1).writeVarInt(0).toUint8Array();
+  const malformedOffsetRecord = Buffer.from(batch());
+  const encodedBadRecord = new KafkaEncoder().writeVarInt(negativeOffsetDelta.byteLength)
+    .writeRawBytes(negativeOffsetDelta).toUint8Array();
+  const recordBody = Buffer.concat([malformedOffsetRecord.subarray(21, 61), Buffer.from(encodedBadRecord)]);
+  recordBody.writeInt32BE(1, 36);
+  const recordHeader = Buffer.from(malformedOffsetRecord.subarray(0, 17));
+  recordHeader.writeInt32BE(9 + recordBody.byteLength, 8);
+  const recordChecksum = Buffer.alloc(4);
+  recordChecksum.writeUInt32BE(crc32c(recordBody));
+  assert.throws(() => decodeRecordSet(Buffer.concat([recordHeader, recordChecksum, recordBody])), /negative offset delta/);
+
+  const unsupportedRecordAttributes = new KafkaEncoder().writeInt8(1).writeVarLong(0n).writeVarInt(0)
+    .writeVarInt(-1).writeVarInt(-1).writeVarInt(0).toUint8Array();
+  const unsupportedAttributesBytes = new KafkaEncoder().writeVarInt(unsupportedRecordAttributes.byteLength)
+    .writeRawBytes(unsupportedRecordAttributes).toUint8Array();
+  assert.throws(() => decodeRecordSet(withRawRecords(batch(), unsupportedAttributesBytes, 1)),
+    /unsupported attributes/u);
+
+  assert.throws(() => decodeRecordSet(withRawRecords(batch(), Uint8Array.of(1), 1)), /negative length/);
+  const invalidKeyRecord = new KafkaEncoder().writeInt8(0).writeVarLong(0n).writeVarInt(0)
+    .writeVarInt(-2).toUint8Array();
+  const invalidKeyBytes = new KafkaEncoder().writeVarInt(invalidKeyRecord.byteLength)
+    .writeRawBytes(invalidKeyRecord).toUint8Array();
+  assert.throws(() => decodeRecordSet(withRawRecords(batch(), invalidKeyBytes, 1)), /record key has an invalid negative length/);
+
+  const invalidHeaderKeyRecord = new KafkaEncoder().writeInt8(0).writeVarLong(0n).writeVarInt(0)
+    .writeVarInt(-1).writeVarInt(-1).writeVarInt(1).writeVarInt(-1).toUint8Array();
+  const invalidHeaderKeyBytes = new KafkaEncoder().writeVarInt(invalidHeaderKeyRecord.byteLength)
+    .writeRawBytes(invalidHeaderKeyRecord).toUint8Array();
+  assert.throws(() => decodeRecordSet(withRawRecords(batch(), invalidHeaderKeyBytes, 1)), /header key has an invalid length/);
+
+  const invalidHeaderValueRecord = new KafkaEncoder().writeInt8(0).writeVarLong(0n).writeVarInt(0)
+    .writeVarInt(-1).writeVarInt(-1).writeVarInt(1).writeVarInt(1).writeRawBytes(Buffer.from('a'))
+    .writeVarInt(-2).toUint8Array();
+  const invalidHeaderValueBytes = new KafkaEncoder().writeVarInt(invalidHeaderValueRecord.byteLength)
+    .writeRawBytes(invalidHeaderValueRecord).toUint8Array();
+  assert.throws(() => decodeRecordSet(withRawRecords(batch(), invalidHeaderValueBytes, 1)), /header value has an invalid negative length/u);
+
+  const invalidUtf8HeaderRecord = new KafkaEncoder().writeInt8(0).writeVarLong(0n).writeVarInt(0)
+    .writeVarInt(-1).writeVarInt(-1).writeVarInt(1).writeVarInt(1).writeRawBytes(Uint8Array.of(0xff))
+    .writeVarInt(-1).toUint8Array();
+  const invalidUtf8HeaderBytes = new KafkaEncoder().writeVarInt(invalidUtf8HeaderRecord.byteLength)
+    .writeRawBytes(invalidUtf8HeaderRecord).toUint8Array();
+  assert.throws(() => decodeRecordSet(withRawRecords(batch(), invalidUtf8HeaderBytes, 1)), TypeError);
+
+  const pastLastOffset = withRawRecords(batch(), batch().subarray(61), 3, 0);
+  assert.throws(() => decodeRecordSet(pastLastOffset), /offset exceeds its record batch range/);
+  const tooManyRecords = rewriteBatch(batch(), (bytes) => bytes.writeInt32BE(1_000_001, 57));
+  assert.throws(() => decodeRecordSet(tooManyRecords), /invalid producer metadata or offset fields/);
+
+  assert.throws(() => decodeRecordSetWithPosition(Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50)), /invalid length/);
+});

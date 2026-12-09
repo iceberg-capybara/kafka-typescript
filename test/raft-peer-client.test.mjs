@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { KafkaConnection } from '../dist/network/kafka-connection.js';
+import { KafkaEncoder } from '../dist/protocol/codec.js';
+import { encodeBrokerHeartbeatResponse, encodeBrokerRegistrationResponse } from '../dist/protocol/broker-lifecycle.js';
+import { encodeControllerLifecycleResponse } from '../dist/protocol/controller-lifecycle.js';
+import { encodeDescribeQuorumResponse } from '../dist/protocol/describe-quorum.js';
+import { encodeAllocateProducerIdsResponse } from '../dist/protocol/producer-id.js';
+import { encodeAlterPartitionResponseV2 } from '../dist/raft/alter-partition-protocol.js';
+import { encodeBeginQuorumEpochResponse } from '../dist/raft/epoch-protocol.js';
+import { encodeRaftFetchResponseV12 } from '../dist/raft/fetch-protocol.js';
+import { encodeFetchSnapshotResponse } from '../dist/raft/fetch-snapshot-protocol.js';
+import { encodeVoteResponse } from '../dist/raft/protocol.js';
+import { KafkaRaftPeerClient } from '../dist/raft/peer-client.js';
+
+const directoryId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+const registration = {
+  controllerId: 1, incarnationId: directoryId, zkMigrationReady: true,
+  listeners: [{ name: 'CONTROLLER', host: 'localhost', port: 9093, securityProtocol: 0 }],
+  features: [{ name: 'kraft.version', minSupportedVersion: 0, maxSupportedVersion: 1 }],
+};
+
+test('Raft peer client routes every controller and broker request to its response codec', async () => {
+  const lifecycleResponse = { throttleTimeMs: 0, errorCode: 0, errorMessage: null };
+  const epochResponse = { errorCode: 0, topics: [] };
+  const brokerRegistrationResponse = { throttleTimeMs: 0, errorCode: 0, brokerEpoch: 4n };
+  const heartbeatResponse = {
+    throttleTimeMs: 0, errorCode: 0, isCaughtUp: true, isFenced: false, shouldShutDown: false,
+  };
+  const responseBodies = new Map([
+    [70, encodeControllerLifecycleResponse(lifecycleResponse)],
+    [94, encodeControllerLifecycleResponse(lifecycleResponse)],
+    [18, encodeApiVersionsBody()],
+    [55, encodeDescribeQuorumResponse(2, {
+      errorCode: 0, errorMessage: null,
+      topics: [{ name: '__cluster_metadata', partitions: [{
+        partitionIndex: 0, errorCode: 0, errorMessage: null, leaderId: 1, leaderEpoch: 2,
+        highWatermark: 3n,
+        currentVoters: [{
+          replicaId: 1, replicaDirectoryId: directoryId, logEndOffset: 3n,
+          lastFetchTimestamp: 2n, lastCaughtUpTimestamp: 2n,
+        }],
+        observers: [],
+      }] }],
+      nodes: [],
+    })],
+    [52, encodeVoteResponse({ apiVersion: 2, errorCode: 0, topics: [] })],
+    [53, encodeBeginQuorumEpochResponse(epochResponse)],
+    [54, encodeBeginQuorumEpochResponse(epochResponse)],
+    [1, encodeRaftFetchResponseV12({ errorCode: 0, sessionId: 0, topics: [] })],
+    [59, encodeFetchSnapshotResponse(1, { throttleTimeMs: 0, errorCode: 0, topics: [] })],
+    [56, encodeAlterPartitionResponseV2({ topics: [] })],
+    [67, encodeAllocateProducerIdsResponse({
+      throttleTimeMs: 0, errorCode: 0, producerIdStart: 10n, producerIdLen: 5,
+    })],
+    [62, encodeBrokerRegistrationResponse(brokerRegistrationResponse)],
+    [63, encodeBrokerHeartbeatResponse(heartbeatResponse)],
+  ]);
+
+  const originalMethods = {
+    connect: KafkaConnection.prototype.connect,
+    request: KafkaConnection.prototype.request,
+    close: KafkaConnection.prototype.close,
+  };
+  const calls = [];
+  let closeCount = 0;
+  KafkaConnection.prototype.connect = async function connect() {};
+  KafkaConnection.prototype.request = async function request(options) {
+    calls.push(options);
+    const body = responseBodies.get(options.apiKey);
+    assert.ok(body, `No fake response for API key ${options.apiKey}`);
+    return { correlationId: 1, body };
+  };
+  KafkaConnection.prototype.close = function close() { closeCount += 1; };
+
+  try {
+    const client = new KafkaRaftPeerClient({
+      endpoint: { name: 'CONTROLLER', host: 'localhost', port: 9093 },
+      connectionTimeoutMs: 100, requestTimeoutMs: 50,
+    });
+    assert.deepEqual(await client.registerController(registration), lifecycleResponse);
+    assert.deepEqual(await client.unregisterController(1), lifecycleResponse);
+    assert.deepEqual(await client.getSupportedKRaftVersionRange(), {
+      name: 'kraft.version', minVersion: 1, maxVersion: 2,
+    });
+
+    const quorumResponse = await client.describeMetadataQuorum();
+    assert.equal(quorumResponse.errorCode, 0);
+    assert.equal(quorumResponse.topics[0].name, '__cluster_metadata');
+
+    const voteRequest = {
+      apiVersion: 2, clusterId: 'cluster-a', voterId: 1,
+      topics: [{ name: 'orders', partitions: [{
+        partitionIndex: 0, replicaEpoch: 2, replicaId: 1,
+        replicaDirectoryId: directoryId, voterDirectoryId: directoryId,
+        lastOffsetEpoch: 1, lastOffset: 5n, preVote: true,
+      }] }],
+    };
+    assert.deepEqual(await client.requestVote(voteRequest), {
+      apiVersion: 2, errorCode: 0, topics: [],
+    });
+    assert.deepEqual(await client.beginQuorumEpoch({ clusterId: null, voterId: 1, topics: [], leaderEndpoints: [] }), epochResponse);
+    assert.deepEqual(await client.endQuorumEpoch({ clusterId: null, topics: [], leaderEndpoints: [] }), epochResponse);
+
+    const fetchRequest = {
+      clusterId: 'cluster-a', replicaId: -1, maxWaitMs: 100, minBytes: 1, maxBytes: 1024,
+      isolationLevel: 0, sessionId: 0, sessionEpoch: -1, topics: [],
+    };
+    assert.deepEqual(await client.fetchMetadataLog(fetchRequest), { errorCode: 0, sessionId: 0, topics: [] });
+    const snapshotRequest = { clusterId: null, replicaId: -1, maxBytes: 1024, topics: [] };
+    assert.deepEqual(await client.fetchMetadataSnapshot(1, snapshotRequest), {
+      throttleTimeMs: 0, errorCode: 0, topics: [],
+    });
+    assert.deepEqual(await client.alterPartition({ brokerId: 1, brokerEpoch: 1n, topics: [] }), {
+      throttleTimeMs: 0, errorCode: 0, topics: [],
+    });
+    assert.deepEqual(await client.allocateProducerIds(1, 2n), {
+      throttleTimeMs: 0, errorCode: 0, producerIdStart: 10n, producerIdLen: 5,
+    });
+
+    const brokerRegistration = {
+      brokerId: 1, clusterId: 'cluster-a', incarnationId: directoryId,
+      listeners: [{ name: 'PLAINTEXT', host: 'localhost', port: 9092, securityProtocol: 0 }],
+      features: [{ name: 'metadata.version', minSupportedVersion: 1, maxSupportedVersion: 2 }],
+      rack: null, isMigratingZkBroker: false, logDirs: [directoryId], previousBrokerEpoch: -1n,
+    };
+    assert.deepEqual(await client.registerBroker(4, brokerRegistration), brokerRegistrationResponse);
+    assert.deepEqual(await client.brokerHeartbeat(2, {
+      brokerId: 1, brokerEpoch: 4n, currentMetadataOffset: 3n,
+      wantFence: false, wantShutDown: false, offlineLogDirs: [], cordonedLogDirs: null,
+    }), heartbeatResponse);
+
+    assert.equal(calls.length, 13);
+    assert.equal(calls[0].requestHeaderVersion, 2);
+    assert.equal(calls[0].responseHeaderVersion, 1);
+    assert.equal(calls[2].apiVersion, 3);
+    assert.equal(calls[2].responseHeaderVersion, 0);
+    assert.equal(closeCount, calls.length);
+  } finally {
+    KafkaConnection.prototype.connect = originalMethods.connect;
+    KafkaConnection.prototype.request = originalMethods.request;
+    KafkaConnection.prototype.close = originalMethods.close;
+  }
+});
+
+function encodeApiVersionsBody() {
+  const supportedFeatures = new KafkaEncoder().writeCompactArray([{
+    name: 'kraft.version', minVersion: 1, maxVersion: 2,
+  }], (feature, output) => output.writeCompactString(feature.name)
+    .writeInt16(feature.minVersion).writeInt16(feature.maxVersion).writeTaggedFields()).toUint8Array();
+  return new KafkaEncoder().writeInt16(0).writeCompactArray([], () => undefined).writeInt32(0)
+    .writeTaggedFields(new Map([[0, supportedFeatures]])).toUint8Array();
+}

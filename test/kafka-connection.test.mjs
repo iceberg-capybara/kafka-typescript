@@ -1,0 +1,271 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
+import test from 'node:test';
+import { KafkaConnection } from '../dist/network/kafka-connection.js';
+import { KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
+import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
+import { KafkaFrameDecoder, encodeFrame } from '../dist/protocol/frame.js';
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      resolve(address.port);
+    });
+  });
+}
+
+function close(server) {
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+function makeConnection(port, overrides = {}) {
+  return new KafkaConnection({
+    host: '127.0.0.1',
+    port,
+    clientId: 'connection-test',
+    connectionTimeoutMs: 1_000,
+    requestTimeoutMs: 1_000,
+    ...overrides,
+  });
+}
+
+function readRequests(socket, handler) {
+  const frames = new KafkaFrameDecoder();
+  socket.on('data', (chunk) => {
+    for (const frame of frames.push(chunk)) {
+      const request = new KafkaDecoder(frame);
+      const apiKey = request.readInt16();
+      const apiVersion = request.readInt16();
+      const correlationId = request.readInt32();
+      handler({ socket, apiKey, apiVersion, correlationId, request });
+    }
+  });
+}
+
+test('connection request, send, and close enforce the connection lifecycle', async (t) => {
+  const received = [];
+  let resolveReceived;
+  const receivedPromise = new Promise((resolve) => { resolveReceived = resolve; });
+  const server = createServer((socket) => readRequests(socket, (request) => {
+    received.push(request);
+    resolveReceived(request);
+  }));
+  const port = await listen(server);
+  const connection = makeConnection(port);
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+
+  await assert.rejects(connection.request({
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  }), KafkaTransportError);
+  await assert.rejects(connection.send({
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  }), KafkaTransportError);
+
+  await connection.connect();
+  await connection.connect();
+  assert.equal(connection.connected, true);
+  await connection.send({
+    apiKey: 3, apiVersion: 0, body: Uint8Array.of(1), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  });
+  await receivedPromise;
+  assert.equal(received.length, 1);
+  assert.equal(received[0].apiKey, 3);
+  assert.equal(received[0].request.readNullableString(), 'connection-test');
+  assert.deepEqual(received[0].request.readRawBytes(received[0].request.remaining), Uint8Array.of(1));
+
+  connection.close();
+  connection.close();
+  assert.equal(connection.connected, false);
+  await assert.rejects(connection.connect(), /cannot be reopened/u);
+});
+
+test('connection matches out-of-order classic and flexible responses', async (t) => {
+  const responses = [];
+  const server = createServer((socket) => readRequests(socket, (request) => {
+    if (request.apiVersion === 0) {
+      responses[0] = encodeFrame(new KafkaEncoder()
+        .writeInt32(request.correlationId)
+        .writeInt16(111)
+        .toUint8Array());
+    } else {
+      responses[1] = encodeFrame(new KafkaEncoder()
+        .writeInt32(request.correlationId)
+        .writeTaggedFields()
+        .writeInt16(222)
+        .toUint8Array());
+    }
+    if (responses.length === 2) socket.write(Buffer.concat([responses[1], responses[0]]));
+  }));
+  const port = await listen(server);
+  const connection = makeConnection(port);
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+
+  const classic = connection.request({
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  });
+  const flexible = connection.request({
+    apiKey: 3, apiVersion: 9, body: new Uint8Array(), requestHeaderVersion: 2, responseHeaderVersion: 1,
+  });
+  const [classicResponse, flexibleResponse] = await Promise.all([classic, flexible]);
+  assert.equal(classicResponse.correlationId, 1);
+  assert.equal(new KafkaDecoder(classicResponse.body).readInt16(), 111);
+  assert.equal(flexibleResponse.correlationId, 2);
+  assert.equal(new KafkaDecoder(flexibleResponse.body).readInt16(), 222);
+});
+
+test('connection rejects pending requests when the peer closes or sends an unknown correlation ID', async (t) => {
+  const server = createServer((socket) => readRequests(socket, ({ socket: clientSocket }) => clientSocket.destroy()));
+  const port = await listen(server);
+  const connection = makeConnection(port);
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+  await assert.rejects(connection.request({
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  }), KafkaTransportError);
+
+  const unknownServer = createServer((socket) => readRequests(socket, ({ socket: clientSocket }) => {
+    clientSocket.write(encodeFrame(new KafkaEncoder().writeInt32(999).toUint8Array()));
+  }));
+  const unknownPort = await listen(unknownServer);
+  const unknownConnection = makeConnection(unknownPort);
+  t.after(async () => {
+    unknownConnection.close();
+    await close(unknownServer);
+  });
+  await unknownConnection.connect();
+  await assert.rejects(unknownConnection.request({
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  }), /unknown correlation ID 999/u);
+});
+
+test('connection times out pending requests and rejects failed connections', async (t) => {
+  const server = createServer((socket) => readRequests(socket, () => {}));
+  const port = await listen(server);
+  const connection = makeConnection(port, { requestTimeoutMs: 25 });
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+  await assert.rejects(connection.request({
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  }), /request timed out/u);
+
+  const closedServer = createServer();
+  const closedPort = await listen(closedServer);
+  await close(closedServer);
+  const failedConnection = makeConnection(closedPort);
+  await assert.rejects(failedConnection.connect(), KafkaTransportError);
+  assert.equal(failedConnection.connected, false);
+  failedConnection.close();
+  await assert.rejects(failedConnection.connect(), /cannot be reopened/u);
+});
+
+test('connection timeout closes an in-flight socket and ignores its late connect event', async (t) => {
+  const server = createServer();
+  const port = await listen(server);
+  const connection = makeConnection(port);
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+
+  const nativeSetTimeout = globalThis.setTimeout;
+  let timeoutCallback;
+  let connectPromise;
+  let socket;
+  try {
+    globalThis.setTimeout = (callback, delay, ...args) => {
+      if (delay === 1_000) {
+        timeoutCallback = callback;
+        return nativeSetTimeout(() => {}, delay);
+      }
+      return nativeSetTimeout(callback, delay, ...args);
+    };
+    connectPromise = connection.connect();
+    socket = connection.socket;
+  } finally {
+    globalThis.setTimeout = nativeSetTimeout;
+  }
+
+  assert.ok(timeoutCallback);
+  assert.ok(socket);
+  timeoutCallback();
+  socket.emit('connect');
+  await assert.rejects(connectPromise, /timed out/u);
+  assert.equal(connection.connected, false);
+});
+
+test('connection options validate frame limits and request sizes', async (t) => {
+  assert.throws(() => makeConnection(1, { maxFrameBytes: 0 }), KafkaProtocolError);
+  const server = createServer((socket) => readRequests(socket, () => {}));
+  const port = await listen(server);
+  const connection = makeConnection(port, { maxFrameBytes: 8 });
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+  assert.throws(() => connection.request({
+    apiKey: 3,
+    apiVersion: 0,
+    body: Buffer.alloc(100),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+  }), /exceeds the configured size limit/u);
+});
+
+test('connection converts callback and synchronous socket write failures to transport errors', async () => {
+  const options = {
+    apiKey: 3,
+    apiVersion: 3,
+    body: new Uint8Array(),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+  };
+  const writeError = new Error('write failed');
+  const readyConnection = (write) => {
+    const connection = makeConnection(1);
+    connection.state = 'connected';
+    connection.socket = { write, destroy() {} };
+    return connection;
+  };
+
+  const callbackRequest = readyConnection((_frame, callback) => callback(writeError));
+  await assert.rejects(callbackRequest.request(options), KafkaTransportError);
+
+  const thrownRequest = readyConnection(() => { throw writeError; });
+  await assert.rejects(thrownRequest.request(options), KafkaTransportError);
+
+  const callbackSend = readyConnection((_frame, callback) => callback(writeError));
+  await assert.rejects(callbackSend.send(options), KafkaTransportError);
+
+  const thrownSend = readyConnection(() => { throw writeError; });
+  await assert.rejects(thrownSend.send(options), KafkaTransportError);
+});
+
+test('connection rejects TLS handshakes that reach a non-TLS listener', async (t) => {
+  const server = createServer((socket) => socket.destroy());
+  const port = await listen(server);
+  const connection = makeConnection(port, { host: 'localhost', tls: { rejectUnauthorized: false } });
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await assert.rejects(connection.connect(), KafkaTransportError);
+  assert.equal(connection.connected, false);
+});
