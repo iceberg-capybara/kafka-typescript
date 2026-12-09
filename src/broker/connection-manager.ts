@@ -54,6 +54,7 @@ interface KafkaBrokerConnectionManagerOptions {
   readonly maxConnections: number;
   readonly maxConnectionsPerIp: number;
   readonly connectionsMaxIdleMs: number;
+  readonly requestReceiveTimeoutMs: number;
   readonly saslMechanisms: readonly KafkaSaslMechanismName[];
   readonly clientQuotaManager: KafkaClientQuotaManager;
   readonly clientTelemetryManager: KafkaClientTelemetryManager;
@@ -153,6 +154,32 @@ export class KafkaBrokerConnectionManager {
     let queuedRequests = 0;
     let connectionBufferedRequestBytes = 0;
     let queuedRequestBytes = 0;
+    let incompleteFrameTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearIncompleteFrameTimer = (): void => {
+      if (incompleteFrameTimer !== undefined) {
+        clearTimeout(incompleteFrameTimer);
+        incompleteFrameTimer = undefined;
+      }
+    };
+    const scheduleIncompleteFrameTimer = (): void => {
+      if (!decoder.hasIncompleteFrame || this.options.requestReceiveTimeoutMs === 0) {
+        clearIncompleteFrameTimer();
+        return;
+      }
+      if (incompleteFrameTimer !== undefined) {
+        return;
+      }
+      incompleteFrameTimer = setTimeout(() => {
+        incompleteFrameTimer = undefined;
+        brokerRequestDebug(
+          'incomplete Kafka frame timed out after %d ms with %d bytes buffered',
+          this.options.requestReceiveTimeoutMs,
+          decoder.incompleteFrameBytes,
+        );
+        socket.destroy();
+      }, this.options.requestReceiveTimeoutMs);
+      incompleteFrameTimer.unref?.();
+    };
     const releaseUnqueuedRequestBytes = (): void => {
       const bytes = connectionBufferedRequestBytes - queuedRequestBytes;
       if (bytes > 0) {
@@ -182,9 +209,15 @@ export class KafkaBrokerConnectionManager {
         frames = decoder.push(chunk);
       } catch (cause) {
         brokerRequestDebug('request frame decode failed: %O', cause);
+        clearIncompleteFrameTimer();
         releaseUnqueuedRequestBytes();
         socket.destroy();
         return;
+      }
+      if (frames.length === 0) {
+        scheduleIncompleteFrameTimer();
+      } else {
+        clearIncompleteFrameTimer();
       }
       for (const frame of frames) {
         if (!this.reserveBufferedRequestBytes(bufferedRequestFrameOverheadBytes)) {
@@ -335,12 +368,14 @@ export class KafkaBrokerConnectionManager {
         socket.pause();
         void requestTail.then(() => {
           if (!socket.destroyed && !this.options.isClosing()) {
+            scheduleIncompleteFrameTimer();
             socket.resume();
           }
         });
       }
     });
     socket.on('close', () => {
+      clearIncompleteFrameTimer();
       releaseUnqueuedRequestBytes();
       abortController.abort();
       this.releaseConnection(socket);
@@ -348,6 +383,7 @@ export class KafkaBrokerConnectionManager {
       this.options.clientTelemetryManager.onDisconnect(connectionId);
     });
     socket.on('error', () => {
+      clearIncompleteFrameTimer();
       releaseUnqueuedRequestBytes();
       abortController.abort();
       this.releaseConnection(socket);

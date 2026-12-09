@@ -129,6 +129,10 @@ const parsed = parseArgs({
       type: 'string',
       default: process.env.KAFKA_CONNECTIONS_MAX_IDLE_MS ?? '600000',
     },
+    'request-receive-timeout-ms': {
+      type: 'string',
+      default: process.env.KAFKA_REQUEST_RECEIVE_TIMEOUT_MS ?? '300000',
+    },
     'producer-id-expiration-ms': {
       type: 'string',
       default: process.env.KAFKA_PRODUCER_ID_EXPIRATION_MS ?? '86400000',
@@ -295,6 +299,7 @@ async function main(): Promise<void> {
       '  --max-connections <number>       Maximum simultaneous connections (default: 10000)\n' +
       '  --max-connections-per-ip <number> Maximum simultaneous connections per IP (default: 1000)\n' +
       '  --connections-max-idle-ms <ms>   Idle connection timeout (default: 600000; 0 disables)\n' +
+      '  --request-receive-timeout-ms <ms> Incomplete frame deadline (default: 300000; 0 disables)\n' +
       '  --producer-id-expiration-ms <ms> Producer ID idle expiration (default: one day)\n' +
       '  --log-segment-bytes <number>     Maximum bytes per log segment\n' +
       '  --log-segment-ms <number>        Maximum segment age before rolling\n' +
@@ -370,6 +375,7 @@ async function main(): Promise<void> {
     maxConnections: integerOption('max-connections', values['max-connections']),
     maxConnectionsPerIp: integerOption('max-connections-per-ip', values['max-connections-per-ip']),
     connectionsMaxIdleMs: integerOption('connections-max-idle-ms', values['connections-max-idle-ms']),
+    requestReceiveTimeoutMs: integerOption('request-receive-timeout-ms', values['request-receive-timeout-ms']),
     producerIdExpirationMs: integerOption('producer-id-expiration-ms', values['producer-id-expiration-ms']),
     logSegmentBytes: integerOption('log-segment-bytes', values['log-segment-bytes']),
     logSegmentMs: bigintOption('log-segment-ms', values['log-segment-ms']),

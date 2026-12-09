@@ -94,6 +94,7 @@ environment variables.
 | Aggregate in-flight data response budget | 512 MiB | `--max-buffered-response-bytes` (`KAFKA_MAX_BUFFERED_RESPONSE_BYTES`) |
 | Simultaneous connections | 10,000 total and 1,000 per IP | `--max-connections`, `--max-connections-per-ip` |
 | Idle connection timeout | 10 minutes | `--connections-max-idle-ms` (0 disables) |
+| Incomplete request frame deadline | 5 minutes | `--request-receive-timeout-ms` (`KAFKA_REQUEST_RECEIVE_TIMEOUT_MS`; 0 disables) |
 | Idle producer ID expiration | 1 day | `--producer-id-expiration-ms` |
 | Segment roll size | 1 GiB | `--log-segment-bytes` |
 | Segment roll age and retention age | 7 days each | `--log-segment-ms`, `--log-retention-ms` |

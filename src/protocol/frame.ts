@@ -26,6 +26,14 @@ export class KafkaFrameDecoder {
     this.getMaxFrameBytes();
   }
 
+  get incompleteFrameBytes(): number {
+    return this.pendingEnd - this.pendingStart;
+  }
+
+  get hasIncompleteFrame(): boolean {
+    return this.incompleteFrameBytes > 0;
+  }
+
   private getMaxFrameBytes(): number {
     const maxFrameBytes = typeof this.maxFrameBytes === 'function' ? this.maxFrameBytes() : this.maxFrameBytes;
     if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {

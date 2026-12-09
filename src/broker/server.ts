@@ -502,6 +502,7 @@ const fetchResponseHeadroomBytes = 1_024;
 const defaultMaxConnections = 10_000;
 const defaultMaxConnectionsPerIp = 1_000;
 const defaultConnectionsMaxIdleMs = 10 * 60 * 1_000;
+const defaultRequestReceiveTimeoutMs = 5 * 60 * 1_000;
 const maxPartitionsPerRequest = 10_000;
 const internalOffsetsTopic = '__consumer_offsets';
 
@@ -553,6 +554,7 @@ export interface KafkaBrokerServerOptions {
   readonly maxConnections?: number;
   readonly maxConnectionsPerIp?: number;
   readonly connectionsMaxIdleMs?: number;
+  readonly requestReceiveTimeoutMs?: number;
   readonly producerIdExpirationMs?: number;
   readonly maxTransactionTimeoutMs?: number;
   readonly transaction2PcEnabled?: boolean;
@@ -750,6 +752,7 @@ export class KafkaBrokerServer {
   private readonly maxConnections: number;
   private readonly maxConnectionsPerIp: number;
   private readonly connectionsMaxIdleMs: number;
+  private readonly requestReceiveTimeoutMs: number;
   private readonly producerIdExpirationMs: number;
   private readonly maxTransactionTimeoutMs: number;
   private readonly transaction2PcEnabled: boolean;
@@ -827,6 +830,7 @@ export class KafkaBrokerServer {
     this.maxConnections = options.maxConnections ?? defaultMaxConnections;
     this.maxConnectionsPerIp = options.maxConnectionsPerIp ?? defaultMaxConnectionsPerIp;
     this.connectionsMaxIdleMs = options.connectionsMaxIdleMs ?? defaultConnectionsMaxIdleMs;
+    this.requestReceiveTimeoutMs = options.requestReceiveTimeoutMs ?? defaultRequestReceiveTimeoutMs;
     this.producerIdExpirationMs = options.producerIdExpirationMs ?? 86_400_000;
     this.maxTransactionTimeoutMs = options.maxTransactionTimeoutMs ?? 900_000;
     this.transaction2PcEnabled = options.transaction2PcEnabled ?? false;
@@ -1031,7 +1035,8 @@ export class KafkaBrokerServer {
       this.maxConnections > 0x7fff_ffff || !Number.isSafeInteger(this.maxConnectionsPerIp) ||
       this.maxConnectionsPerIp < 0 || this.maxConnectionsPerIp > 0x7fff_ffff ||
       !Number.isSafeInteger(this.connectionsMaxIdleMs) || this.connectionsMaxIdleMs < 0 ||
-      this.connectionsMaxIdleMs > 0x7fff_ffff) {
+      this.connectionsMaxIdleMs > 0x7fff_ffff || !Number.isSafeInteger(this.requestReceiveTimeoutMs) ||
+      this.requestReceiveTimeoutMs < 0 || this.requestReceiveTimeoutMs > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka connection limits must be non-negative INT32 values');
     }
     if (!Number.isSafeInteger(this.producerIdExpirationMs) || this.producerIdExpirationMs < 1 ||
@@ -1071,6 +1076,7 @@ export class KafkaBrokerServer {
       maxConnections: this.maxConnections,
       maxConnectionsPerIp: this.maxConnectionsPerIp,
       connectionsMaxIdleMs: this.connectionsMaxIdleMs,
+      requestReceiveTimeoutMs: this.requestReceiveTimeoutMs,
       saslMechanisms: this.saslMechanisms,
       clientQuotaManager: this.clientQuotaManager,
       clientTelemetryManager: this.clientTelemetryManager,
