@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { crc32c } from '../../dist/protocol/crc32c.js';
 import { KafkaCorruptMessageError, KafkaProtocolError } from '../../dist/errors.js';
+import { KafkaEncoder } from '../../dist/protocol/codec.js';
 import { KafkaFrameDecoder, encodeFrame } from '../../dist/protocol/frame.js';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
@@ -23,6 +24,9 @@ function randomBytes(random, length) {
 
 const requestDecoders = Object.entries(protocol)
   .filter(([name, decode]) => /^decode.+Request(?:V\d+)?$/u.test(name) && typeof decode === 'function')
+  .sort(([left], [right]) => left.localeCompare(right));
+const responseDecoders = Object.entries(protocol)
+  .filter(([name, decode]) => /^decode.+Response(?:V\d+)?$/u.test(name) && typeof decode === 'function')
   .sort(([left], [right]) => left.localeCompare(right));
 
 test('Kafka frame decoder handles deterministic malformed streams within its size limit', {
@@ -152,4 +156,39 @@ test('exported Kafka request decoders reject malformed inputs without runtime fa
 
   assert.equal(attempts, requestDecoders.length * 256);
   assert.ok(rejectedRequests > 0);
+});
+
+test('exported Kafka response decoders reject malformed inputs without runtime faults', {
+  timeout: 10_000,
+}, () => {
+  const random = seededRandom(0xa11ce55);
+  let attempts = 0;
+  let rejectedResponses = 0;
+
+  assert.ok(responseDecoders.length >= 100, 'the fuzz pass should include the exported response decoder set');
+  for (const [name, decode] of responseDecoders) {
+    assert.ok(decode.length === 1 || decode.length === 2, `${name} has an unsupported decoder signature`);
+    for (let iteration = 0; iteration < 256; iteration += 1) {
+      const body = randomBytes(random, random() % 128);
+      try {
+        if (name === 'decodeApiVersionsResponse') {
+          const correlationId = random() | 0;
+          const frameBody = new KafkaEncoder().writeInt32(correlationId).writeRawBytes(body).toUint8Array();
+          decode(encodeFrame(frameBody), correlationId);
+        } else if (decode.length === 1) {
+          decode(body);
+        } else {
+          decode(random() % 25, body);
+        }
+      } catch (cause) {
+        assert.ok(cause instanceof KafkaProtocolError || cause instanceof KafkaCorruptMessageError,
+          `${name} should reject malformed input with a Kafka error, received ${String(cause)}`);
+        rejectedResponses += 1;
+      }
+      attempts += 1;
+    }
+  }
+
+  assert.equal(attempts, responseDecoders.length * 256);
+  assert.ok(rejectedResponses > 0);
 });
