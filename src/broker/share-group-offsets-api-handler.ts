@@ -1,4 +1,22 @@
-import { coordinatorNotAvailable, groupAuthorizationFailed, invalidGroupId, topicAuthorizationFailed, unknownTopicOrPartition } from '../protocol/error-codes.js';
+import {
+  coordinatorNotAvailable,
+  groupAuthorizationFailed,
+  invalidGroupId,
+  kafkaStorageError,
+  leaderNotAvailable,
+  topicAuthorizationFailed,
+  unknownTopicOrPartition,
+} from '../protocol/error-codes.js';
+import {
+  decodeAlterShareGroupOffsetsRequest,
+  decodeDeleteShareGroupOffsetsRequest,
+  encodeAlterShareGroupOffsetsResponse,
+  encodeDeleteShareGroupOffsetsResponse,
+  type KafkaAlterShareGroupOffsetsRequest,
+  type KafkaAlterShareGroupOffsetsResponse,
+  type KafkaDeleteShareGroupOffsetsRequest,
+  type KafkaDeleteShareGroupOffsetsResponse,
+} from '../protocol/share-offsets.js';
 import {
   encodeDescribeShareGroupOffsetsResponse,
   type KafkaDescribeShareGroupOffsetsRequestGroup,
@@ -6,6 +24,12 @@ import {
   type KafkaDescribeShareGroupOffsetsResponsePartition,
   type KafkaDescribeShareGroupOffsetsResponseTopic,
 } from '../protocol/share-offsets.js';
+import {
+  decodeListOffsetsResponse,
+  encodeListOffsetsRequest,
+  listOffsetsLatestTimestamp,
+  listOffsetsApiKey,
+} from '../protocol/list-offsets.js';
 import {
   kafkaAclOperations,
   kafkaAclResourceTypes,
@@ -47,8 +71,173 @@ export interface KafkaShareGroupOffsetsApiContext {
   ) => Promise<ReadonlyMap<string, KafkaShareGroupPartitionOffsetResult>>;
 }
 
+export interface KafkaShareGroupOffsetMutationContext {
+  readonly zeroTopicId: string;
+  readonly requireLogManager: () => KafkaLogManager;
+  readonly isAuthorized: KafkaShareGroupOffsetsApiContext['isAuthorized'];
+  readonly alterShareGroupOffsets: (
+    request: KafkaAlterShareGroupOffsetsRequest,
+  ) => Promise<KafkaAlterShareGroupOffsetsResponse>;
+  readonly deleteShareGroupOffsets: (
+    request: KafkaDeleteShareGroupOffsetsRequest,
+  ) => Promise<KafkaDeleteShareGroupOffsetsResponse>;
+}
+
+export interface KafkaShareOffsetBroker {
+  readonly nodeId: number;
+  readonly host: string;
+  readonly port: number;
+}
+
+export interface KafkaLatestShareGroupPartitionOffsetsContext {
+  readonly zeroTopicId: string;
+  readonly nodeId: number;
+  readonly logManager: KafkaLogManager;
+  readonly brokerAddresses: () => readonly KafkaShareOffsetBroker[];
+  readonly forwardBrokerRequest: (
+    apiKey: number,
+    apiVersion: number,
+    body: Uint8Array,
+    broker: KafkaShareOffsetBroker,
+  ) => Promise<Uint8Array>;
+}
+
 export function shareOffsetIdentityKey(topicId: string, partitionIndex: number): string {
   return topicId + '\u0000' + String(partitionIndex);
+}
+
+export async function alterShareGroupOffsetsApiResponse(
+  context: KafkaShareGroupOffsetMutationContext,
+  apiVersion: number,
+  body: Uint8Array,
+  principal: string,
+  clientHost: string,
+): Promise<Uint8Array> {
+  const request = decodeAlterShareGroupOffsetsRequest(apiVersion, body);
+  if (!context.isAuthorized(
+    principal,
+    clientHost,
+    kafkaAclResourceTypes.group,
+    request.groupId,
+    kafkaAclOperations.read,
+  )) {
+    return encodeAlterShareGroupOffsetsResponse(apiVersion, {
+      throttleTimeMs: 0,
+      errorCode: groupAuthorizationFailed,
+      errorMessage: 'The authenticated principal is not authorized to read this share group.',
+      responses: [],
+    });
+  }
+
+  const logManager = context.requireLogManager();
+  const unauthorized = new Map<string, KafkaAlterShareGroupOffsetsResponse['responses'][number]>();
+  const authorizedTopics = [] as typeof request.topics[number][];
+  for (const topic of request.topics) {
+    const topicId = logManager.getTopicId(topic.topicName) ?? context.zeroTopicId;
+    const topicErrorCode = !context.isAuthorized(
+      principal,
+      clientHost,
+      kafkaAclResourceTypes.topic,
+      topic.topicName,
+      kafkaAclOperations.read,
+    ) ? topicAuthorizationFailed : topicId === context.zeroTopicId ? unknownTopicOrPartition : 0;
+    if (topicErrorCode !== 0) {
+      unauthorized.set(topic.topicName, {
+        topicName: topic.topicName,
+        topicId,
+        partitions: topic.partitions.map((partition) => ({
+          partitionIndex: partition.partitionIndex,
+          errorCode: topicErrorCode,
+          errorMessage: null,
+        })),
+      });
+    } else {
+      authorizedTopics.push(topic);
+    }
+  }
+
+  const response = await context.alterShareGroupOffsets({
+    groupId: request.groupId,
+    topics: authorizedTopics,
+  });
+  if (response.errorCode !== 0) {
+    return encodeAlterShareGroupOffsetsResponse(apiVersion, response);
+  }
+  const coordinatorResponses = new Map(response.responses.map((topic) => [topic.topicName, topic]));
+  const responses = request.topics.map((topic) => unauthorized.get(topic.topicName) ??
+    coordinatorResponses.get(topic.topicName) ?? {
+      topicName: topic.topicName,
+      topicId: logManager.getTopicId(topic.topicName) ?? context.zeroTopicId,
+      partitions: topic.partitions.map((partition) => ({
+        partitionIndex: partition.partitionIndex,
+        errorCode: coordinatorNotAvailable,
+        errorMessage: null,
+      })),
+    });
+  return encodeAlterShareGroupOffsetsResponse(apiVersion, { ...response, responses });
+}
+
+export async function deleteShareGroupOffsetsApiResponse(
+  context: KafkaShareGroupOffsetMutationContext,
+  apiVersion: number,
+  body: Uint8Array,
+  principal: string,
+  clientHost: string,
+): Promise<Uint8Array> {
+  const request = decodeDeleteShareGroupOffsetsRequest(apiVersion, body);
+  if (!context.isAuthorized(
+    principal,
+    clientHost,
+    kafkaAclResourceTypes.group,
+    request.groupId,
+    kafkaAclOperations.delete,
+  )) {
+    return encodeDeleteShareGroupOffsetsResponse(apiVersion, {
+      throttleTimeMs: 0,
+      errorCode: groupAuthorizationFailed,
+      errorMessage: 'The authenticated principal is not authorized to delete this share group.',
+      responses: [],
+    });
+  }
+
+  const logManager = context.requireLogManager();
+  const unauthorized = new Map<string, KafkaDeleteShareGroupOffsetsResponse['responses'][number]>();
+  const authorizedTopics = [] as typeof request.topics[number][];
+  for (const topic of request.topics) {
+    if (!context.isAuthorized(
+      principal,
+      clientHost,
+      kafkaAclResourceTypes.topic,
+      topic.topicName,
+      kafkaAclOperations.read,
+    )) {
+      unauthorized.set(topic.topicName, {
+        topicName: topic.topicName,
+        topicId: logManager.getTopicId(topic.topicName) ?? context.zeroTopicId,
+        errorCode: topicAuthorizationFailed,
+        errorMessage: null,
+      });
+    } else {
+      authorizedTopics.push(topic);
+    }
+  }
+
+  const response = await context.deleteShareGroupOffsets({
+    groupId: request.groupId,
+    topics: authorizedTopics,
+  });
+  if (response.errorCode !== 0) {
+    return encodeDeleteShareGroupOffsetsResponse(apiVersion, response);
+  }
+  const coordinatorResponses = new Map(response.responses.map((topic) => [topic.topicName, topic]));
+  const responses = request.topics.map((topic) => unauthorized.get(topic.topicName) ??
+    coordinatorResponses.get(topic.topicName) ?? {
+      topicName: topic.topicName,
+      topicId: logManager.getTopicId(topic.topicName) ?? context.zeroTopicId,
+      errorCode: coordinatorNotAvailable,
+      errorMessage: null,
+    });
+  return encodeDeleteShareGroupOffsetsResponse(apiVersion, { ...response, responses });
 }
 
 export async function describeShareGroupOffsetsApiResponse(
@@ -257,4 +446,93 @@ export async function describeShareGroupOffsetsApiResponse(
     return { groupId: group.groupId, topics: responseTopics, errorCode: 0, errorMessage: null };
   }));
   return encodeDescribeShareGroupOffsetsResponse(apiVersion, { throttleTimeMs: 0, groups: responseGroups });
+}
+
+export async function latestShareGroupPartitionOffsets(
+  context: KafkaLatestShareGroupPartitionOffsetsContext,
+  requests: readonly KafkaShareGroupPartitionOffsetRequest[],
+): Promise<Map<string, KafkaShareGroupPartitionOffsetResult>> {
+  const { logManager } = context;
+  const results = new Map<string, KafkaShareGroupPartitionOffsetResult>();
+  const remote = new Map<number, {
+    readonly broker: KafkaShareOffsetBroker;
+    readonly topics: Map<string, { partitionIndex: number; leaderEpoch: number }[]>;
+  }>();
+  for (const request of requests) {
+    const key = shareOffsetIdentityKey(logManager.getTopicId(request.topicName) ?? context.zeroTopicId, request.partitionIndex);
+    const metadata = logManager.getTopicPartitionMetadata(request.topicName)[request.partitionIndex];
+    if (!metadata) {
+      results.set(key, { errorCode: unknownTopicOrPartition, offset: -1n });
+      continue;
+    }
+    if (metadata.leaderId < 0) {
+      results.set(key, { errorCode: leaderNotAvailable, offset: -1n });
+      continue;
+    }
+    if (metadata.leaderId === context.nodeId) {
+      const log = logManager.getTopic(request.topicName)?.[request.partitionIndex];
+      results.set(key, log
+        ? { errorCode: 0, offset: log.highWatermark }
+        : { errorCode: kafkaStorageError, offset: -1n });
+      continue;
+    }
+    const broker = context.brokerAddresses().find((candidate) => candidate.nodeId === metadata.leaderId);
+    if (!broker) {
+      results.set(key, { errorCode: coordinatorNotAvailable, offset: -1n });
+      continue;
+    }
+    let target = remote.get(broker.nodeId);
+    if (!target) {
+      target = { broker, topics: new Map() };
+      remote.set(broker.nodeId, target);
+    }
+    const partitions = target.topics.get(request.topicName) ?? [];
+    partitions.push({ partitionIndex: request.partitionIndex, leaderEpoch: request.leaderEpoch });
+    target.topics.set(request.topicName, partitions);
+  }
+  await Promise.all([...remote.values()].map(async ({ broker, topics }) => {
+    const requested = [...topics].flatMap(([topicName, partitions]) => partitions.map((partition) => ({
+      topicName,
+      partitionIndex: partition.partitionIndex,
+    })));
+    try {
+      const body = encodeListOffsetsRequest(6, {
+        replicaId: -1,
+        isolationLevel: 0,
+        topics: [...topics].map(([name, partitions]) => ({
+          name,
+          partitions: partitions.map((partition) => ({
+            partitionIndex: partition.partitionIndex,
+            currentLeaderEpoch: partition.leaderEpoch,
+            timestamp: listOffsetsLatestTimestamp,
+          })),
+        })),
+      });
+      const responseBody = await context.forwardBrokerRequest(listOffsetsApiKey, 6, body, broker);
+      const response = decodeListOffsetsResponse(6, responseBody);
+      for (const topic of response.topics) {
+        const topicId = logManager.getTopicId(topic.name) ?? context.zeroTopicId;
+        for (const partition of topic.partitions) {
+          results.set(shareOffsetIdentityKey(topicId, partition.partitionIndex), {
+            errorCode: partition.errorCode,
+            offset: partition.offset,
+          });
+        }
+      }
+      for (const item of requested) {
+        const key = shareOffsetIdentityKey(logManager.getTopicId(item.topicName) ?? context.zeroTopicId, item.partitionIndex);
+        if (!results.has(key)) {
+          results.set(key, { errorCode: coordinatorNotAvailable, offset: -1n });
+        }
+      }
+    } catch {
+      for (const item of requested) {
+        results.set(shareOffsetIdentityKey(
+          logManager.getTopicId(item.topicName) ?? context.zeroTopicId,
+          item.partitionIndex,
+        ), { errorCode: coordinatorNotAvailable, offset: -1n });
+      }
+    }
+  }));
+  return results;
 }
