@@ -1,31 +1,28 @@
 import {
   clusterAuthorizationFailed,
-  duplicateResource,
   invalidRequest,
   kafkaStorageError,
   notController,
   requestTimedOut,
-  resourceNotFound,
-  unacceptableCredential,
   unsupportedVersion,
 } from '../protocol/error-codes.js';
 import { isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
-import { createHash, createHmac } from 'node:crypto';
 import { KafkaProtocolError } from '../errors.js';
 import { KafkaDelegationTokenApiHandler } from './delegation-token-api-handler.js';
+import { KafkaScramCredentialsApiHandler } from './scram-credentials-api-handler.js';
 import { clusterResourceName } from './security-constants.js';
 import { decodeEnvelopeClientHostAddress, decodeEnvelopePrincipal, decodeEnvelopeRequest, encodeEnvelopeEmbeddedResponse, encodeEnvelopeResponse, envelopeApiKey } from '../protocol/envelope.js';
 import { aclsMaxVersion, aclsMinVersion, createAclsApiKey, decodeCreateAclsRequest, decodeDeleteAclsRequest, decodeDescribeAclsRequest, deleteAclsApiKey, describeAclsApiKey, encodeCreateAclsResponse, encodeDeleteAclsResponse, encodeDescribeAclsResponse, type KafkaAclBinding, type KafkaDeleteAclsFilterResult } from '../protocol/acl.js';
 import { alterClientQuotasApiKey, clientQuotasMaxVersion, clientQuotasMinVersion, decodeAlterClientQuotasRequest, decodeDescribeClientQuotasRequest, describeClientQuotasApiKey, encodeAlterClientQuotasResponse, encodeDescribeClientQuotasResponse, type KafkaAlterClientQuotasResult, type KafkaClientQuotaEntityComponent, type KafkaDescribeClientQuotasFilterComponent } from '../protocol/client-quotas.js';
 import type { KafkaClientQuotaRecord } from '../protocol/metadata-record.js';
 import { kafkaAclBindingKey, kafkaAclFilterMatches, kafkaAclOperations, kafkaAclResourceTypes, validateKafkaAclBinding, validateKafkaAclFilter } from './acl-authorizer.js';
-import { alterUserScramCredentialsApiKey, decodeAlterUserScramCredentialsRequest, decodeDescribeUserScramCredentialsRequest, describeUserScramCredentialsApiKey, encodeAlterUserScramCredentialsResponse, encodeDescribeUserScramCredentialsResponse, type KafkaAlterUserScramCredentialsResult, type KafkaScramMechanism } from '../protocol/scram-admin.js';
+import { alterUserScramCredentialsApiKey, describeUserScramCredentialsApiKey } from '../protocol/scram-admin.js';
 import { createDelegationTokenApiKey, createDelegationTokenMaxVersion, createDelegationTokenMinVersion, describeDelegationTokenApiKey, describeDelegationTokenMaxVersion, describeDelegationTokenMinVersion, expireDelegationTokenApiKey, expireDelegationTokenMaxVersion, expireDelegationTokenMinVersion, renewDelegationTokenApiKey, renewDelegationTokenMaxVersion, renewDelegationTokenMinVersion } from '../protocol/delegation-token.js';
 import { type KafkaRequestQuotaContext } from './connection-manager.js';
 import { generateKafkaUuid } from '../storage/storage-format.js';
 import { createKafkaSaslSession, handleSaslAuthenticate, handleSaslHandshake, type KafkaSaslSession } from './scram-authenticator.js';
-import type { KafkaAccessControlEntryRecord, KafkaDelegationTokenRecord, KafkaRemoveAccessControlEntryRecord, KafkaRemoveUserScramCredentialRecord, KafkaUserScramCredentialRecord } from '../protocol/metadata-record.js';
+import type { KafkaAccessControlEntryRecord, KafkaDelegationTokenRecord, KafkaRemoveAccessControlEntryRecord } from '../protocol/metadata-record.js';
 import { saslAuthenticateApiKey, saslHandshakeApiKey } from '../protocol/sasl.js';
 import { decodeBrokerRequest, controllerApiVersions } from './protocol.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
@@ -38,40 +35,6 @@ interface KafkaControllerForwardContext {
   readonly clientHost: string;
   readonly principal: string;
   readonly tokenAuthenticated: boolean;
-}
-
-const scramMinimumIterations = 4_096;
-const scramMaximumIterations = 16_384;
-
-function scramMechanismId(value: number): KafkaScramMechanism | undefined {
-  return value === 1 || value === 2 ? value : undefined;
-}
-
-function validScramUsername(name: string): boolean {
-  return name.length > 0 && !name.includes('\0');
-}
-
-function createScramCredentialRecord(
-  name: string,
-  mechanism: KafkaScramMechanism,
-  salt: Uint8Array,
-  saltedPassword: Uint8Array,
-  iterations: number,
-): KafkaUserScramCredentialRecord {
-  const digest = mechanism === 1 ? 'sha256' : 'sha512';
-  const clientKey = createHmac(digest, saltedPassword).update('Client Key', 'utf8').digest();
-  const storedKey = createHash(digest).update(clientKey).digest();
-  clientKey.fill(0);
-  const serverKey = createHmac(digest, saltedPassword).update('Server Key', 'utf8').digest();
-  return {
-    type: 'user-scram-credential',
-    name,
-    mechanism,
-    salt: Uint8Array.from(salt),
-    storedKey,
-    serverKey,
-    iterations,
-  };
 }
 
 function compareKafkaAcls(left: KafkaAccessControlEntryRecord, right: KafkaAccessControlEntryRecord): number {
@@ -254,12 +217,13 @@ export interface KafkaSecurityApiHandlerContext {
 
 export class KafkaSecurityApiHandler {
   private readonly delegationTokenApiHandler: KafkaDelegationTokenApiHandler;
+  private readonly scramCredentialsApiHandler: KafkaScramCredentialsApiHandler;
   private aclAlterationTail: Promise<void> = Promise.resolve();
   private clientQuotaAlterationTail: Promise<void> = Promise.resolve();
-  private scramCredentialAlterationTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly context: KafkaSecurityApiHandlerContext) {
     this.delegationTokenApiHandler = new KafkaDelegationTokenApiHandler(context);
+    this.scramCredentialsApiHandler = new KafkaScramCredentialsApiHandler(context);
   }
 
   private get connectionsMaxReauthMs(): number { return this.context.connectionsMaxReauthMs; }
@@ -277,12 +241,6 @@ export class KafkaSecurityApiHandler {
     forwardContext: KafkaControllerForwardContext,
   ): Promise<Uint8Array> {
     return this.context.forwardControllerRequest(apiKey, apiVersion, body, endpoint, forwardContext);
-  }
-  private forwardScramAlterRequest(
-    body: Uint8Array,
-    broker: KafkaBrokerServerAddress & { readonly nodeId: number },
-  ): Promise<Uint8Array> {
-    return this.context.forwardScramAlterRequest(body, broker);
   }
   private brokerAddresses(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
     return this.context.brokerAddresses();
@@ -1121,178 +1079,15 @@ export class KafkaSecurityApiHandler {
   }
 
   describeUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Uint8Array {
-    let request;
-    try {
-      request = decodeDescribeUserScramCredentialsRequest(0, body);
-    } catch {
-      return encodeDescribeUserScramCredentialsResponse(0, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        errorMessage: 'DescribeUserScramCredentials request is malformed.',
-        results: [],
-      });
-    }
-    if (!authorized) {
-      return encodeDescribeUserScramCredentialsResponse(0, {
-        throttleTimeMs: 0,
-        errorCode: clusterAuthorizationFailed,
-        errorMessage: 'The authenticated principal is not authorized to describe SCRAM credentials.',
-        results: [],
-      });
-    }
-    const requestedUsers = request.users === null || request.users.length === 0
-      ? undefined
-      : [...new Set(request.users)];
-    const credentials = this.requireLogManager().getScramCredentials(requestedUsers);
-    const credentialsByUser = new Map<string, typeof credentials[number][]>();
-    for (const credential of credentials) {
-      let userCredentials = credentialsByUser.get(credential.name);
-      if (!userCredentials) {
-        userCredentials = [];
-        credentialsByUser.set(credential.name, userCredentials);
-      }
-      userCredentials.push(credential);
-    }
-    const users = requestedUsers ?? [...credentialsByUser.keys()].sort((left, right) => left.localeCompare(right));
-    const results = users.map((user) => {
-      const userCredentials = credentialsByUser.get(user) ?? [];
-      return {
-        user,
-        errorCode: userCredentials.length === 0 && requestedUsers !== undefined ? resourceNotFound : 0,
-        errorMessage: userCredentials.length === 0 && requestedUsers !== undefined
-          ? `SCRAM credentials for user '${user}' were not found.`
-          : null,
-        credentialInfos: userCredentials.map((credential) => ({
-          mechanism: credential.mechanism,
-          iterations: credential.iterations,
-        })),
-      };
-    });
-    return encodeDescribeUserScramCredentialsResponse(0, {
-      throttleTimeMs: 0,
-      errorCode: 0,
-      errorMessage: null,
-      results,
-    });
+    return this.scramCredentialsApiHandler.describeUserScramCredentialsResponse(body, authorized);
   }
 
   async alterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
-    const operation = this.scramCredentialAlterationTail.then(() =>
-      this.performAlterUserScramCredentialsResponse(body, authorized));
-    this.scramCredentialAlterationTail = operation.then(() => undefined, () => undefined);
-    return operation;
+    return this.scramCredentialsApiHandler.alterUserScramCredentialsResponse(body, authorized);
   }
 
   async performAlterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
-    const request = decodeAlterUserScramCredentialsRequest(0, body);
-    const users = [...new Set([
-      ...request.deletions.map(({ name }) => name),
-      ...request.upsertions.map(({ name }) => name),
-    ])];
-    if (!authorized) {
-      return encodeAlterUserScramCredentialsResponse(0, {
-        throttleTimeMs: 0,
-        results: users.map((user) => ({
-          user,
-          errorCode: clusterAuthorizationFailed,
-          errorMessage: 'The authenticated principal is not authorized to alter SCRAM credentials.',
-        })),
-      });
-    }
-    const results = new Map<string, KafkaAlterUserScramCredentialsResult>();
-    const fail = (user: string, errorCode: number, errorMessage: string): void => {
-      if (!results.has(user)) {
-        results.set(user, { user, errorCode, errorMessage });
-      }
-    };
-    const controller = this.requireController();
-    if (!controller.isLeader && controller.leaderId >= 0) {
-      const leader = this.brokerAddresses().find((broker) => broker.nodeId === controller.leaderId);
-      if (leader) {
-        return this.forwardScramAlterRequest(body, leader);
-      }
-    }
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      for (const user of users) {
-        fail(user, notController, 'This node is not the active Kafka controller.');
-      }
-    } else {
-      const logManager = this.requireLogManager();
-      const seen = new Set<string>();
-      const records: Array<KafkaUserScramCredentialRecord | KafkaRemoveUserScramCredentialRecord> = [];
-      for (const deletion of request.deletions) {
-        if (results.has(deletion.name)) {
-          continue;
-        }
-        if (seen.has(deletion.name)) {
-          fail(deletion.name, duplicateResource, 'A user credential cannot be altered twice in the same request.');
-          continue;
-        }
-        seen.add(deletion.name);
-        const mechanism = scramMechanismId(deletion.mechanism);
-        if (!validScramUsername(deletion.name)) {
-          fail(deletion.name, unacceptableCredential, 'SCRAM user name must not be empty or contain a NUL character.');
-        } else if (mechanism === undefined) {
-          fail(deletion.name, 33, `SCRAM mechanism ${deletion.mechanism} is not supported.`);
-        } else if (!logManager.getScramCredential(deletion.name, mechanism)) {
-          fail(deletion.name, resourceNotFound, 'The SCRAM credential to delete does not exist.');
-        } else {
-          records.push({
-            type: 'remove-user-scram-credential',
-            name: deletion.name,
-            mechanism,
-          });
-        }
-      }
-      for (const upsertion of request.upsertions) {
-        try {
-          if (results.has(upsertion.name)) {
-            continue;
-          }
-          if (seen.has(upsertion.name)) {
-            fail(upsertion.name, duplicateResource,
-              'A user credential cannot be altered twice in the same request.');
-            continue;
-          }
-          seen.add(upsertion.name);
-          const mechanism = scramMechanismId(upsertion.mechanism);
-          if (!validScramUsername(upsertion.name)) {
-            fail(upsertion.name, unacceptableCredential,
-              'SCRAM user name must not be empty or contain a NUL character.');
-          } else if (mechanism === undefined) {
-            fail(upsertion.name, 33, `SCRAM mechanism ${upsertion.mechanism} is not supported.`);
-          } else if (!Number.isSafeInteger(upsertion.iterations) ||
-            upsertion.iterations < scramMinimumIterations || upsertion.iterations > scramMaximumIterations ||
-            upsertion.salt.byteLength === 0) {
-            fail(upsertion.name, unacceptableCredential, 'The SCRAM credential parameters are unacceptable.');
-          } else {
-            records.push(createScramCredentialRecord(upsertion.name, mechanism, upsertion.salt,
-              upsertion.saltedPassword, upsertion.iterations));
-          }
-        } finally {
-          upsertion.saltedPassword.fill(0);
-        }
-      }
-      const validRecords = records.filter((record) => !results.has(record.name));
-      if (validRecords.length > 0) {
-        try {
-          const result = await logManager.alterScramCredentialRecords(validRecords);
-          if (result === 'timeout') {
-            for (const record of validRecords) {
-              fail(record.name, requestTimedOut, 'Timed out waiting for SCRAM credentials to commit.');
-            }
-          }
-        } catch (cause) {
-          for (const record of validRecords) {
-            fail(record.name, kafkaStorageError,
-              cause instanceof Error ? cause.message : 'SCRAM credential update failed.');
-          }
-        }
-      }
-    }
-    return encodeAlterUserScramCredentialsResponse(0, {
-      throttleTimeMs: 0,
-      results: users.map((user) => results.get(user) ?? { user, errorCode: 0, errorMessage: null }),
-    });
+    return this.scramCredentialsApiHandler.performAlterUserScramCredentialsResponse(body, authorized);
   }
+
 }
