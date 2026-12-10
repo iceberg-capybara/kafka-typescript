@@ -32,11 +32,11 @@ const kafka = new KafkaClient({
 });
 ```
 
-`KafkaClientOptions` also configures connection, request, and idempotent
-delivery timeouts, the metadata refresh interval, frame size, compression,
-producer batching, idempotence, transactions, TLS, and SASL. The idempotent
-delivery timeout defaults to 120 seconds. Metadata refresh runs every 30
-seconds by default; set `metadataRefreshIntervalMs: 0` to disable it.
+`KafkaClientOptions` also configures connection, request, and Produce delivery
+timeouts, the metadata refresh interval, frame size, compression, producer
+batching, idempotence, transactions, TLS, and SASL. The Produce delivery
+timeout defaults to 120 seconds. Metadata refresh runs every 30 seconds by
+default; set `metadataRefreshIntervalMs: 0` to disable it.
 The client exposes `connected`, `apiVersions`, and `metadataSnapshot` state.
 
 | Capability | Methods |

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
 import test from 'node:test';
 import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
@@ -297,6 +298,83 @@ test('non-idempotent Produce retries until deliveryTimeoutMs, bounded by request
       error instanceof KafkaTransportError && error.message === 'Kafka Produce delivery deadline expired');
 
   assert.ok(attempts >= 3, `expected retries through deliveryTimeoutMs, got ${attempts} attempts`);
+});
+
+test('Produce retries bootstrap transport failures within deliveryTimeoutMs', async (t) => {
+  const { client } = connectedClient([partition(0)], { deliveryTimeoutMs: 1_000, lingerMs: 0 });
+  t.after(() => client.disconnect());
+  let connectionAttempts = 0;
+  client.connectInternal = async () => {
+    connectionAttempts += 1;
+    if (connectionAttempts < 3) {
+      throw new AggregateError([new KafkaTransportError('Kafka broker is temporarily unavailable')],
+        'Unable to connect to any Kafka bootstrap broker');
+    }
+    return undefined;
+  };
+
+  const result = await client.send({ topic: 'events', messages: [{ value: 'recovered-bootstrap' }] });
+
+  assert.equal(connectionAttempts, 3);
+  assert.deepEqual(result, [{ topic: 'events', partition: 0, baseOffset: 100n }]);
+});
+
+test('Produce stops retrying bootstrap transport failures at deliveryTimeoutMs', async (t) => {
+  const { client } = connectedClient([partition(0)], { deliveryTimeoutMs: 200, lingerMs: 0 });
+  t.after(() => client.disconnect());
+  let connectionAttempts = 0;
+  client.connectInternal = async () => {
+    connectionAttempts += 1;
+    throw new AggregateError([new KafkaTransportError('Kafka broker is temporarily unavailable')],
+      'Unable to connect to any Kafka bootstrap broker');
+  };
+
+  await assert.rejects(
+    client.send({ topic: 'events', messages: [{ value: 'deadline-bootstrap' }] }),
+    AggregateError,
+  );
+
+  assert.ok(connectionAttempts > 1);
+});
+
+test('Produce bounds a stalled bootstrap connection by deliveryTimeoutMs', async (t) => {
+  const sockets = new Set();
+  const broker = createServer((socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    socket.on('error', () => undefined);
+  });
+  await new Promise((resolve, reject) => {
+    broker.once('error', reject);
+    broker.listen(0, '127.0.0.1', resolve);
+  });
+  const address = broker.address();
+  assert.ok(address && typeof address !== 'string');
+  const client = new KafkaClient({
+    brokers: [`127.0.0.1:${address.port}`],
+    connectionTimeoutMs: 5_000,
+    requestTimeoutMs: 5_000,
+    deliveryTimeoutMs: 200,
+    lingerMs: 0,
+  });
+  t.after(async () => {
+    client.disconnect();
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    await new Promise((resolve, reject) => broker.close((cause) => cause ? reject(cause) : resolve()));
+  });
+  const startedAt = Date.now();
+
+  await assert.rejects(
+    client.send({ topic: 'events', messages: [{ value: 'stalled-bootstrap' }] }),
+    (cause) => cause instanceof KafkaTransportError &&
+      cause.message === 'Kafka Produce delivery deadline expired' ||
+      cause instanceof AggregateError && cause.errors.length > 0 &&
+        cause.errors.every((error) => error instanceof KafkaTransportError),
+  );
+
+  assert.ok(Date.now() - startedAt < 1_000);
 });
 
 test('client coalesces lingered sends and preserves per-call offsets', async (t) => {

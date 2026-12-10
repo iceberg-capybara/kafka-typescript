@@ -505,6 +505,16 @@ function waitForAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T
   });
 }
 
+function isRetryableBootstrapConnectionFailure(cause: unknown): boolean {
+  if (cause instanceof KafkaTransportError) {
+    return true;
+  }
+  if (!(cause instanceof AggregateError)) {
+    return false;
+  }
+  return cause.errors.length > 0 && cause.errors.every((error: unknown) => error instanceof KafkaTransportError);
+}
+
 export interface KafkaBrokerAddress {
   readonly host: string;
   readonly port: number;
@@ -1216,6 +1226,10 @@ export class KafkaClient {
   }
 
   async connect(): Promise<void> {
+    return this.connectInternal();
+  }
+
+  private async connectInternal(deadlineMs?: number): Promise<void> {
     if (this.isClosed()) {
       throw new KafkaTransportError('Kafka client is closed');
     }
@@ -1230,7 +1244,7 @@ export class KafkaClient {
     }
     this.connection?.close();
     this.connection = undefined;
-    const opening = this.connectToBootstrapBroker();
+    const opening = this.connectToBootstrapBroker(deadlineMs);
     this.connectionTask = opening;
     try {
       await opening;
@@ -1241,19 +1255,38 @@ export class KafkaClient {
     }
   }
 
-  private async connectToBootstrapBroker(): Promise<void> {
+  private async connectToBootstrapBroker(deadlineMs?: number): Promise<void> {
     this.state = 'connecting';
     const failures: Error[] = [];
-    for (const broker of this.brokers) {
+    for (let brokerIndex = 0; brokerIndex < this.brokers.length; brokerIndex += 1) {
+      const broker = this.brokers[brokerIndex];
+      if (!broker) {
+        continue;
+      }
+      const remainingMs = deadlineMs === undefined ? undefined : deadlineMs - Date.now();
+      if (remainingMs !== undefined && remainingMs <= 0) {
+        failures.push(new KafkaTransportError('Kafka Produce delivery deadline expired'));
+        break;
+      }
+      const brokerAttemptTimeoutMs = remainingMs === undefined
+        ? undefined
+        : Math.max(1, Math.floor(remainingMs / (this.brokers.length - brokerIndex)));
       const connection = new KafkaConnection({
         ...broker,
         clientId: this.clientId,
-        connectionTimeoutMs: this.connectionTimeoutMs,
-        requestTimeoutMs: this.requestTimeoutMs,
+        connectionTimeoutMs: brokerAttemptTimeoutMs === undefined
+          ? this.connectionTimeoutMs
+          : Math.max(1, Math.min(this.connectionTimeoutMs, brokerAttemptTimeoutMs)),
+        requestTimeoutMs: brokerAttemptTimeoutMs === undefined
+          ? this.requestTimeoutMs
+          : Math.max(1, Math.min(this.requestTimeoutMs, brokerAttemptTimeoutMs)),
         maxFrameBytes: this.maxFrameBytes,
         ...(this.tlsOptions ? { tls: this.tlsOptions } : {}),
       });
       this.connection = connection;
+      const deadlineTimer = brokerAttemptTimeoutMs === undefined
+        ? undefined
+        : setTimeout(() => connection.close(), brokerAttemptTimeoutMs);
       try {
         await connection.connect();
         const apiVersions = await requestApiVersions(connection);
@@ -1273,6 +1306,9 @@ export class KafkaClient {
         });
         const metadata = decodeMetadataResponse(metadataVersion, metadataResponse.body);
         assertMetadataSuccess(metadata);
+        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+          throw new KafkaTransportError('Kafka Produce delivery deadline expired');
+        }
         if (this.state !== 'connecting') {
           throw new KafkaTransportError('Kafka client closed during connection setup');
         }
@@ -1292,10 +1328,59 @@ export class KafkaClient {
           throw new KafkaTransportError('Kafka client closed during connection setup', { cause });
         }
         failures.push(cause instanceof Error ? cause : new Error(String(cause)));
+        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+          break;
+        }
+      } finally {
+        if (deadlineTimer !== undefined) {
+          clearTimeout(deadlineTimer);
+        }
       }
     }
     this.state = 'new';
     throw new AggregateError(failures, 'Unable to connect to any Kafka bootstrap broker');
+  }
+
+  private async connectForDeliveryDeadline(deadlineMs: number): Promise<void> {
+    let lastFailure: Error | undefined;
+    for (let attempt = 0; Date.now() < deadlineMs; attempt += 1) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        break;
+      }
+      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const deadline = new Promise<void>((_resolve, reject) => {
+          deadlineTimer = setTimeout(() => {
+            reject(new KafkaTransportError('Kafka Produce delivery deadline expired'));
+          }, remainingMs);
+        });
+        await Promise.race([this.connectInternal(deadlineMs), deadline]);
+        if (Date.now() >= deadlineMs) {
+          throw new KafkaTransportError('Kafka Produce delivery deadline expired');
+        }
+        return;
+      } catch (cause) {
+        if (this.isClosed() || !isRetryableBootstrapConnectionFailure(cause)) {
+          throw cause;
+        }
+        lastFailure = cause instanceof Error
+          ? cause
+          : new KafkaTransportError('Kafka bootstrap connection failed', { cause });
+        const retryRemainingMs = deadlineMs - Date.now();
+        if (retryRemainingMs <= 0) {
+          break;
+        }
+        await new Promise((resolve) => {
+          setTimeout(resolve, Math.min(25 * (attempt + 1), 250, retryRemainingMs));
+        });
+      } finally {
+        if (deadlineTimer !== undefined) {
+          clearTimeout(deadlineTimer);
+        }
+      }
+    }
+    throw lastFailure ?? new KafkaTransportError('Kafka Produce delivery deadline expired');
   }
 
   async fetchMetadata(
@@ -2011,11 +2096,11 @@ export class KafkaClient {
 
   async send(options: KafkaSendOptions): Promise<readonly KafkaRecordMetadata[]> {
     const deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs;
-    if (this.lingerMs > 0) {
-      return this.sendBuffered(options, deliveryDeadlineMs);
-    }
-    await this.connect();
     const timeoutMs = this.validateSendOptions(options);
+    if (this.lingerMs > 0) {
+      return this.sendBuffered(options, timeoutMs, deliveryDeadlineMs);
+    }
+    await this.connectForDeliveryDeadline(deliveryDeadlineMs);
     return this.sendImmediately(options, timeoutMs, false, deliveryDeadlineMs);
   }
 
@@ -2445,14 +2530,14 @@ export class KafkaClient {
 
   private async sendBuffered(
     options: KafkaSendOptions,
+    timeoutMs: number,
     deliveryDeadlineMs: number,
   ): Promise<readonly KafkaRecordMetadata[]> {
     let markPrepared!: () => void;
     const preparation = new Promise<void>((resolve) => { markPrepared = resolve; });
     this.bufferedSendPreparations.add(preparation);
     try {
-      await this.connect();
-      const timeoutMs = this.validateSendOptions(options);
+      await this.connectForDeliveryDeadline(deliveryDeadlineMs);
       return await this.enqueueBufferedSend(options, timeoutMs, deliveryDeadlineMs, () => {
         markPrepared();
         this.bufferedSendPreparations.delete(preparation);

@@ -80,11 +80,12 @@ with a null value is a tombstone on a compacted topic.
 By default, `send()` uses `acks: -1`, which waits for the broker's
 replication acknowledgement. Configure `idempotent: true` on `KafkaClient`
 to let the broker recognize retries of the same batch.
-The client refreshes metadata and retries eligible transient Produce errors
-until the `deliveryTimeoutMs` deadline, which defaults to 120 seconds and can
-be set on `KafkaClient`. Each broker request remains bounded by
-`requestTimeoutMs` and the remaining delivery time. Idempotent Produce also
-reuses the same producer sequence when retrying a batch.
+The client connects through its bootstrap brokers, refreshes metadata, and
+retries eligible transient transport and Produce errors until the
+`deliveryTimeoutMs` deadline, which defaults to 120 seconds and can be set on
+`KafkaClient`. Each broker request remains bounded by `requestTimeoutMs` and
+the remaining delivery time. Idempotent Produce also reuses the same producer
+sequence when retrying a batch.
 
 Set `compression` on `KafkaClient` to `gzip`, `snappy`, `lz4`, or `zstd` to
 compress produced record batches. The default `none` sends uncompressed
