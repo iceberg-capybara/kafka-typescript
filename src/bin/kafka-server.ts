@@ -197,6 +197,10 @@ const parsed = parseArgs({
       type: 'string',
       default: process.env.KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS,
     },
+    'group-initial-rebalance-delay-ms': {
+      type: 'string',
+      default: process.env.KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS ?? '3000',
+    },
     'group-consumer-session-timeout-ms': {
       type: 'string',
       default: process.env.KAFKA_GROUP_CONSUMER_SESSION_TIMEOUT_MS,
@@ -328,6 +332,7 @@ async function main(): Promise<void> {
       '  --share-coordinator-cold-partition-snapshot-interval-ms <ms> (default: 300000)\n' +
       '  --share-coordinator-write-timeout-ms <ms> (default: 5000)\n' +
       '  --group-consumer-heartbeat-interval-ms <ms> (default: 5000)\n' +
+      '  --group-initial-rebalance-delay-ms <ms> (default: 3000)\n' +
       '  --group-consumer-session-timeout-ms <ms> (default: 45000)\n' +
       '  --group-consumer-assignors <names> (default: uniform,range)\n' +
       '  --group-consumer-max-size <number> (default: 2147483647)\n' +
@@ -429,6 +434,10 @@ async function main(): Promise<void> {
     shareCoordinatorWriteTimeoutMs: integerOption(
       'share-coordinator-write-timeout-ms',
       values['share-coordinator-write-timeout-ms'],
+    ),
+    groupInitialRebalanceDelayMs: integerOption(
+      'group-initial-rebalance-delay-ms',
+      values['group-initial-rebalance-delay-ms'],
     ),
     ...(values['group-consumer-heartbeat-interval-ms'] === undefined ? {} : {
       groupConsumerHeartbeatIntervalMs: integerOption(

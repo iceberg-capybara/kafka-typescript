@@ -151,6 +151,7 @@ configured timeout when their request queue is clear. Set the matching
 
 | Group settings | Consumer groups | Share groups |
 | --- | --- | --- |
+| Classic initial rebalance delay | 3 seconds | — |
 | Heartbeat interval | 5 seconds | 5 seconds |
 | Session timeout | 45 seconds | 45 seconds |
 | Assignors | `uniform,range` | `simple` |
@@ -161,6 +162,12 @@ Use `--group-consumer-heartbeat-interval-ms`,
 `--group-consumer-max-size` to tune the consumer protocol. Use
 `--group-share-heartbeat-interval-ms`, `--group-share-session-timeout-ms`, and
 `--group-share-max-size` for share groups.
+
+The classic consumer group initial rebalance delay lets more members join before
+the first assignment. It defaults to 3 seconds; set
+`--group-initial-rebalance-delay-ms 0` for faster startup when groups start with
+a single member. The same setting is available as
+`KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS`.
 
 ## Start a broker from TypeScript
 

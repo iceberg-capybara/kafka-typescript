@@ -155,6 +155,7 @@ export interface KafkaCoordinatorAddress {
 }
 
 export interface KafkaGroupCoordinatorOptions {
+  readonly initialRebalanceDelayMs?: number;
   readonly consumerHeartbeatIntervalMs?: number;
   readonly consumerSessionTimeoutMs?: number;
   readonly consumerAssignors?: readonly ('uniform' | 'range')[];
@@ -285,8 +286,11 @@ export class KafkaGroupCoordinator {
     this.streamsGroupInternalTopicCreationTimeoutMs = options.streamsGroupInternalTopicCreationTimeoutMs ?? 5_000;
     this.streamsGroupDefaultReplicationFactor = options.streamsGroupDefaultReplicationFactor ?? 1;
     this.streamsGroupTopologyDescriptionPlugin = options.streamsGroupTopologyDescriptionPlugin;
+    const initialRebalanceDelayMs = options.initialRebalanceDelayMs ?? 3_000;
     if (!Number.isInteger(this.consumerHeartbeatIntervalMs) || this.consumerHeartbeatIntervalMs < 1 ||
       !Number.isInteger(this.consumerSessionTimeoutMs) || this.consumerSessionTimeoutMs < 1 ||
+      !Number.isInteger(initialRebalanceDelayMs) || initialRebalanceDelayMs < 0 ||
+      initialRebalanceDelayMs > 0x7fff_ffff ||
       !Number.isInteger(this.consumerMaxGroupSize) || this.consumerMaxGroupSize < 1 ||
       !Number.isInteger(this.shareGroupHeartbeatIntervalMs) || this.shareGroupHeartbeatIntervalMs < 1 ||
       !Number.isInteger(this.shareGroupSessionTimeoutMs) || this.shareGroupSessionTimeoutMs < 1 ||
@@ -324,7 +328,7 @@ export class KafkaGroupCoordinator {
       withOffsetPartitionMutation: (partition, operation) => this.withOffsetPartitionMutation(partition, operation),
       appendClassicGroupMetadata: (group, assignments) => this.appendClassicGroupMetadata(group, assignments),
       queueClassicGroupMetadataTombstone: (groupId) => this.queueClassicGroupMetadataTombstone(groupId),
-    });
+    }, initialRebalanceDelayMs);
     this.shareGroupCoordinator = new KafkaShareGroupCoordinator({
       shareGroups: this.shareGroups,
       groups: this.groups,

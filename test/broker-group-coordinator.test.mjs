@@ -96,6 +96,9 @@ test('group coordinator validates heartbeat, assignment, and topology settings',
   const invalidOptions = [
     { consumerHeartbeatIntervalMs: 0 },
     { consumerSessionTimeoutMs: 0 },
+    { initialRebalanceDelayMs: -1 },
+    { initialRebalanceDelayMs: 1.5 },
+    { initialRebalanceDelayMs: 0x8000_0000 },
     { consumerMaxGroupSize: 0 },
     { shareGroupHeartbeatIntervalMs: 0 },
     { shareGroupSessionTimeoutMs: 0 },
@@ -113,6 +116,46 @@ test('group coordinator validates heartbeat, assignment, and topology settings',
     await assert.rejects(KafkaGroupCoordinator.open(logManager, broker, false, options),
       /consumer group coordinator settings are invalid/u);
   }
+});
+
+test('classic initial rebalance delay defaults to three seconds and accepts a zero delay', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const nativeSetTimeout = globalThis.setTimeout;
+  let defaultDelay;
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay === 3000) {
+      defaultDelay = delay;
+      return nativeSetTimeout(callback, 0, ...args);
+    }
+    return nativeSetTimeout(callback, delay, ...args);
+  };
+  try {
+    const joined = await coordinator.joinGroup({
+      groupId: 'classic-default-initial-delay',
+      apiVersion: 1,
+      memberId: '',
+      sessionTimeoutMs: 10_000,
+      rebalanceTimeoutMs: 10_000,
+      protocolType: 'consumer',
+      protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+    });
+    assert.equal(defaultDelay, 3000);
+    assert.equal(joined.errorCode, 0);
+  } finally {
+    globalThis.setTimeout = nativeSetTimeout;
+  }
+
+  const { coordinator: zeroDelayCoordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const joined = await zeroDelayCoordinator.joinGroup({
+    groupId: 'classic-zero-initial-delay',
+    apiVersion: 1,
+    memberId: '',
+    sessionTimeoutMs: 10_000,
+    rebalanceTimeoutMs: 10_000,
+    protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  });
+  assert.equal(joined.errorCode, 0);
 });
 
 test('group coordinator reports group APIs unavailable before a follower has offsets partitions', async (t) => {

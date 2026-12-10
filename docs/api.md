@@ -133,6 +133,8 @@ Create an embedded broker with `KafkaBrokerServerOptions`, then call
 its shutdown lifecycle. The required `logDirectory` identifies the formatted
 storage directory. Options cover listeners, cluster membership, storage,
 replication, quotas, telemetry, TLS, SASL, ACLs, and resource limits.
+Set `groupInitialRebalanceDelayMs` to tune the classic consumer group's initial
+rebalance delay; it defaults to 3 seconds.
 Set `onRequest(event)` to receive request API key and version, listener, request
 payload bytes, elapsed request duration, throttle time, encoded response size,
 dispatch status, and any failure cause. Use the events for request counters,

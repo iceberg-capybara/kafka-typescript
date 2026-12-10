@@ -395,6 +395,7 @@ export interface KafkaBrokerServerOptions {
   readonly shareCoordinatorStateTopicPruneIntervalMs?: number;
   readonly shareCoordinatorColdPartitionSnapshotIntervalMs?: number;
   readonly shareCoordinatorWriteTimeoutMs?: number;
+  readonly groupInitialRebalanceDelayMs?: number;
   readonly groupConsumerHeartbeatIntervalMs?: number;
   readonly groupConsumerSessionTimeoutMs?: number;
   readonly groupConsumerAssignors?: readonly ('uniform' | 'range')[];
@@ -976,6 +977,11 @@ export class KafkaBrokerServer {
     if (!Number.isSafeInteger(this.connectionsMaxReauthMs) || this.connectionsMaxReauthMs < 0) {
       throw new KafkaProtocolError('Kafka SASL re-authentication lifetime must be a non-negative safe integer');
     }
+    if (options.groupInitialRebalanceDelayMs !== undefined &&
+      (!Number.isSafeInteger(options.groupInitialRebalanceDelayMs) ||
+        options.groupInitialRebalanceDelayMs < 0 || options.groupInitialRebalanceDelayMs > 0x7fff_ffff)) {
+      throw new KafkaProtocolError('Kafka group initial rebalance delay must be a non-negative INT32');
+    }
     if (!Number.isSafeInteger(this.producerIdExpirationMs) || this.producerIdExpirationMs < 1 ||
       this.producerIdExpirationMs > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka producer ID expiration must be a positive INT32');
@@ -1260,6 +1266,9 @@ export class KafkaBrokerServer {
         host: address.host,
         port: address.port,
       }, controller.isLeader, {
+        ...(this.options.groupInitialRebalanceDelayMs === undefined ? {} : {
+          initialRebalanceDelayMs: this.options.groupInitialRebalanceDelayMs,
+        }),
         ...(this.options.groupConsumerHeartbeatIntervalMs === undefined ? {} : {
           consumerHeartbeatIntervalMs: this.options.groupConsumerHeartbeatIntervalMs,
         }),

@@ -109,7 +109,10 @@ export interface KafkaClassicGroupCoordinatorContext {
 }
 
 export class KafkaClassicGroupCoordinator {
-  constructor(private readonly context: KafkaClassicGroupCoordinatorContext) {}
+  constructor(
+    private readonly context: KafkaClassicGroupCoordinatorContext,
+    private readonly initialRebalanceDelayMs = 3000,
+  ) {}
 
   private get broker(): { readonly nodeId: number } { return { nodeId: this.context.brokerNodeId }; }
   private get groups(): Map<string, ConsumerGroup> { return this.context.groups; }
@@ -525,7 +528,7 @@ scheduleRebalance(group: ConsumerGroup, timeoutMs: number): void {
       return;
     }
     const delayMs = group.initialRebalanceDelay
-      ? Math.min(timeoutMs, 3000)
+      ? Math.min(timeoutMs, this.initialRebalanceDelayMs)
       : Math.max(1, this.maxRebalanceTimeout(group));
     group.rebalanceTimer = setTimeout(() => {
       group.rebalanceTimer = undefined;
