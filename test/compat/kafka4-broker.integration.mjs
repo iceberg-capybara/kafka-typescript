@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { KafkaBrokerServer } from '../../dist/broker/server.js';
+import { KafkaClient } from '../../dist/client/kafka-client.js';
 import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
 import { controllerTestTls } from '../fixtures/controller-tls.mjs';
 
@@ -64,6 +65,81 @@ function runKafkaTool(command, args, input, timeoutMs = 60_000) {
   });
   child.stdin.end(input);
   return completion;
+}
+
+function startKafkaTool(command, args) {
+  const child = kafkaBinDirectory === undefined
+    ? spawn('docker', [
+      'run', '--rm', '--network', 'host', '-i',
+      '--entrypoint', `/opt/kafka/bin/${command}`,
+      kafkaImage,
+      ...args,
+    ], { stdio: ['pipe', 'pipe', 'pipe'] })
+    : spawn(join(kafkaBinDirectory, command), args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const completion = new Promise((resolve) => {
+    child.once('error', (error) => resolve({ error, code: null, signal: null, stdout, stderr }));
+    child.once('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
+  });
+  child.stdin.end();
+  return {
+    completion,
+    stop: async () => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        await completion;
+        return;
+      }
+      child.kill('SIGTERM');
+      let timeout;
+      try {
+        await Promise.race([
+          completion,
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('Apache Kafka consumer did not stop')), 10_000);
+          }),
+        ]);
+      } catch {
+        child.kill('SIGKILL');
+        await completion;
+      } finally {
+        if (timeout !== undefined) clearTimeout(timeout);
+      }
+    },
+  };
+}
+
+async function waitForConsumerGroupAssignment(bootstrap, groupId, topic, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastOutput = '';
+  while (Date.now() < deadline) {
+    try {
+      const report = await runKafkaTool('kafka-consumer-groups.sh', [
+        '--bootstrap-server', bootstrap,
+        '--describe',
+        '--group', groupId,
+        '--members',
+        '--verbose',
+      ], '', Math.min(10_000, Math.max(1, deadline - Date.now())));
+      lastOutput = report.stdout;
+      const rows = lastOutput.split(/\r?\n/u).filter((line) =>
+        line.includes(`${topic}(0)`) || line.includes(`${topic}(1)`));
+      const assignedPartitions = rows.flatMap((line) => [0, 1].filter((partition) =>
+        line.includes(`${topic}(${partition})`)));
+      if (rows.length === 2 && assignedPartitions.length === 2 &&
+        assignedPartitions.includes(0) && assignedPartitions.includes(1)) {
+        return;
+      }
+    } catch (cause) {
+      lastOutput = cause instanceof Error ? cause.message : String(cause);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`Apache Kafka Java consumers did not receive a split assignment\n${lastOutput}`);
 }
 
 test('Apache Kafka 4.x Java clients produce to and consume from the TypeScript broker', {
@@ -174,6 +250,94 @@ test('Apache Kafka 4 Java consumer joins a group and reads from the TypeScript b
   ], '');
 
   assert.deepEqual(consumed.stdout.trim().split(/\r?\n/u), expectedValues);
+});
+
+test('Apache Kafka 4 Java consumers using the consumer protocol split partitions without duplicates', {
+  timeout: 180_000,
+}, async (t) => {
+  const id = randomUUID().replaceAll('-', '');
+  const root = await mkdtemp(join(tmpdir(), 'kafka4-java-consumer-protocol-'));
+  const logDirectory = join(root, 'store');
+  const groupId = `java-consumer-protocol-${id}`;
+  const topic = `java-consumer-protocol-${id}`;
+  const consumerProcesses = [];
+  let broker;
+  let producer;
+  t.after(async () => {
+    await Promise.all(consumerProcesses.map(({ stop }) => stop()));
+    producer?.disconnect();
+    await broker?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await formatKafkaStorage({
+    logDirectory,
+    clusterId: generateKafkaUuid(),
+    nodeId: 1,
+    controllerEndpoint: {
+      name: 'CONTROLLER',
+      host: '127.0.0.1',
+      port: await reservePort(),
+    },
+  });
+  broker = new KafkaBrokerServer({
+    host: '127.0.0.1',
+    controllerBindHost: '127.0.0.1',
+    port: 0,
+    logDirectory,
+    controllerTls: controllerTestTls,
+  });
+  const address = await broker.start();
+  const bootstrap = `${address.host}:${address.port}`;
+
+  await runKafkaTool('kafka-topics.sh', [
+    '--bootstrap-server', bootstrap,
+    '--create', '--topic', topic,
+    '--partitions', '2',
+    '--replication-factor', '1',
+  ], '');
+  for (const member of ['a', 'b']) {
+    consumerProcesses.push(startKafkaTool('kafka-console-consumer.sh', [
+      '--bootstrap-server', bootstrap,
+      '--topic', topic,
+      '--group', groupId,
+      '--from-beginning',
+      '--max-messages', '2',
+      '--consumer-property', 'group.protocol=consumer',
+      '--consumer-property', `client.id=java-consumer-${member}-${id}`,
+    ]));
+  }
+  await waitForConsumerGroupAssignment(bootstrap, groupId, topic);
+
+  producer = new KafkaClient({
+    brokers: [bootstrap],
+    clientId: `typescript-producer-${id}`,
+    requestTimeoutMs: 10_000,
+  });
+  await producer.connect();
+  const expectedValues = [0, 1].flatMap((partition) => [0, 1].map((index) =>
+    `${id}-${partition}-${index}`));
+  await producer.send({
+    topic,
+    acks: -1,
+    messages: expectedValues.map((value, index) => ({
+      key: value,
+      value,
+      partition: Math.floor(index / 2),
+    })),
+  });
+
+  const results = await Promise.all(consumerProcesses.map(({ completion }) => completion));
+  for (const result of results) {
+    assert.equal(result.error, undefined, result.error?.message);
+    assert.equal(result.code, 0, result.stderr ?? `Apache Kafka consumer exited with ${result.signal}`);
+  }
+  const received = results.flatMap(({ stdout }) => stdout.trim().split(/\r?\n/u).filter((line) =>
+    expectedValues.includes(line)));
+  assert.deepEqual([...received].sort(), [...expectedValues].sort());
+  assert.equal(new Set(received).size, expectedValues.length);
+  assert.ok(results.every(({ stdout }) => expectedValues.some((value) => stdout.includes(value))),
+    'both Java consumer group members should receive records');
 });
 
 test('Apache Kafka 4 Java transactions commit records and group offsets on the TypeScript broker', {
