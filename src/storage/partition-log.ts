@@ -4436,8 +4436,19 @@ export class KafkaPartitionLog {
   }
 
   private segmentFor(baseOffset: bigint): LogSegment {
-    const segment = this.segments.find((candidate) => candidate.baseOffset === baseOffset);
-    if (!segment) {
+    let lower = 0;
+    let upper = this.segments.length;
+    while (lower < upper) {
+      const middle = lower + Math.floor((upper - lower) / 2);
+      const segment = this.segments[middle];
+      if (segment && segment.baseOffset < baseOffset) {
+        lower = middle + 1;
+      } else {
+        upper = middle;
+      }
+    }
+    const segment = this.segments[lower];
+    if (!segment || segment.baseOffset !== baseOffset) {
       throw new KafkaProtocolError(`Kafka log ${this.options.path} has no segment at offset ${baseOffset}`);
     }
     return segment;
