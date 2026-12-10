@@ -5,6 +5,7 @@ import { KafkaCorruptMessageError, KafkaProtocolError } from '../../dist/errors.
 import { KafkaFrameDecoder, encodeFrame } from '../../dist/protocol/frame.js';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
+import * as protocol from '../../dist/protocol/index.js';
 
 function seededRandom(seed) {
   let state = seed >>> 0;
@@ -19,6 +20,10 @@ function seededRandom(seed) {
 function randomBytes(random, length) {
   return Uint8Array.from({ length }, () => random() & 0xff);
 }
+
+const requestDecoders = Object.entries(protocol)
+  .filter(([name, decode]) => /^decode.+Request(?:V\d+)?$/u.test(name) && typeof decode === 'function')
+  .sort(([left], [right]) => left.localeCompare(right));
 
 test('Kafka frame decoder handles deterministic malformed streams within its size limit', {
   timeout: 10_000,
@@ -116,4 +121,35 @@ test('frame decoder fuzz corpus preserves valid fragmented frames', () => {
     assert.deepEqual(frames, [payload]);
     assert.equal(decoder.incompleteFrameBytes, 0);
   }
+});
+
+test('exported Kafka request decoders reject malformed inputs without runtime faults', {
+  timeout: 10_000,
+}, () => {
+  const random = seededRandom(0x5eed1234);
+  let attempts = 0;
+  let rejectedRequests = 0;
+
+  assert.ok(requestDecoders.length >= 70, 'the fuzz pass should include the exported request decoder set');
+  for (const [name, decode] of requestDecoders) {
+    assert.ok(decode.length === 1 || decode.length === 2, `${name} has an unsupported decoder signature`);
+    for (let iteration = 0; iteration < 256; iteration += 1) {
+      const body = randomBytes(random, random() % 128);
+      try {
+        if (decode.length === 1) {
+          decode(body);
+        } else {
+          decode(random() % 25, body);
+        }
+      } catch (cause) {
+        assert.ok(cause instanceof KafkaProtocolError || cause instanceof KafkaCorruptMessageError,
+          `${name} should reject malformed input with a Kafka error, received ${String(cause)}`);
+        rejectedRequests += 1;
+      }
+      attempts += 1;
+    }
+  }
+
+  assert.equal(attempts, requestDecoders.length * 256);
+  assert.ok(rejectedRequests > 0);
 });
