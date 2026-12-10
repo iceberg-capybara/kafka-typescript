@@ -423,4 +423,90 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
         `post-failover record ${value} should appear exactly once on broker ${server.nodeId}`);
     }
   }
+
+  const recoveredNode = nodes[stoppedServerIndex];
+  assert.ok(recoveredNode);
+  const recoveredServer = new KafkaBrokerServer({
+    nodeId: recoveredNode.nodeId,
+    host: '127.0.0.1',
+    controllerBindHost: '127.0.0.1',
+    port: recoveredNode.brokerPort,
+    logDirectory: recoveredNode.directory,
+    brokers: brokerAddresses,
+    minInSyncReplicas: 2,
+    controllerTls: controllerTestTls,
+  });
+  servers[stoppedServerIndex] = recoveredServer;
+
+  const rejoinProducer = chaosProducers[0];
+  assert.ok(rejoinProducer);
+  const rejoinValues = [];
+  let produceRejoinTraffic = true;
+  const rejoinTrafficTask = (async () => {
+    let sequence = 0;
+    while (produceRejoinTraffic) {
+      const value = `follower-rejoin-${sequence}`;
+      sequence += 1;
+      try {
+        await rejoinProducer.send({
+          topic,
+          messages: [{ key: value, value }],
+          acks: -1,
+          timeoutMs: 10_000,
+        });
+        rejoinValues.push(value);
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  })();
+
+  try {
+    await recoveredServer.start();
+    await waitForValue(() => {
+      const states = servers.map((server) => server.logManager?.getTopicPartitionMetadata(topic)[0]);
+      return states.every((partition) => partition?.isr.length === 3 &&
+        nodes.every(({ nodeId }) => partition.isr.includes(nodeId)))
+        ? states
+        : undefined;
+    }, 'the recovered follower to rejoin ISR during steady writes', 60_000);
+    assert.ok(rejoinValues.length > 0, 'writes should continue while the recovered follower rejoins');
+
+    const targetCount = rejoinValues.length + 3;
+    await waitForValue(() => rejoinValues.length >= targetCount ? rejoinValues.length : undefined,
+      'steady writes to continue after the follower rejoins', 10_000);
+  } finally {
+    produceRejoinTraffic = false;
+    await rejoinTrafficTask;
+  }
+
+  const finalReplicas = await waitForValue(() => {
+    const replicas = servers.map((server) => ({
+      nodeId: server.nodeId,
+      log: server.logManager?.getTopic(topic)?.[0],
+      partition: server.logManager?.getTopicPartitionMetadata(topic)[0],
+    }));
+    const endOffset = replicas[0]?.log?.logEndOffset;
+    return endOffset !== undefined && replicas.every(({ log, partition }) =>
+      log?.logEndOffset === endOffset && log.highWatermark === endOffset &&
+      partition?.isr.length === 3 && nodes.every(({ nodeId }) => partition.isr.includes(nodeId)))
+      ? replicas
+      : undefined;
+  }, 'all replicas to commit the writes sent during follower rejoin');
+  for (const { nodeId, log } of finalReplicas) {
+    assert.ok(log);
+    const fetched = await log.fetch(0n, 10_000_000);
+    const valueCounts = new Map();
+    for (const { value } of decodeRecordSetWithPosition(fetched.records ?? Buffer.alloc(0)).records) {
+      const text = Buffer.from(value ?? []).toString('utf8');
+      if (rejoinValues.includes(text)) {
+        valueCounts.set(text, (valueCounts.get(text) ?? 0) + 1);
+      }
+    }
+    for (const value of rejoinValues) {
+      assert.equal(valueCounts.get(value), 1,
+        `rejoin write ${value} should appear exactly once on broker ${nodeId}`);
+    }
+  }
 });
