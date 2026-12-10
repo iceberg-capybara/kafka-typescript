@@ -7,6 +7,7 @@ to the broker started in the [local quickstart](../README.md#quickstart).
 On this page
 
 - [Encrypt connections with TLS](#encrypt-connections-with-tls)
+- [Authenticate broker clients](#authenticate-broker-clients)
 - [Authenticate controller peers](#authenticate-controller-peers)
 - [TLS client certificates](#tls-client-certificates)
 - [SCRAM authentication](#scram-authentication)
@@ -33,6 +34,14 @@ Use `KAFKA_TLS_CERT_FILE`, `KAFKA_TLS_KEY_FILE`, and `KAFKA_TLS_CA_FILE` for
 the broker, and the corresponding `KAFKA_CONTROLLER_TLS_*` variables for the
 controller. Broker TLS also applies to replica fetches and share-state
 coordinator traffic. Controller TLS applies to KRaft peer traffic.
+
+## Authenticate broker clients
+
+The broker listener binds to `127.0.0.1` by default. For remote clients, bind
+to a non-loopback address and configure SASL or mutual TLS with a
+`tlsClientPrincipalMapper`. The server validates this identity configuration
+when it starts. SCRAM-SHA-256 and SCRAM-SHA-512 use credentials stored in KRaft
+metadata; PLAIN and OAUTHBEARER use their configured authenticators over TLS.
 
 ## Authenticate controller peers
 

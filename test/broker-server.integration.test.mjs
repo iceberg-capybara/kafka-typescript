@@ -1064,7 +1064,7 @@ test('broker pauses socket reads until the connection request queue drains', asy
 
 test('broker enforces total and per-IP connection caps and releases slots on close', async (t) => {
   const { address } = await startBroker(t, {
-    host: '0.0.0.0',
+    host: '127.0.0.1',
     maxConnections: 2,
     maxConnectionsPerIp: 1,
     connectionsMaxIdleMs: 0,

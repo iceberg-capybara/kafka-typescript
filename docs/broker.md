@@ -28,9 +28,10 @@ On restart, reuse those directories to recover metadata and records.
 | Broker hostname returned in metadata | `--advertised-host` | `KAFKA_ADVERTISED_HOST` |
 | Controller bind address | `--controller-bind-host` | `KAFKA_CONTROLLER_BIND_HOST` |
 
-The broker binds to `0.0.0.0` by default, and the controller binds to
-`127.0.0.1`. The client port defaults to 9092. The controller listener always
-uses mutual TLS, including on loopback. The formatter records the controller's
+The broker and controller bind to `127.0.0.1` by default. A non-loopback broker
+bind requires SASL or verified client certificate identity. The client port
+defaults to 9092. The controller listener always uses mutual TLS, including on
+loopback. The formatter records the controller's
 reachable endpoint with `--controller-host`, `--controller-port`, and
 `--controller-listener`.
 Those default to `127.0.0.1`, `9093`, and `CONTROLLER`. Set the broker's

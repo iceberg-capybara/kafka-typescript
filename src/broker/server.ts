@@ -686,7 +686,7 @@ export class KafkaBrokerServer {
       ...(options.clientTelemetryMaxBytes === undefined ? {} : { maxBytes: options.clientTelemetryMaxBytes }),
       ...(options.clientTelemetryExporter === undefined ? {} : { exporter: options.clientTelemetryExporter }),
     });
-    this.host = options.host ?? '0.0.0.0';
+    this.host = options.host ?? '127.0.0.1';
     this.port = options.port ?? defaultPort;
     this.controllerBindHost = options.controllerBindHost ?? '127.0.0.1';
     this.nodeId = options.nodeId ?? 1;
@@ -902,6 +902,11 @@ export class KafkaBrokerServer {
     }
     const authenticatedBrokerIdentityEnabled = this.saslMechanisms.length > 0 ||
       options.tlsClientPrincipalMapper !== undefined;
+    if (!isLoopbackBindHost(this.host) && !authenticatedBrokerIdentityEnabled) {
+      throw new KafkaProtocolError(
+        'Kafka broker listeners require SASL or verified client certificate identity for non-loopback access',
+      );
+    }
     const controllerMutualTlsRequired = !isLoopbackBindHost(this.controllerBindHost) ||
       authenticatedBrokerIdentityEnabled;
     if (controllerMutualTlsRequired &&

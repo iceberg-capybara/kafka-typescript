@@ -12,7 +12,7 @@ import type { KafkaSASLOptions } from '../client/sasl.js';
 const parsed = parseArgs({
   options: {
     'log-dir': { type: 'string', multiple: true, default: [process.env.KAFKA_LOG_DIR ?? './data/kafka'] },
-    host: { type: 'string', default: process.env.KAFKA_HOST ?? '0.0.0.0' },
+    host: { type: 'string', default: process.env.KAFKA_HOST ?? '127.0.0.1' },
     'advertised-host': { type: 'string', default: process.env.KAFKA_ADVERTISED_HOST },
     port: { type: 'string', default: process.env.KAFKA_PORT ?? '9092' },
     'controller-bind-host': {
@@ -278,7 +278,7 @@ async function main(): Promise<void> {
     process.stdout.write(
       'Usage: kafka-server [options]\n\n' +
       '  --log-dir <path>                 Persistent data directory (repeat for more)\n' +
-      '  --host <host>                    Listener address (default: 0.0.0.0)\n' +
+      '  --host <host>                    Listener address (default: 127.0.0.1)\n' +
       '  --advertised-host <host>         Host returned to Kafka clients\n' +
       '  --port <number>                  Listener port (default: 9092)\n' +
       '  --controller-bind-host <host>     Controller listener bind address (default: 127.0.0.1)\n' +

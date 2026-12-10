@@ -46,6 +46,7 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
     [{ logDirectories: [null] }, /must be a list of non-empty paths/u],
     [{ logDirectory: '' }, /log directories must be a list of non-empty paths/u],
     [{ host: '' }, /listener host names must not be empty/u],
+    [{ host: '0.0.0.0' }, /require SASL or verified client certificate identity/u],
     [{ advertisedHost: '' }, /listener host names must not be empty/u],
     [{ controllerBindHost: '' }, /listener host names must not be empty/u],
     [{ port: -1 }, /port must be between 0 and 65535/u],
@@ -155,6 +156,34 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
   for (const [options, message] of invalidOptions) {
     assert.throws(() => new KafkaBrokerServer({ ...base, ...options }), message);
   }
+});
+
+test('broker server defaults to loopback and allows authenticated remote listeners', () => {
+  const local = new KafkaBrokerServer(base);
+  assert.equal(local.host, '127.0.0.1');
+
+  const remote = new KafkaBrokerServer({
+    ...base,
+    host: '0.0.0.0',
+    saslMechanisms: ['SCRAM-SHA-256'],
+    controllerTls: {
+      key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
+    },
+  });
+  assert.equal(remote.host, '0.0.0.0');
+
+  const mutualTls = new KafkaBrokerServer({
+    ...base,
+    host: '::',
+    tls: {
+      key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
+    },
+    tlsClientPrincipalMapper: () => 'User:alice',
+    controllerTls: {
+      key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
+    },
+  });
+  assert.equal(mutualTls.host, '::');
 });
 
 test('broker startup requires controller mutual TLS on loopback', async () => {
