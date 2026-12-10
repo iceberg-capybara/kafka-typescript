@@ -290,7 +290,6 @@ test('CreateTopics requests and responses cover classic and flexible versions', 
         topic.readInt16();
         const configs = topic.readCompactArray(() => undefined, true);
         topic.readTaggedFields();
-        topic.readTaggedFields();
         return configs;
       });
       response.readTaggedFields();

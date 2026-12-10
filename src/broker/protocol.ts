@@ -694,7 +694,6 @@ export function encodeCreateTopicsResponse(
         output.writeInt32(topic.errorCode === 0 ? topic.numPartitions : -1)
           .writeInt16(topic.errorCode === 0 ? topic.replicationFactor : -1)
           .writeCompactArray([], () => undefined);
-        output.writeTaggedFields();
       }
       output.writeTaggedFields();
     });

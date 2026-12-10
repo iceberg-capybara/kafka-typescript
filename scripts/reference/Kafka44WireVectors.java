@@ -5,6 +5,8 @@ import org.apache.kafka.common.message.AddOffsetsToTxnRequestData;
 import org.apache.kafka.common.message.AddOffsetsToTxnResponseData;
 import org.apache.kafka.common.message.ConsumerGroupHeartbeatRequestData;
 import org.apache.kafka.common.message.ConsumerGroupHeartbeatResponseData;
+import org.apache.kafka.common.message.CreateTopicsRequestData;
+import org.apache.kafka.common.message.CreateTopicsResponseData;
 import org.apache.kafka.common.message.DescribeTopicPartitionsResponseData;
 import org.apache.kafka.common.message.EndTxnRequestData;
 import org.apache.kafka.common.message.EndTxnResponseData;
@@ -100,6 +102,44 @@ public final class Kafka44WireVectors {
                     .setCommittedLeaderEpoch(8)
                     .setCommittedMetadata("processed")))));
         print("offset-commit-v10", (short) 10, offsetCommit);
+
+        CreateTopicsRequestData createTopics = new CreateTopicsRequestData()
+            .setTopics(new CreateTopicsRequestData.CreatableTopicCollection(List.of(
+                new CreateTopicsRequestData.CreatableTopic()
+                    .setName("orders")
+                    .setNumPartitions(2)
+                    .setReplicationFactor((short) 2)
+                    .setAssignments(new CreateTopicsRequestData.CreatableReplicaAssignmentCollection(List.of(
+                        new CreateTopicsRequestData.CreatableReplicaAssignment()
+                            .setPartitionIndex(0)
+                            .setBrokerIds(List.of(1, 2)),
+                        new CreateTopicsRequestData.CreatableReplicaAssignment()
+                            .setPartitionIndex(1)
+                            .setBrokerIds(List.of(2, 3))
+                    )))
+                    .setConfigs(new CreateTopicsRequestData.CreatableTopicConfigCollection(List.of(
+                        new CreateTopicsRequestData.CreatableTopicConfig()
+                            .setName("cleanup.policy")
+                            .setValue("compact")
+                    )))
+            )))
+            .setTimeoutMs(30_000)
+            .setValidateOnly(true);
+        print("create-topics-v7", (short) 7, createTopics);
+
+        CreateTopicsResponseData createTopicsResponse = new CreateTopicsResponseData()
+            .setThrottleTimeMs(11)
+            .setTopics(new CreateTopicsResponseData.CreatableTopicResultCollection(List.of(
+                new CreateTopicsResponseData.CreatableTopicResult()
+                    .setName("orders")
+                    .setTopicId(topicId)
+                    .setErrorCode((short) 0)
+                    .setErrorMessage(null)
+                    .setNumPartitions(2)
+                    .setReplicationFactor((short) 2)
+                    .setConfigs(List.of())
+            )));
+        print("create-topics-response-v7", (short) 7, createTopicsResponse);
 
         ConsumerGroupHeartbeatRequestData consumerGroupHeartbeat = new ConsumerGroupHeartbeatRequestData()
             .setGroupId("orders-consumers")
