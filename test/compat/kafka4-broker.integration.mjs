@@ -89,6 +89,8 @@ function startKafkaTool(command, args) {
   child.stdin.end();
   return {
     completion,
+    get stdout() { return stdout; },
+    get stderr() { return stderr; },
     stop: async () => {
       if (child.exitCode !== null || child.signalCode !== null) {
         await completion;
@@ -124,6 +126,7 @@ async function waitForConsumerGroupAssignment(client, groupId, topic, timeoutMs 
       } else {
         const memberAssignments = group.members.map((member) => ({
           memberId: member.memberId,
+          clientId: member.clientId,
           partitions: member.assignment.topicPartitions
             .filter((topicPartitions) => topicPartitions.topicName === topic)
             .flatMap(({ partitions }) => partitions),
@@ -138,7 +141,7 @@ async function waitForConsumerGroupAssignment(client, groupId, topic, timeoutMs 
         if (group.errorCode === 0 && group.groupState === 'Stable' && memberAssignments.length === 2 &&
           memberAssignments.every(({ partitions }) => partitions.length === 1) &&
           assignedPartitions.length === 2 && assignedPartitions[0] === 0 && assignedPartitions[1] === 1) {
-          return;
+          return memberAssignments;
         }
       }
     } catch (cause) {
@@ -147,6 +150,20 @@ async function waitForConsumerGroupAssignment(client, groupId, topic, timeoutMs 
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error(`Apache Kafka Java consumers did not receive a split assignment\n${lastOutput}`);
+}
+
+async function waitForConsumerRecords(consumerProcesses, expectedValues, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const received = consumerProcesses.flatMap(({ stdout }) => stdout.split(/\r?\n/u))
+      .filter((line) => expectedValues.includes(line));
+    if (expectedValues.every((value) => received.includes(value))) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const outputs = consumerProcesses.map(({ clientId, stdout, stderr }) => ({ clientId, stdout, stderr }));
+  throw new Error(`Apache Kafka Java consumers did not receive every record\n${JSON.stringify(outputs)}`);
 }
 
 test('Apache Kafka 4.x Java clients produce to and consume from the TypeScript broker', {
@@ -312,17 +329,19 @@ test('Apache Kafka 4 Java consumers using the consumer protocol split partitions
   });
   await groupMonitor.connect();
   for (const member of ['a', 'b']) {
-    consumerProcesses.push(startKafkaTool('kafka-console-consumer.sh', [
+    const clientId = `java-consumer-${member}-${id}`;
+    const consumer = startKafkaTool('kafka-console-consumer.sh', [
       '--bootstrap-server', bootstrap,
       '--topic', topic,
       '--group', groupId,
       '--from-beginning',
-      '--max-messages', '2',
       '--consumer-property', 'group.protocol=consumer',
-      '--consumer-property', `client.id=java-consumer-${member}-${id}`,
-    ]));
+      '--consumer-property', `client.id=${clientId}`,
+    ]);
+    consumer.clientId = clientId;
+    consumerProcesses.push(consumer);
   }
-  await waitForConsumerGroupAssignment(groupMonitor, groupId, topic);
+  const memberAssignments = await waitForConsumerGroupAssignment(groupMonitor, groupId, topic);
 
   producer = new KafkaClient({
     brokers: [bootstrap],
@@ -342,17 +361,26 @@ test('Apache Kafka 4 Java consumers using the consumer protocol split partitions
     })),
   });
 
+  await waitForConsumerRecords(consumerProcesses, expectedValues);
+  await Promise.all(consumerProcesses.map(({ stop }) => stop()));
   const results = await Promise.all(consumerProcesses.map(({ completion }) => completion));
   for (const result of results) {
     assert.equal(result.error, undefined, result.error?.message);
-    assert.equal(result.code, 0, result.stderr ?? `Apache Kafka consumer exited with ${result.signal}`);
+    assert.ok(result.code === 0 || result.signal === 'SIGTERM',
+      result.stderr ?? `Apache Kafka consumer exited with ${result.code ?? result.signal}`);
   }
+  const receivedByClient = new Map(results.map(({ stdout }, index) => [consumerProcesses[index].clientId,
+    stdout.trim().split(/\r?\n/u).filter((line) => expectedValues.includes(line))]));
   const received = results.flatMap(({ stdout }) => stdout.trim().split(/\r?\n/u).filter((line) =>
     expectedValues.includes(line)));
   assert.deepEqual([...received].sort(), [...expectedValues].sort());
   assert.equal(new Set(received).size, expectedValues.length);
-  assert.ok(results.every(({ stdout }) => expectedValues.some((value) => stdout.includes(value))),
-    'both Java consumer group members should receive records');
+  for (const { clientId, partitions } of memberAssignments) {
+    const expectedForMember = partitions.flatMap((partition) => expectedValues.filter((value) =>
+      value.startsWith(`${id}-${partition}-`)));
+    assert.deepEqual(receivedByClient.get(clientId)?.sort(), expectedForMember.sort(),
+      `Java consumer ${clientId} should receive only its assigned partitions`);
+  }
 });
 
 test('Apache Kafka 4 Java transactions commit records and group offsets on the TypeScript broker', {
