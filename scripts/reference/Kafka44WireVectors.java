@@ -141,6 +141,21 @@ public final class Kafka44WireVectors {
             )));
         print("create-topics-response-v7", (short) 7, createTopicsResponse);
 
+        CreateTopicsResponseData createTopicsConfigErrorResponse = new CreateTopicsResponseData()
+            .setThrottleTimeMs(11)
+            .setTopics(new CreateTopicsResponseData.CreatableTopicResultCollection(List.of(
+                new CreateTopicsResponseData.CreatableTopicResult()
+                    .setName("orders")
+                    .setTopicId(topicId)
+                    .setErrorCode((short) 0)
+                    .setErrorMessage(null)
+                    .setTopicConfigErrorCode((short) 7)
+                    .setNumPartitions(2)
+                    .setReplicationFactor((short) 2)
+                    .setConfigs(List.of())
+            )));
+        print("create-topics-config-error-response-v7", (short) 7, createTopicsConfigErrorResponse);
+
         ConsumerGroupHeartbeatRequestData consumerGroupHeartbeat = new ConsumerGroupHeartbeatRequestData()
             .setGroupId("orders-consumers")
             .setMemberId("member-1")

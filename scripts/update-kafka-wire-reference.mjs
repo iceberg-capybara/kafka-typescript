@@ -44,6 +44,7 @@ try {
     'offset-commit-v10',
     'create-topics-v7',
     'create-topics-response-v7',
+    'create-topics-config-error-response-v7',
     'consumer-group-heartbeat-v1',
     'consumer-group-heartbeat-response-v1',
     'add-offsets-to-txn-v4',

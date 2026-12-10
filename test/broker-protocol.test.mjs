@@ -309,6 +309,10 @@ test('CreateTopics requests and responses cover classic and flexible versions', 
   assert.throws(() => encodeCreateTopicsResponse(7, [{
     name: 'bad-id', topicId: 'bad', errorCode: 0, errorMessage: null, numPartitions: 1, replicationFactor: 1,
   }]), /16-byte base64url UUID/);
+  assert.throws(() => encodeCreateTopicsResponse(7, [{
+    name: 'bad-config-error', errorCode: 0, errorMessage: null,
+    topicConfigErrorCode: 32768, numPartitions: 1, replicationFactor: 1,
+  }]), /INT16 is outside its valid range/);
 });
 
 test('CreatePartitions request and response codecs cover classic and flexible schemas', () => {

@@ -619,6 +619,7 @@ export interface KafkaCreateTopicsResult {
   readonly topicId?: string;
   readonly errorCode: number;
   readonly errorMessage: string | null;
+  readonly topicConfigErrorCode?: number;
   readonly numPartitions: number;
   readonly replicationFactor: number;
 }
@@ -694,8 +695,12 @@ export function encodeCreateTopicsResponse(
         output.writeInt32(topic.errorCode === 0 ? topic.numPartitions : -1)
           .writeInt16(topic.errorCode === 0 ? topic.replicationFactor : -1)
           .writeCompactArray([], () => undefined);
+        const taggedFields = new Map<number, Uint8Array>();
+        if (topic.topicConfigErrorCode !== undefined && topic.topicConfigErrorCode !== 0) {
+          taggedFields.set(0, new KafkaEncoder().writeInt16(topic.topicConfigErrorCode).toUint8Array());
+        }
+        output.writeTaggedFields(taggedFields);
       }
-      output.writeTaggedFields();
     });
     encoder.writeTaggedFields();
     return encoder.toUint8Array();
