@@ -113,26 +113,33 @@ function startKafkaTool(command, args) {
   };
 }
 
-async function waitForConsumerGroupAssignment(bootstrap, groupId, topic, timeoutMs = 60_000) {
+async function waitForConsumerGroupAssignment(client, groupId, topic, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
-  let lastOutput = '';
+  let lastOutput = 'No consumer group description received yet.';
   while (Date.now() < deadline) {
     try {
-      const report = await runKafkaTool('kafka-consumer-groups.sh', [
-        '--bootstrap-server', bootstrap,
-        '--describe',
-        '--group', groupId,
-        '--members',
-        '--verbose',
-      ], '', Math.min(10_000, Math.max(1, deadline - Date.now())));
-      lastOutput = report.stdout;
-      const rows = lastOutput.split(/\r?\n/u).filter((line) =>
-        line.includes(`${topic}(0)`) || line.includes(`${topic}(1)`));
-      const assignedPartitions = rows.flatMap((line) => [0, 1].filter((partition) =>
-        line.includes(`${topic}(${partition})`)));
-      if (rows.length === 2 && assignedPartitions.length === 2 &&
-        assignedPartitions.includes(0) && assignedPartitions.includes(1)) {
-        return;
+      const [group] = await client.describeConsumerGroups({ groupIds: [groupId] });
+      if (group === undefined) {
+        lastOutput = 'ConsumerGroupDescribe returned no group.';
+      } else {
+        const memberAssignments = group.members.map((member) => ({
+          memberId: member.memberId,
+          partitions: member.assignment.topicPartitions
+            .filter((topicPartitions) => topicPartitions.topicName === topic)
+            .flatMap(({ partitions }) => partitions),
+        }));
+        lastOutput = JSON.stringify({
+          errorCode: group.errorCode,
+          errorMessage: group.errorMessage,
+          groupState: group.groupState,
+          members: memberAssignments,
+        });
+        const assignedPartitions = memberAssignments.flatMap(({ partitions }) => partitions).sort((a, b) => a - b);
+        if (group.errorCode === 0 && group.groupState === 'Stable' && memberAssignments.length === 2 &&
+          memberAssignments.every(({ partitions }) => partitions.length === 1) &&
+          assignedPartitions.length === 2 && assignedPartitions[0] === 0 && assignedPartitions[1] === 1) {
+          return;
+        }
       }
     } catch (cause) {
       lastOutput = cause instanceof Error ? cause.message : String(cause);
@@ -263,9 +270,11 @@ test('Apache Kafka 4 Java consumers using the consumer protocol split partitions
   const consumerProcesses = [];
   let broker;
   let producer;
+  let groupMonitor;
   t.after(async () => {
     await Promise.all(consumerProcesses.map(({ stop }) => stop()));
     producer?.disconnect();
+    groupMonitor?.disconnect();
     await broker?.close().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
   });
@@ -296,6 +305,12 @@ test('Apache Kafka 4 Java consumers using the consumer protocol split partitions
     '--partitions', '2',
     '--replication-factor', '1',
   ], '');
+  groupMonitor = new KafkaClient({
+    brokers: [bootstrap],
+    clientId: `java-consumer-group-monitor-${id}`,
+    requestTimeoutMs: 10_000,
+  });
+  await groupMonitor.connect();
   for (const member of ['a', 'b']) {
     consumerProcesses.push(startKafkaTool('kafka-console-consumer.sh', [
       '--bootstrap-server', bootstrap,
@@ -307,7 +322,7 @@ test('Apache Kafka 4 Java consumers using the consumer protocol split partitions
       '--consumer-property', `client.id=java-consumer-${member}-${id}`,
     ]));
   }
-  await waitForConsumerGroupAssignment(bootstrap, groupId, topic);
+  await waitForConsumerGroupAssignment(groupMonitor, groupId, topic);
 
   producer = new KafkaClient({
     brokers: [bootstrap],
