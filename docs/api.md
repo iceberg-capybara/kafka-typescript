@@ -89,6 +89,11 @@ class KafkaClient {
 }
 ```
 
+`KafkaClientOptions.batchSizeBytes` defaults to 16 KiB. The producer flushes a
+partition batch when its estimated size reaches this threshold; smaller batches
+wait up to `lingerMs` (5 ms by default). `maxFrameBytes` remains the request-size
+limit.
+
 Administrative operations are grouped by area. For example, create a topic
 with `kafka.admin.topics.createTopics(options)` and inspect a group with
 `kafka.admin.groups.describeGroups(options)`. `KafkaAdminClient` is available

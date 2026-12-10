@@ -91,11 +91,12 @@ Set `compression` on `KafkaClient` to `gzip`, `snappy`, `lz4`, or `zstd` to
 compress produced record batches. The default `none` sends uncompressed
 batches.
 
-Set `lingerMs` on `KafkaClient` to hold compatible `send()` calls briefly and
-combine their records into one Produce request. The default `5 ms` matches
-Apache Kafka 4.0. Set `lingerMs: 0` to send each call immediately. With linger
-enabled, `send()` resolves when its buffered records are acknowledged; call
-`flush()` to send queued records immediately.
+`batchSizeBytes` defaults to `16 KiB`; a partition batch flushes as soon as its
+estimated size reaches that threshold. Set `lingerMs` to hold smaller batches
+briefly and combine compatible `send()` calls into one Produce request. The
+default `5 ms` matches Apache Kafka 4.0. Set `lingerMs: 0` to send each call
+immediately. With linger enabled, `send()` resolves when its buffered records
+are acknowledged; call `flush()` to send queued records immediately.
 Calls with different topics, acknowledgement settings, or timeouts are sent
 in separate requests.
 

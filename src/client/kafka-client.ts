@@ -65,6 +65,10 @@ const defaultDeliveryTimeoutMs = 120_000;
 const defaultMetadataRefreshIntervalMs = 30_000;
 const defaultMaxFrameBytes = 100 * 1024 * 1024;
 const defaultProducerLingerMs = 5;
+const defaultProducerBatchSizeBytes = 16 * 1024;
+const estimatedProduceBatchHeaderBytes = 64;
+const estimatedProduceRequestOverheadBytes = 128;
+const estimatedProduceRecordOverheadBytes = 16;
 const initialCoordinatorRetryBackoffMs = 25;
 const maxCoordinatorRetryBackoffMs = 1_000;
 const topicMetadataRetryIntervalMs = 50;
@@ -148,6 +152,7 @@ export interface KafkaClientOptions {
   readonly metadataRefreshIntervalMs?: number;
   readonly maxFrameBytes?: number;
   readonly compression?: KafkaCompressionCodec;
+  readonly batchSizeBytes?: number;
   readonly lingerMs?: number;
   readonly idempotent?: boolean;
   readonly transactionalId?: string;
@@ -363,6 +368,7 @@ interface PendingBufferedProduceBatch {
   readonly release: () => void;
   operation: Promise<void>;
   estimatedBytes: number;
+  readonly estimatedBytesByPartition: Map<number, number>;
   timer: ReturnType<typeof setTimeout> | undefined;
   cancelled: Error | undefined;
 }
@@ -383,12 +389,12 @@ function snapshotProduceMessage(message: KafkaProduceMessage): KafkaProduceMessa
   };
 }
 
-function estimateProduceMessageBytes(message: KafkaProduceMessage): number {
+function estimateProduceMessagePayloadBytes(message: KafkaProduceMessage): number {
   const byteLength = (value: string | Uint8Array | null | undefined): number => {
     if (value === null || value === undefined) return 0;
     return typeof value === 'string' ? producerLingerTextEncoder.encode(value).byteLength : value.byteLength;
   };
-  return 128 + byteLength(message.key) + byteLength(message.value) +
+  return byteLength(message.key) + byteLength(message.value) +
     (message.headers?.reduce((size, header) =>
       size + producerLingerTextEncoder.encode(header.key).byteLength + byteLength(header.value) + 16, 0) ?? 0);
 }
@@ -646,6 +652,7 @@ export class KafkaClient {
   private readonly metadataRefreshIntervalMs: number;
   private readonly maxFrameBytes: number;
   private readonly compression: KafkaCompressionCodec;
+  private readonly batchSizeBytes: number;
   private readonly lingerMs: number;
   private readonly idempotent: boolean;
   private readonly transactionalId: string | undefined;
@@ -711,6 +718,10 @@ export class KafkaClient {
     this.maxFrameBytes = positiveInteger(
       options.maxFrameBytes ?? defaultMaxFrameBytes,
       'maxFrameBytes',
+    );
+    this.batchSizeBytes = positiveInteger(
+      options.batchSizeBytes ?? defaultProducerBatchSizeBytes,
+      'batchSizeBytes',
     );
     this.compression = options.compression ?? 'none';
     if (!(this.compression === 'none' || this.compression === 'gzip' || this.compression === 'snappy' ||
@@ -2007,10 +2018,20 @@ export class KafkaClient {
       const selectedPartition = this.selectPartition(message, partitions, options.topic);
       return snapshotProduceMessage({ ...message, partition: selectedPartition.partitionIndex });
     });
-    const estimatedBytes = messages.reduce(
-      (total, message) => total + estimateProduceMessageBytes(message),
-      0,
-    );
+    const estimatedBytesByPartition = new Map<number, number>();
+    let estimatedBytes = 0;
+    for (const message of messages) {
+      const partition = message.partition;
+      if (partition === undefined) {
+        throw new KafkaProtocolError('Buffered Kafka record is missing its selected partition');
+      }
+      const payloadBytes = estimateProduceMessagePayloadBytes(message);
+      estimatedBytes += estimatedProduceRequestOverheadBytes + payloadBytes;
+      estimatedBytesByPartition.set(
+        partition,
+        (estimatedBytesByPartition.get(partition) ?? 0) + estimatedProduceRecordOverheadBytes + payloadBytes,
+      );
+    }
     const acks = options.acks ?? -1;
     let batch = this.pendingBufferedProduceBatch;
     if (batch && (batch.topic !== options.topic || batch.acks !== acks || batch.timeoutMs !== timeoutMs ||
@@ -2040,6 +2061,7 @@ export class KafkaClient {
         release,
         operation: Promise.resolve(),
         estimatedBytes: 0,
+        estimatedBytesByPartition: new Map(),
         timer: undefined,
         cancelled: undefined,
       };
@@ -2118,8 +2140,16 @@ export class KafkaClient {
     batch.calls.push(call);
     batch.deliveryDeadlineMs = Math.min(batch.deliveryDeadlineMs, deliveryDeadlineMs);
     batch.estimatedBytes += estimatedBytes;
+    for (const [partition, partitionBytes] of estimatedBytesByPartition) {
+      batch.estimatedBytesByPartition.set(
+        partition,
+        (batch.estimatedBytesByPartition.get(partition) ?? estimatedProduceBatchHeaderBytes) + partitionBytes,
+      );
+    }
     onEnqueued();
-    if (batch.estimatedBytes >= this.maxFrameBytes) {
+    if (batch.estimatedBytes >= this.maxFrameBytes ||
+      [...batch.estimatedBytesByPartition.values()].some((partitionBytes) =>
+        partitionBytes >= this.batchSizeBytes)) {
       void this.flushPendingBufferedProduceBatch().catch(() => undefined);
     }
     return result;

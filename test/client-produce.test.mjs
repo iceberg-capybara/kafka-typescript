@@ -400,6 +400,46 @@ test('client coalesces lingered sends and preserves per-call offsets', async (t)
   assert.deepEqual(secondMetadata, [{ topic: 'events', partition: 0, baseOffset: 102n }]);
 });
 
+test('client flushes a full per-partition producer batch before the linger timer', async (t) => {
+  const { client, requests } = connectedClient([partition(0)], {
+    batchSizeBytes: 890,
+    lingerMs: 1_000,
+  });
+  t.after(() => client.disconnect());
+
+  const value = Buffer.alloc(400, 0x61);
+  const first = client.send({ topic: 'events', messages: [{ value }] });
+  const second = client.send({ topic: 'events', messages: [{ value }] });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(requests.length, 1);
+  const records = decodeRecordSetWithPosition(requests[0]?.request.topics[0]?.partitions[0]?.recordSet ??
+    new Uint8Array()).records;
+  assert.equal(records.length, 2);
+  const [firstMetadata, secondMetadata] = await Promise.all([first, second]);
+  assert.equal(firstMetadata[0]?.baseOffset, 100n);
+  assert.equal(secondMetadata[0]?.baseOffset, 101n);
+});
+
+test('client tracks producer batch thresholds separately for each partition', async (t) => {
+  const { client, requests } = connectedClient([partition(0), partition(1)], {
+    batchSizeBytes: 890,
+    lingerMs: 1_000,
+  });
+  t.after(() => client.disconnect());
+
+  const value = Buffer.alloc(400, 0x61);
+  const first = client.send({ topic: 'events', messages: [{ value, partition: 0 }] });
+  const second = client.send({ topic: 'events', messages: [{ value, partition: 1 }] });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(requests.length, 0);
+  await client.flush();
+  await Promise.all([first, second]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.request.topics[0]?.partitions.length, 2);
+});
+
 test('client defaults to Kafka 4 producer linger and allows immediate sends', async (t) => {
   const { client, requests } = connectedClient([partition(0)]);
   const immediateClient = new KafkaClient({ brokers: ['broker-a:9092'], lingerMs: 0 });
@@ -407,6 +447,7 @@ test('client defaults to Kafka 4 producer linger and allows immediate sends', as
   t.after(() => immediateClient.disconnect());
 
   assert.equal(client.lingerMs, 5);
+  assert.equal(client.batchSizeBytes, 16_384);
   assert.equal(immediateClient.lingerMs, 0);
   const first = client.send({ topic: 'events', messages: [{ value: 'first' }] });
   const second = client.send({ topic: 'events', messages: [{ value: 'second' }] });
