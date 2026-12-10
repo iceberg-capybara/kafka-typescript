@@ -12,7 +12,6 @@ import {
   invalidTopic,
   kafkaStorageError,
   leaderNotAvailable,
-  mismatchedEndpointType,
   notController,
   notLeaderOrFollower,
   rebootstrapRequired,
@@ -23,7 +22,6 @@ import {
   unknownLeaderEpoch,
   unknownTopicId,
   unknownTopicOrPartition,
-  unsupportedEndpointType,
   unsupportedVersion,
 } from '../protocol/error-codes.js';
 import { createServer, isIP, type Server, type Socket } from 'node:net';
@@ -68,6 +66,7 @@ import { dispatchClusterManagementApiRequest as dispatchKafkaClusterManagementAp
 import { dispatchRecordAndOffsetApiRequest as dispatchKafkaRecordAndOffsetApiRequest } from './record-offset-api-handler.js';
 import { dispatchTopicAdministrationApiRequest as dispatchKafkaTopicAdministrationApiRequest } from './topic-administration-api-handler.js';
 import { KafkaTopicAdminResponseHandler } from './topic-admin-response-handler.js';
+import { KafkaDescribeApiHandler } from './describe-api-handler.js';
 import { internalOffsetsTopic, produceApiResponse, type KafkaProduceApiHandlerContext } from './produce-api-handler.js';
 import { fetchApiResponse, type KafkaFetchApiHandlerContext } from './fetch-api-handler.js';
 import { listOffsetsApiResponse } from './list-offsets-api-handler.js';
@@ -185,26 +184,13 @@ import {
   type KafkaOffsetForLeaderEpochResponseTopic,
 } from '../protocol/leader-epoch.js';
 import {
-  decodeDescribeTopicPartitionsRequest,
   describeTopicPartitionsApiKey,
-  encodeDescribeTopicPartitionsResponse,
-  type KafkaDescribeTopicPartitionsTopic,
 } from '../protocol/topic-partitions.js';
 import {
-  decodeDescribeClusterRequest,
   describeClusterApiKey,
-  describeClusterAuthorizedOperationsOmitted,
-  describeClusterBrokerEndpoint,
-  describeClusterControllerEndpoint,
-  encodeDescribeClusterResponse,
-  type KafkaDescribeClusterBroker,
 } from '../protocol/describe-cluster.js';
 import {
-  decodeDescribeProducersRequest,
   describeProducersApiKey,
-  encodeDescribeProducersResponse,
-  type KafkaDescribeProducersPartition,
-  type KafkaDescribeProducersResponse,
 } from '../protocol/describe-producers.js';
 import {
   decodeDescribeLogDirsRequest,
@@ -250,7 +236,10 @@ import { KafkaReplicaManager } from './replica-manager.js';
 import { getBrokerLifecycleEndpoints, KafkaBrokerLifecycleManager } from './broker-lifecycle-manager.js';
 import { type KafkaOAuthBearerAuthenticator, type KafkaPlainSaslAuthenticator, type KafkaSaslMechanismName, type KafkaSaslSession } from './scram-authenticator.js';
 import { authenticateKafkaConnection, type KafkaSASLOptions } from '../client/sasl.js';
-import type { KafkaAccessControlEntryRecord, KafkaDelegationTokenRecord } from '../protocol/metadata-record.js';
+import type {
+  KafkaAccessControlEntryRecord,
+  KafkaDelegationTokenRecord,
+} from '../protocol/metadata-record.js';
 import { saslAuthenticateApiKey, saslHandshakeApiKey } from '../protocol/sasl.js';
 import {
   initProducerIdApiKey,
@@ -517,6 +506,7 @@ export class KafkaBrokerServer {
       this.waitForHighWatermark(logManager, partitionLog, offset, timeoutMs, signal),
   };
   private readonly topicAdminResponseHandler: KafkaTopicAdminResponseHandler;
+  private readonly describeApiHandler: KafkaDescribeApiHandler;
   private readonly securityApiHandler: KafkaSecurityApiHandler;
   private readonly transactionMarkerManager: KafkaTransactionMarkerManager;
   private readonly fetchApiContext: KafkaFetchApiHandlerContext = {
@@ -799,6 +789,20 @@ export class KafkaBrokerServer {
     this.aclAuthorizer = options.aclAuthorizer === undefined
       ? undefined
       : new KafkaAclAuthorizer(options.aclAuthorizer);
+    this.describeApiHandler = new KafkaDescribeApiHandler({
+      clusterResourceName,
+      internalTopicNames,
+      zeroTopicId: ZERO_TOPIC_ID,
+      requireLogManager: () => this.requireLogManager(),
+      controllerLeaderId: () => this.requireController().leaderId,
+      brokerAddresses: () => this.brokerAddresses(),
+      getAclAuthorizer: () => this.aclAuthorizer,
+      isAuthorized: (principal, clientHost, resourceType, resourceName, operation) =>
+        this.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
+      isValidTopicName,
+      isValidKafkaTopicName,
+      compareTopicNames,
+    });
     if (typeof options.logDirectory !== 'string' || options.logDirectory.length === 0) {
       throw new KafkaProtocolError('Kafka log directory must not be empty');
     }
@@ -2124,109 +2128,6 @@ export class KafkaBrokerServer {
     );
   }
 
-  private describeClusterResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    listener: 'broker' | 'controller',
-    principal: string,
-    clientHost: string,
-  ): Uint8Array {
-    const request = decodeDescribeClusterRequest(apiVersion, body);
-    const endpointType = listener === 'broker'
-      ? describeClusterBrokerEndpoint
-      : describeClusterControllerEndpoint;
-    const logManager = this.requireLogManager();
-    const authorized = this.isAuthorized(
-      principal,
-      clientHost,
-      kafkaAclResourceTypes.cluster,
-      clusterResourceName,
-      listener === 'broker' ? kafkaAclOperations.describe : kafkaAclOperations.alter,
-    );
-    let errorCode = 0;
-    let errorMessage: string | null = null;
-    if (!authorized) {
-      errorCode = clusterAuthorizationFailed;
-      errorMessage = 'Cluster authorization failed.';
-    } else if (apiVersion >= 1 && request.endpointType !== endpointType) {
-      if (request.endpointType !== describeClusterBrokerEndpoint &&
-        request.endpointType !== describeClusterControllerEndpoint) {
-        errorCode = unsupportedEndpointType;
-        errorMessage = 'The requested endpoint type is not supported.';
-      } else {
-        errorCode = mismatchedEndpointType;
-        errorMessage = 'The request was sent to an endpoint of the wrong type.';
-      }
-    }
-
-    let brokers: KafkaDescribeClusterBroker[] = [];
-    let controllerId = -1;
-    let clusterId = '';
-    let clusterAuthorizedOperations = describeClusterAuthorizedOperationsOmitted;
-    if (errorCode === 0) {
-      clusterId = logManager.clusterId;
-      controllerId = this.requireController().leaderId;
-      brokers = listener === 'broker'
-        ? this.brokerAddresses().map((broker) => ({
-          brokerId: broker.nodeId,
-          host: broker.host,
-          port: broker.port,
-          rack: broker.rack ?? null,
-          ...(apiVersion >= 2 ? { isFenced: false } : {}),
-        }))
-        : logManager.storageIdentity.controllerVoters.flatMap((voter) => {
-          const controllerEndpointName = logManager.storageIdentity.controllerEndpoint.name;
-          const controllerEndpoint = voter.endpoints.find(({ name }) => name === controllerEndpointName) ??
-            voter.endpoints[0];
-          return controllerEndpoint
-            ? [{
-              brokerId: voter.nodeId,
-              host: controllerEndpoint.host,
-              port: controllerEndpoint.port,
-              rack: null,
-              ...(apiVersion >= 2 ? { isFenced: false } : {}),
-            }]
-            : [];
-        });
-      if (request.includeClusterAuthorizedOperations) {
-        clusterAuthorizedOperations = this.clusterAuthorizedOperations(principal, clientHost);
-      }
-    }
-    return encodeDescribeClusterResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode,
-      errorMessage,
-      ...(apiVersion >= 1 ? { endpointType } : {}),
-      clusterId,
-      controllerId,
-      brokers,
-      clusterAuthorizedOperations,
-    });
-  }
-
-  private clusterAuthorizedOperations(principal: string, clientHost: string): number {
-    const authorizer = this.aclAuthorizer;
-    if (!authorizer) {
-      return describeClusterAuthorizedOperationsOmitted;
-    }
-    const acls = this.requireLogManager().getAcls();
-    let authorizedOperations = 0;
-    for (const operation of Object.values(kafkaAclOperations)) {
-      if (operation <= kafkaAclOperations.all || !authorizer.authorize(
-        acls,
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.cluster,
-        clusterResourceName,
-        operation,
-      )) {
-        continue;
-      }
-      authorizedOperations |= 1 << operation;
-    }
-    return authorizedOperations;
-  }
-
   private groupAuthorizedOperations(principal: string, clientHost: string, groupId: string): number {
     const authorizer = this.aclAuthorizer;
     if (!authorizer) {
@@ -2248,177 +2149,6 @@ export class KafkaBrokerServer {
       authorizedOperations |= 1 << operation;
     }
     return authorizedOperations;
-  }
-
-  private describeTopicPartitionsResponse(
-    body: Uint8Array,
-    principal: string,
-    clientHost: string,
-  ): Uint8Array {
-    const logManager = this.requireLogManager();
-    const request = decodeDescribeTopicPartitionsRequest(body);
-    const fetchAllTopics = request.topics.length === 0;
-    const cursor = request.cursor;
-    const cursorTopicName = cursor?.topicName ?? '';
-    const requestedNames = fetchAllTopics
-      ? logManager.listTopics().map(({ name }) => name)
-      : [...new Set(request.topics)];
-    const topicNames = requestedNames
-      .filter((name) => name >= cursorTopicName)
-      .sort(compareTopicNames);
-    if ((cursor !== null && cursor.partitionIndex < 0) ||
-      (!fetchAllTopics && cursor !== null && !topicNames.includes(cursor.topicName))) {
-      const invalidTopics = fetchAllTopics ? [] : [...new Set(request.topics)].map((name) => ({
-        errorCode: invalidRequest,
-        name,
-        topicId: ZERO_TOPIC_ID,
-        isInternal: false,
-        partitions: [],
-      }));
-      return encodeDescribeTopicPartitionsResponse({ throttleTimeMs: 0, topics: invalidTopics, nextCursor: null });
-    }
-
-    const authorizedTopicNames: string[] = [];
-    const responseTopics: KafkaDescribeTopicPartitionsTopic[] = [];
-    const topicAcls = this.aclAuthorizer ? logManager.getAcls() : [];
-    for (const name of topicNames) {
-      if (this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        name,
-        kafkaAclOperations.describe,
-      )) {
-        authorizedTopicNames.push(name);
-      } else if (!fetchAllTopics) {
-        responseTopics.push({
-          errorCode: topicAuthorizationFailed,
-          name,
-          topicId: ZERO_TOPIC_ID,
-          isInternal: false,
-          partitions: [],
-        });
-      }
-    }
-
-    let remainingPartitions = Math.max(1, Math.min(2_000, request.responsePartitionLimit));
-    let nextCursor = null as { readonly topicName: string; readonly partitionIndex: number } | null;
-    for (const name of authorizedTopicNames) {
-      if (remainingPartitions === 0) {
-        nextCursor = { topicName: name, partitionIndex: 0 };
-        break;
-      }
-      const topicId = logManager.getTopicId(name);
-      if (topicId === undefined) {
-        if (!fetchAllTopics) {
-          responseTopics.push({
-            errorCode: isValidKafkaTopicName(name) ? unknownTopicOrPartition : invalidTopic,
-            name,
-            topicId: ZERO_TOPIC_ID,
-            isInternal: internalTopicNames.has(name),
-            partitions: [],
-            topicAuthorizedOperations: this.topicAuthorizedOperations(principal, clientHost, name, topicAcls),
-          });
-        }
-        continue;
-      }
-
-      const allPartitions = logManager.getTopicPartitionMetadata(name);
-      const startPartition = cursor?.topicName === name ? cursor.partitionIndex : 0;
-      const availablePartitions = allPartitions.filter(({ partition }) => partition >= startPartition);
-      const partitions = availablePartitions.slice(0, remainingPartitions).map((partition) => ({
-        errorCode: 0,
-        partitionIndex: partition.partition,
-        leaderId: partition.leaderId,
-        leaderEpoch: partition.leaderEpoch,
-        replicaNodes: partition.replicas,
-        isrNodes: partition.isr,
-        eligibleLeaderReplicas: [],
-        lastKnownElr: [],
-        offlineReplicas: [],
-      }));
-      const nextPartition = availablePartitions[partitions.length];
-      responseTopics.push({
-        errorCode: 0,
-        name,
-        topicId,
-        isInternal: internalTopicNames.has(name),
-        partitions,
-        topicAuthorizedOperations: this.topicAuthorizedOperations(principal, clientHost, name, topicAcls),
-      });
-      if (nextPartition) {
-        nextCursor = { topicName: name, partitionIndex: nextPartition.partition };
-        break;
-      }
-      remainingPartitions -= partitions.length;
-    }
-
-    responseTopics.sort((left, right) =>
-      compareTopicNames(left.name ?? '', right.name ?? '') || left.errorCode - right.errorCode);
-    return encodeDescribeTopicPartitionsResponse({ throttleTimeMs: 0, topics: responseTopics, nextCursor });
-  }
-
-  private describeProducersResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    principal: string,
-    clientHost: string,
-  ): Uint8Array {
-    const logManager = this.requireLogManager();
-    const request = decodeDescribeProducersRequest(apiVersion, body);
-    const topics = request.topics.map((topicRequest) => {
-      let topicError: { readonly errorCode: number; readonly errorMessage: string } | undefined;
-      if (!isValidTopicName(topicRequest.name)) {
-        topicError = {
-          errorCode: invalidTopic,
-          errorMessage: `Topic name '${topicRequest.name}' is invalid.`,
-        };
-      } else if (!this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        topicRequest.name,
-        kafkaAclOperations.read,
-      )) {
-        topicError = {
-          errorCode: topicAuthorizationFailed,
-          errorMessage: `The authenticated principal is not authorized to describe topic '${topicRequest.name}'.`,
-        };
-      } else if (logManager.getTopicId(topicRequest.name) === undefined) {
-        topicError = {
-          errorCode: unknownTopicOrPartition,
-          errorMessage: `Topic '${topicRequest.name}' does not exist.`,
-        };
-      }
-
-      const partitions: KafkaDescribeProducersPartition[] = topicRequest.partitionIndexes.map((partitionIndex) => {
-        if (topicError) {
-          return {
-            partitionIndex,
-            errorCode: topicError.errorCode,
-            errorMessage: topicError.errorMessage,
-            activeProducers: [],
-          };
-        }
-        const metadata = logManager.getTopicPartitionMetadata(topicRequest.name)
-          .find((candidate) => candidate.partition === partitionIndex);
-        if (!metadata) {
-          return { partitionIndex, errorCode: unknownTopicOrPartition, activeProducers: [] };
-        }
-        const partitionLog = logManager.getTopic(topicRequest.name)?.[partitionIndex];
-        if (!partitionLog) {
-          return { partitionIndex, errorCode: notLeaderOrFollower, activeProducers: [] };
-        }
-        return {
-          partitionIndex,
-          errorCode: 0,
-          activeProducers: partitionLog.getActiveProducerStates(),
-        };
-      });
-      return { name: topicRequest.name, partitions };
-    });
-    const response: KafkaDescribeProducersResponse = { throttleTimeMs: 0, topics };
-    return encodeDescribeProducersResponse(apiVersion, response);
   }
 
   private async describeLogDirsResponse(
@@ -2582,31 +2312,44 @@ export class KafkaBrokerServer {
     return encodeAlterReplicaLogDirsResponse(apiVersion, { throttleTimeMs: 0, results });
   }
 
+  private describeClusterResponse(
+    apiVersion: number,
+    body: Uint8Array,
+    listener: 'broker' | 'controller',
+    principal: string,
+    clientHost: string,
+  ): Uint8Array {
+    return this.describeApiHandler.describeClusterResponse(apiVersion, body, listener, principal, clientHost);
+  }
+
+  private describeTopicPartitionsResponse(
+    body: Uint8Array,
+    principal: string,
+    clientHost: string,
+  ): Uint8Array {
+    return this.describeApiHandler.describeTopicPartitionsResponse(body, principal, clientHost);
+  }
+
+  private describeProducersResponse(
+    apiVersion: number,
+    body: Uint8Array,
+    principal: string,
+    clientHost: string,
+  ): Uint8Array {
+    return this.describeApiHandler.describeProducersResponse(apiVersion, body, principal, clientHost);
+  }
+
+  private clusterAuthorizedOperations(principal: string, clientHost: string): number {
+    return this.describeApiHandler.clusterAuthorizedOperations(principal, clientHost);
+  }
+
   private topicAuthorizedOperations(
     principal: string,
     clientHost: string,
     topicName: string,
     acls: readonly KafkaAccessControlEntryRecord[],
   ): number {
-    const authorizer = this.aclAuthorizer;
-    if (!authorizer) {
-      return -0x8000_0000;
-    }
-    let authorizedOperations = 0;
-    for (const operation of Object.values(kafkaAclOperations)) {
-      if (operation <= kafkaAclOperations.all || !authorizer.authorize(
-        acls,
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        topicName,
-        operation,
-      )) {
-        continue;
-      }
-      authorizedOperations |= 1 << operation;
-    }
-    return authorizedOperations;
+    return this.describeApiHandler.topicAuthorizedOperations(principal, clientHost, topicName, acls);
   }
 
   private describeAclsResponse(apiVersion: number, body: Uint8Array, authorized: boolean): Uint8Array {
