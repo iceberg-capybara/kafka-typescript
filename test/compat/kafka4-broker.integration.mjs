@@ -366,8 +366,8 @@ test('Apache Kafka 4 Java consumers using the consumer protocol split partitions
   const results = await Promise.all(consumerProcesses.map(({ completion }) => completion));
   for (const result of results) {
     assert.equal(result.error, undefined, result.error?.message);
-    assert.ok(result.code === 0 || result.signal === 'SIGTERM',
-      result.stderr ?? `Apache Kafka consumer exited with ${result.code ?? result.signal}`);
+    assert.ok(result.code === 0 || result.code === 143 || result.signal === 'SIGTERM',
+      JSON.stringify({ code: result.code, signal: result.signal, stderr: result.stderr }));
   }
   const receivedByClient = new Map(results.map(({ stdout }, index) => [consumerProcesses[index].clientId,
     stdout.trim().split(/\r?\n/u).filter((line) => expectedValues.includes(line))]));
