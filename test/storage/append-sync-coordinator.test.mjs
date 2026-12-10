@@ -92,6 +92,17 @@ test('append sync coordinator with a zero interval syncs immediately', async () 
   await coordinator.close();
 });
 
+test('append sync coordinator batches concurrent appends with its default interval', async () => {
+  const coordinator = new KafkaAppendSyncCoordinator();
+  let syncCount = 0;
+  const file = { datasync: async () => { syncCount += 1; } };
+
+  await Promise.all([coordinator.sync([file]), coordinator.sync([file])]);
+
+  assert.equal(syncCount, 1);
+  await coordinator.close();
+});
+
 test('append sync coordinator flushes already grouped writes on the next event-loop turn', async () => {
   const coordinator = new KafkaAppendSyncCoordinator(1_000);
   let firstSyncCount = 0;

@@ -16,7 +16,7 @@ const defaults = {
   'value-bytes': 100,
   'batch-size-bytes': 16_384,
   'linger-ms': 5,
-  'log-append-sync-interval-ms': 0,
+  'log-append-sync-interval-ms': 1,
   runs: 3,
   'timeout-ms': 180_000,
 };
@@ -32,7 +32,7 @@ function printUsage() {
     '  --value-bytes=N   Value size in bytes (default: 100)',
     '  --batch-size-bytes=N  Per-partition producer batch size (default: 16384)',
     '  --linger-ms=N     Producer linger in milliseconds (default: 5)',
-    '  --log-append-sync-interval-ms=N Append sync batching delay (default: 0)',
+    '  --log-append-sync-interval-ms=N Append sync batching delay (default: 1)',
     '  --runs=N          Independent broker runs (default: 3)',
     '  --timeout-ms=N    Consumer deadline per run (default: 180000)',
     '',

@@ -4086,7 +4086,7 @@ test('single-node broker serves topic administration, descriptions, and configur
   assert.equal(described.results[0]?.configs[0]?.value, '60000');
   assert.equal(described.results[0]?.configs[1]?.value, '1');
   assert.equal(described.results[1]?.configs[1]?.value, '1');
-  assert.equal(described.results[1]?.configs[2]?.value, '0');
+  assert.equal(described.results[1]?.configs[2]?.value, '1');
   assert.deepEqual(described.results[0]?.configs.map(({ name }) => name), ['retention.ms', 'min.insync.replicas']);
   assert.deepEqual(described.results[1]?.configs.map(({ name }) => name),
     ['log.retention.ms', 'min.insync.replicas', 'log.append.sync.interval.ms']);

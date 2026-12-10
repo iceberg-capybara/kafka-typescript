@@ -13,7 +13,7 @@ export class KafkaAppendSyncCoordinator {
   private immediate: NodeJS.Immediate | undefined;
   private closed = false;
 
-  constructor(private readonly intervalMs: number) {
+  constructor(private readonly intervalMs = 1) {
     if (!Number.isSafeInteger(intervalMs) || intervalMs < 0 || intervalMs > 1000) {
       throw new RangeError('Kafka append sync interval must be an integer from 0 to 1000 milliseconds');
     }

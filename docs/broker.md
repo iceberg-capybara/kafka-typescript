@@ -104,7 +104,7 @@ environment variables.
 | Segment roll age and retention age | 7 days each | `--log-segment-ms`, `--log-retention-ms` |
 | Retention size per partition | Unlimited | `--log-retention-bytes` |
 | Cleanup check interval | 5 minutes | `--log-retention-check-interval-ms` |
-| Append sync batching delay | 0 ms | `--log-append-sync-interval-ms` (`KAFKA_LOG_APPEND_SYNC_INTERVAL_MS`; 0 syncs immediately) |
+| Append sync batching delay | 1 ms | `--log-append-sync-interval-ms` (`KAFKA_LOG_APPEND_SYNC_INTERVAL_MS`; 0 syncs immediately) |
 | Metadata snapshot thresholds | 20 MiB of metadata records or 1 hour | `--metadata-snapshot-max-record-bytes-between-snapshots`, `--metadata-snapshot-max-interval-ms` |
 | Share state snapshots and pruning | 500 updates; 5 minutes for idle snapshots and pruning | `--share-coordinator-snapshot-update-records-per-snapshot`, `--share-coordinator-cold-partition-snapshot-interval-ms`, `--share-coordinator-state-topic-prune-interval-ms` |
 | Share state replication wait | 5 seconds | `--share-coordinator-write-timeout-ms` |
