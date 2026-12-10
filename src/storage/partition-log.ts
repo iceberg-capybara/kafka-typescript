@@ -838,6 +838,22 @@ interface OngoingTransaction {
   readonly producerEpoch: number;
 }
 
+function compareBigIntOffsets(left: bigint, right: bigint): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function firstBigIntOffsetAtOrAfter(offsets: readonly bigint[], startIndex: number, offset: bigint): number {
+  let index = startIndex;
+  while (index < offsets.length) {
+    const currentOffset = offsets[index];
+    if (currentOffset === undefined || currentOffset >= offset) {
+      break;
+    }
+    index += 1;
+  }
+  return index;
+}
+
 interface AbortedTransaction {
   readonly producerId: bigint;
   readonly firstOffset: bigint;
@@ -1347,6 +1363,11 @@ export class KafkaPartitionLog {
         return;
       }
       const candidates: Array<{ readonly segment: LogSegment; readonly endOffset: bigint }> = [];
+      const openTransactionOffsets = Array.from(
+        this.ongoingTransactions.values(),
+        ({ firstOffset }) => firstOffset,
+      ).sort(compareBigIntOffsets);
+      let nextOpenTransactionIndex = 0;
       const batchIterator = this.batches[Symbol.iterator]();
       let nextBatch = batchIterator.next();
       for (let segmentIndex = 0; segmentIndex < inactiveSegments.length; segmentIndex += 1) {
@@ -1368,9 +1389,13 @@ export class KafkaPartitionLog {
         if (!lastBatch || lastBatch.endOffset > this.highWatermarkValue) {
           break;
         }
-        const hasOpenTransaction = [...this.ongoingTransactions.values()].some((transaction) =>
-          transaction.firstOffset >= segment.baseOffset && transaction.firstOffset < lastBatch.endOffset);
-        if (hasOpenTransaction) {
+        nextOpenTransactionIndex = firstBigIntOffsetAtOrAfter(
+          openTransactionOffsets,
+          nextOpenTransactionIndex,
+          segment.baseOffset,
+        );
+        const nextOpenTransactionOffset = openTransactionOffsets[nextOpenTransactionIndex];
+        if (nextOpenTransactionOffset !== undefined && nextOpenTransactionOffset < lastBatch.endOffset) {
           break;
         }
         candidates.push({ segment, endOffset: lastBatch.endOffset });
@@ -3268,27 +3293,44 @@ export class KafkaPartitionLog {
   }
 
   private async pruneSegmentsBeforeLogStart(offset: bigint): Promise<void> {
+    const inactiveSegments = this.segments.slice(0, -1);
+    if (inactiveSegments.length === 0) {
+      return;
+    }
     const candidates: LogSegment[] = [];
-    for (const segment of this.segments) {
-      if (segment === this.activeSegment) {
-        break;
+    const openTransactionOffsets = Array.from(
+      this.ongoingTransactions.values(),
+      ({ firstOffset }) => firstOffset,
+    ).sort(compareBigIntOffsets);
+    let nextOpenTransactionIndex = 0;
+    const batchIterator = this.batches[Symbol.iterator]();
+    let nextBatch = batchIterator.next();
+    for (let segmentIndex = 0; segmentIndex < inactiveSegments.length; segmentIndex += 1) {
+      const segment = inactiveSegments[segmentIndex];
+      if (!segment) {
+        continue;
+      }
+      if (segmentIndex > 0 && segmentIndex % 64 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
       let lastBatch: StoredBatch | undefined;
-      for (const batch of this.batches) {
-        if (batch.segmentBaseOffset < segment.baseOffset) {
-          continue;
-        }
-        if (batch.segmentBaseOffset > segment.baseOffset) {
-          break;
-        }
-        lastBatch = batch;
+      while (!nextBatch.done && nextBatch.value.segmentBaseOffset < segment.baseOffset) {
+        nextBatch = batchIterator.next();
+      }
+      while (!nextBatch.done && nextBatch.value.segmentBaseOffset === segment.baseOffset) {
+        lastBatch = nextBatch.value;
+        nextBatch = batchIterator.next();
       }
       if (!lastBatch || lastBatch.endOffset > offset) {
         break;
       }
-      const hasOpenTransaction = [...this.ongoingTransactions.values()].some((transaction) =>
-        transaction.firstOffset >= segment.baseOffset && transaction.firstOffset < lastBatch.endOffset);
-      if (hasOpenTransaction) {
+      nextOpenTransactionIndex = firstBigIntOffsetAtOrAfter(
+        openTransactionOffsets,
+        nextOpenTransactionIndex,
+        segment.baseOffset,
+      );
+      const nextOpenTransactionOffset = openTransactionOffsets[nextOpenTransactionIndex];
+      if (nextOpenTransactionOffset !== undefined && nextOpenTransactionOffset < lastBatch.endOffset) {
         break;
       }
       candidates.push(segment);
