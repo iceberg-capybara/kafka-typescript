@@ -8,10 +8,10 @@ disk and manages cluster metadata with Kafka's KRaft protocol.
 
 ## Install
 
-Install the v0.1.1 release in a Node.js project:
+Install the v0.2.0 release in a Node.js project:
 
 ```sh
-npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.1.1/kafka-typescript-0.1.1.tgz
+npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.2.0/kafka-typescript-0.2.0.tgz
 ```
 
 The package includes the broker and storage commands, client APIs, and protocol

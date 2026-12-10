@@ -14,14 +14,14 @@ On this page
 
 ## Connect to a broker
 
-Install the v0.1.1 release in your application with:
+Install the v0.2.0 release in your application with:
 
 ```sh
-npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.1.1/kafka-typescript-0.1.1.tgz
+npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.2.0/kafka-typescript-0.2.0.tgz
 ```
 
 To install from this checkout, run `npm ci` and `npm pack` here. In your
-application, run `npm install /path/to/kafka-typescript-0.1.1.tgz` with the
+application, run `npm install /path/to/kafka-typescript-0.2.0.tgz` with the
 path to the archive printed by `npm pack`.
 
 Give the client one or more broker addresses to bootstrap. The client
