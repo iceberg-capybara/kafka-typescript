@@ -1,13 +1,21 @@
 import java.util.HexFormat;
 import java.util.List;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.message.AddOffsetsToTxnRequestData;
+import org.apache.kafka.common.message.AddOffsetsToTxnResponseData;
+import org.apache.kafka.common.message.ConsumerGroupHeartbeatRequestData;
+import org.apache.kafka.common.message.ConsumerGroupHeartbeatResponseData;
 import org.apache.kafka.common.message.DescribeTopicPartitionsResponseData;
+import org.apache.kafka.common.message.EndTxnRequestData;
+import org.apache.kafka.common.message.EndTxnResponseData;
 import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.message.FetchRequestData;
 import org.apache.kafka.common.message.JoinGroupRequestData;
 import org.apache.kafka.common.message.MetadataRequestData;
 import org.apache.kafka.common.message.OffsetCommitRequestData;
 import org.apache.kafka.common.message.ProduceRequestData;
+import org.apache.kafka.common.message.TxnOffsetCommitRequestData;
+import org.apache.kafka.common.message.TxnOffsetCommitResponseData;
 import org.apache.kafka.common.protocol.Message;
 import org.apache.kafka.common.protocol.MessageUtil;
 
@@ -92,6 +100,87 @@ public final class Kafka44WireVectors {
                     .setCommittedLeaderEpoch(8)
                     .setCommittedMetadata("processed")))));
         print("offset-commit-v10", (short) 10, offsetCommit);
+
+        ConsumerGroupHeartbeatRequestData consumerGroupHeartbeat = new ConsumerGroupHeartbeatRequestData()
+            .setGroupId("orders-consumers")
+            .setMemberId("member-1")
+            .setMemberEpoch(4)
+            .setInstanceId("instance-1")
+            .setRackId("rack-a")
+            .setRebalanceTimeoutMs(90_000)
+            .setSubscribedTopicNames(List.of("orders"))
+            .setSubscribedTopicRegex("orders-.*")
+            .setServerAssignor("uniform")
+            .setTopicPartitions(List.of(new ConsumerGroupHeartbeatRequestData.TopicPartitions()
+                .setTopicId(topicId)
+                .setPartitions(List.of(0, 2))));
+        print("consumer-group-heartbeat-v1", (short) 1, consumerGroupHeartbeat);
+
+        ConsumerGroupHeartbeatResponseData consumerGroupHeartbeatResponse = new ConsumerGroupHeartbeatResponseData()
+            .setThrottleTimeMs(5)
+            .setErrorCode((short) 0)
+            .setErrorMessage(null)
+            .setMemberId("member-1")
+            .setMemberEpoch(5)
+            .setHeartbeatIntervalMs(2_500)
+            .setAssignment(new ConsumerGroupHeartbeatResponseData.Assignment().setTopicPartitions(List.of(
+                new ConsumerGroupHeartbeatResponseData.TopicPartitions()
+                    .setTopicId(topicId)
+                    .setPartitions(List.of(0, 2))
+            )));
+        print("consumer-group-heartbeat-response-v1", (short) 1, consumerGroupHeartbeatResponse);
+
+        AddOffsetsToTxnRequestData addOffsetsToTxn = new AddOffsetsToTxnRequestData()
+            .setTransactionalId("tx-1")
+            .setProducerId(123)
+            .setProducerEpoch((short) 4)
+            .setGroupId("orders-consumers");
+        print("add-offsets-to-txn-v4", (short) 4, addOffsetsToTxn);
+
+        AddOffsetsToTxnResponseData addOffsetsToTxnResponse = new AddOffsetsToTxnResponseData()
+            .setThrottleTimeMs(7)
+            .setErrorCode((short) 0);
+        print("add-offsets-to-txn-response-v4", (short) 4, addOffsetsToTxnResponse);
+
+        EndTxnRequestData endTxn = new EndTxnRequestData()
+            .setTransactionalId("tx-1")
+            .setProducerId(123)
+            .setProducerEpoch((short) 4)
+            .setCommitted(true);
+        print("end-txn-v5", (short) 5, endTxn);
+
+        EndTxnResponseData endTxnResponse = new EndTxnResponseData()
+            .setThrottleTimeMs(9)
+            .setErrorCode((short) 0)
+            .setProducerId(123)
+            .setProducerEpoch((short) 5);
+        print("end-txn-response-v5", (short) 5, endTxnResponse);
+
+        TxnOffsetCommitRequestData txnOffsetCommit = new TxnOffsetCommitRequestData()
+            .setTransactionalId("tx-1")
+            .setGroupId("orders-consumers")
+            .setProducerId(123)
+            .setProducerEpoch((short) 4)
+            .setGenerationIdOrMemberEpoch(12)
+            .setMemberId("member-1")
+            .setGroupInstanceId("instance-1")
+            .setTopics(List.of(new TxnOffsetCommitRequestData.TxnOffsetCommitRequestTopic()
+                .setTopicId(topicId)
+                .setPartitions(List.of(new TxnOffsetCommitRequestData.TxnOffsetCommitRequestPartition()
+                    .setPartitionIndex(2)
+                    .setCommittedOffset(1_234)
+                    .setCommittedLeaderEpoch(8)
+                    .setCommittedMetadata("processed")))));
+        print("txn-offset-commit-v6", (short) 6, txnOffsetCommit);
+
+        TxnOffsetCommitResponseData txnOffsetCommitResponse = new TxnOffsetCommitResponseData()
+            .setThrottleTimeMs(11)
+            .setTopics(List.of(new TxnOffsetCommitResponseData.TxnOffsetCommitResponseTopic()
+                .setTopicId(topicId)
+                .setPartitions(List.of(new TxnOffsetCommitResponseData.TxnOffsetCommitResponsePartition()
+                    .setPartitionIndex(2)
+                    .setErrorCode((short) 0)))));
+        print("txn-offset-commit-response-v6", (short) 6, txnOffsetCommitResponse);
 
         FetchResponseData fetchResponse = new FetchResponseData()
             .setThrottleTimeMs(7)
