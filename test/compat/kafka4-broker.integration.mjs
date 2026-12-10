@@ -172,7 +172,7 @@ test('Apache Kafka 4 Java consumer joins a group and reads from the TypeScript b
     '--from-beginning',
     '--max-messages', String(expectedValues.length),
     '--timeout-ms', '30_000',
-    '--command-property', 'group.protocol=classic',
+    '--consumer-property', 'group.protocol=classic',
   ], '');
 
   assert.deepEqual(consumed.stdout.trim().split(/\r?\n/u), expectedValues);
