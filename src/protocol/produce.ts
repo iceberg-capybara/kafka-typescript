@@ -486,7 +486,9 @@ export function encodeProduceResponse(
       }
       if (apiVersion >= 10 && partition.currentLeader !== undefined) {
         tags.set(0, new KafkaEncoder().writeInt32(partition.currentLeader.leaderId)
-          .writeInt32(partition.currentLeader.leaderEpoch).toUint8Array());
+          .writeInt32(partition.currentLeader.leaderEpoch)
+          .writeTaggedFields()
+          .toUint8Array());
       }
       if (isFlexible(apiVersion)) {
         partitionOutput.writeTaggedFields(tags);
@@ -554,6 +556,7 @@ export function decodeProduceResponse(apiVersion: number, body: Uint8Array): Kaf
             leaderId: leaderDecoder.readInt32(),
             leaderEpoch: leaderDecoder.readInt32(),
           };
+          leaderDecoder.readTaggedFields();
           leaderDecoder.expectEnd('Produce current leader tag');
         }
       }

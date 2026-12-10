@@ -18,9 +18,18 @@ import org.apache.kafka.common.message.FindCoordinatorRequestData;
 import org.apache.kafka.common.message.FindCoordinatorResponseData;
 import org.apache.kafka.common.message.InitProducerIdRequestData;
 import org.apache.kafka.common.message.InitProducerIdResponseData;
+import org.apache.kafka.common.message.HeartbeatRequestData;
+import org.apache.kafka.common.message.HeartbeatResponseData;
 import org.apache.kafka.common.message.JoinGroupRequestData;
+import org.apache.kafka.common.message.JoinGroupResponseData;
+import org.apache.kafka.common.message.ListOffsetsRequestData;
+import org.apache.kafka.common.message.ListOffsetsResponseData;
 import org.apache.kafka.common.message.MetadataRequestData;
+import org.apache.kafka.common.message.MetadataResponseData;
 import org.apache.kafka.common.message.OffsetCommitRequestData;
+import org.apache.kafka.common.message.OffsetFetchRequestData;
+import org.apache.kafka.common.message.OffsetFetchResponseData;
+import org.apache.kafka.common.message.ProduceResponseData;
 import org.apache.kafka.common.message.ProduceRequestData;
 import org.apache.kafka.common.message.SaslAuthenticateRequestData;
 import org.apache.kafka.common.message.SaslAuthenticateResponseData;
@@ -369,5 +378,135 @@ public final class Kafka44WireVectors {
                         .setErrorCode((short) 0)
                         .setErrorMessage(null)
                 )));
+
+        ListOffsetsRequestData listOffsetsRequest = new ListOffsetsRequestData()
+            .setReplicaId(-1)
+            .setIsolationLevel((byte) 1)
+            .setTopics(List.of(new ListOffsetsRequestData.ListOffsetsTopic()
+                .setName("orders")
+                .setPartitions(List.of(new ListOffsetsRequestData.ListOffsetsPartition()
+                    .setPartitionIndex(2)
+                    .setCurrentLeaderEpoch(8)
+                    .setTimestamp(-1)))))
+            .setTimeoutMs(5_000);
+        print("list-offsets-v11", (short) 11, listOffsetsRequest);
+
+        ListOffsetsResponseData listOffsetsResponse = new ListOffsetsResponseData()
+            .setThrottleTimeMs(13)
+            .setTopics(List.of(new ListOffsetsResponseData.ListOffsetsTopicResponse()
+                .setName("orders")
+                .setPartitions(List.of(new ListOffsetsResponseData.ListOffsetsPartitionResponse()
+                    .setPartitionIndex(2)
+                    .setErrorCode((short) 0)
+                    .setTimestamp(-1)
+                    .setOffset(123)
+                    .setLeaderEpoch(8)))));
+        print("list-offsets-response-v11", (short) 11, listOffsetsResponse);
+
+        OffsetFetchRequestData offsetFetchRequest = new OffsetFetchRequestData()
+            .setGroups(List.of(new OffsetFetchRequestData.OffsetFetchRequestGroup()
+                .setGroupId("orders-consumers")
+                .setMemberId("member-1")
+                .setMemberEpoch(4)
+                .setTopics(List.of(new OffsetFetchRequestData.OffsetFetchRequestTopics()
+                    .setTopicId(topicId)
+                    .setPartitionIndexes(List.of(2, 4))))))
+            .setRequireStable(true);
+        print("offset-fetch-v10", (short) 10, offsetFetchRequest);
+
+        OffsetFetchResponseData offsetFetchResponse = new OffsetFetchResponseData()
+            .setThrottleTimeMs(17)
+            .setGroups(List.of(new OffsetFetchResponseData.OffsetFetchResponseGroup()
+                .setGroupId("orders-consumers")
+                .setErrorCode((short) 0)
+                .setTopics(List.of(new OffsetFetchResponseData.OffsetFetchResponseTopics()
+                    .setTopicId(topicId)
+                    .setPartitions(List.of(new OffsetFetchResponseData.OffsetFetchResponsePartitions()
+                        .setPartitionIndex(2)
+                        .setCommittedOffset(1_234)
+                        .setCommittedLeaderEpoch(8)
+                        .setMetadata("processed")
+                        .setErrorCode((short) 0)))))));
+        print("offset-fetch-response-v10", (short) 10, offsetFetchResponse);
+
+        MetadataResponseData metadataResponse = new MetadataResponseData()
+            .setThrottleTimeMs(19)
+            .setBrokers(new MetadataResponseData.MetadataResponseBrokerCollection(List.of(
+                new MetadataResponseData.MetadataResponseBroker()
+                    .setNodeId(1)
+                    .setHost("broker-1")
+                    .setPort(9092)
+                    .setRack("rack-a")
+            )))
+            .setClusterId("cluster-1")
+            .setControllerId(1)
+            .setTopics(new MetadataResponseData.MetadataResponseTopicCollection(List.of(
+                new MetadataResponseData.MetadataResponseTopic()
+                    .setErrorCode((short) 0)
+                    .setName("orders")
+                    .setTopicId(topicId)
+                    .setIsInternal(false)
+                    .setPartitions(List.of(new MetadataResponseData.MetadataResponsePartition()
+                        .setErrorCode((short) 0)
+                        .setPartitionIndex(2)
+                        .setLeaderId(1)
+                        .setLeaderEpoch(8)
+                        .setReplicaNodes(List.of(1, 2))
+                        .setIsrNodes(List.of(1))
+                        .setOfflineReplicas(List.of())))
+                    .setTopicAuthorizedOperations(Integer.MIN_VALUE)
+            )))
+            .setErrorCode((short) 0);
+        print("metadata-response-v13", (short) 13, metadataResponse);
+
+        ProduceResponseData produceResponse = new ProduceResponseData()
+            .setResponses(new ProduceResponseData.TopicProduceResponseCollection(List.of(
+                new ProduceResponseData.TopicProduceResponse()
+                    .setTopicId(topicId)
+                    .setPartitionResponses(List.of(new ProduceResponseData.PartitionProduceResponse()
+                        .setIndex(2)
+                        .setErrorCode((short) 0)
+                        .setBaseOffset(1_234)
+                        .setLogAppendTimeMs(987_654)
+                        .setLogStartOffset(90)
+                        .setRecordErrors(List.of())
+                        .setErrorMessage(null)
+                        .setCurrentLeader(new ProduceResponseData.LeaderIdAndEpoch()
+                            .setLeaderId(1)
+                            .setLeaderEpoch(8))))
+            )))
+            .setThrottleTimeMs(23)
+            .setNodeEndpoints(new ProduceResponseData.NodeEndpointCollection(List.of(
+                new ProduceResponseData.NodeEndpoint()
+                    .setNodeId(1)
+                    .setHost("broker-1")
+                    .setPort(9092)
+                    .setRack("rack-a")
+            )));
+        print("produce-response-v13", (short) 13, produceResponse);
+
+        JoinGroupResponseData joinGroupResponse = new JoinGroupResponseData()
+            .setThrottleTimeMs(29)
+            .setErrorCode((short) 0)
+            .setGenerationId(12)
+            .setProtocolType("consumer")
+            .setProtocolName("range")
+            .setLeader("member-1")
+            .setSkipAssignment(true)
+            .setMemberId("member-1")
+            .setMembers(List.of(new JoinGroupResponseData.JoinGroupResponseMember()
+                .setMemberId("member-1")
+                .setGroupInstanceId("instance-1")
+                .setMetadata(new byte[] { 1, 2, 3 })));
+        print("join-group-response-v9", (short) 9, joinGroupResponse);
+
+        print("heartbeat-v4", (short) 4,
+            new HeartbeatRequestData()
+                .setGroupId("orders-consumers")
+                .setGenerationId(12)
+                .setMemberId("member-1")
+                .setGroupInstanceId("instance-1"));
+        print("heartbeat-response-v4", (short) 4,
+            new HeartbeatResponseData().setThrottleTimeMs(31).setErrorCode((short) 0));
     }
 }

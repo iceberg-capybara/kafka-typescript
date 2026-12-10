@@ -3,10 +3,35 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { encodeFetchRequest } from '../../dist/protocol/fetch.js';
 import { encodeFetchResponse } from '../../dist/protocol/fetch.js';
-import { encodeMetadataRequest } from '../../dist/protocol/metadata.js';
-import { encodeJoinGroupRequest } from '../../dist/protocol/consumer.js';
+import { decodeMetadataResponse, encodeMetadataRequest } from '../../dist/protocol/metadata.js';
+import {
+  decodeHeartbeatRequest,
+  decodeHeartbeatResponse,
+  decodeJoinGroupRequest,
+  decodeJoinGroupResponse,
+  encodeHeartbeatRequest,
+  encodeHeartbeatResponse,
+  encodeJoinGroupRequest,
+  encodeJoinGroupResponse,
+} from '../../dist/protocol/consumer.js';
 import { encodeOffsetCommitRequest } from '../../dist/protocol/offset.js';
-import { encodeProduceRequest } from '../../dist/protocol/produce.js';
+import {
+  decodeOffsetFetchRequest,
+  decodeOffsetFetchResponse,
+  encodeOffsetFetchRequest,
+  encodeOffsetFetchResponse,
+} from '../../dist/protocol/offset.js';
+import {
+  decodeListOffsetsRequest,
+  decodeListOffsetsResponse,
+  encodeListOffsetsRequest,
+  encodeListOffsetsResponse,
+} from '../../dist/protocol/list-offsets.js';
+import {
+  decodeProduceResponse,
+  encodeProduceRequest,
+  encodeProduceResponse,
+} from '../../dist/protocol/produce.js';
 import { encodeDescribeTopicPartitionsResponse } from '../../dist/protocol/topic-partitions.js';
 import {
   decodeApiVersionsResponseBody,
@@ -22,6 +47,7 @@ import {
   decodeCreateTopicsRequest,
   encodeApiVersionsResponse,
   encodeCreateTopicsResponse,
+  encodeMetadataResponse,
 } from '../../dist/broker/protocol.js';
 import {
   decodeConsumerGroupHeartbeatRequest,
@@ -371,4 +397,178 @@ test('authentication, coordinator, and producer-ID codecs match Apache Kafka Jav
   assertReferenceBytes('find-coordinator-response-v6', encodeFindCoordinatorResponse(6, coordinatorResponse));
   assert.deepEqual(decodeFindCoordinatorResponse(6, referenceBytes('find-coordinator-response-v6')),
     coordinatorResponse);
+});
+
+test('group, offsets, metadata, and produce codecs match Kafka 4.4 Java bytes', () => {
+  const listOffsetsRequest = {
+    replicaId: -1,
+    isolationLevel: 1,
+    topics: [{
+      name: 'orders',
+      partitions: [{ partitionIndex: 2, currentLeaderEpoch: 8, timestamp: -1n }],
+    }],
+    timeoutMs: 5_000,
+  };
+  assertReferenceBytes('list-offsets-v11', encodeListOffsetsRequest(11, listOffsetsRequest));
+  assert.deepEqual(decodeListOffsetsRequest(11, referenceBytes('list-offsets-v11')), listOffsetsRequest);
+  const listOffsetsResponse = {
+    throttleTimeMs: 13,
+    topics: [{ name: 'orders', partitions: [{
+      partitionIndex: 2,
+      errorCode: 0,
+      timestamp: -1n,
+      offset: 123n,
+      leaderEpoch: 8,
+    }] }],
+  };
+  assertReferenceBytes('list-offsets-response-v11', encodeListOffsetsResponse(11, listOffsetsResponse));
+  assert.deepEqual(decodeListOffsetsResponse(11, referenceBytes('list-offsets-response-v11')),
+    listOffsetsResponse);
+
+  const offsetFetchRequest = {
+    groups: [{
+      groupId: 'orders-consumers',
+      memberId: 'member-1',
+      memberEpoch: 4,
+      topics: [{ name: null, topicId, partitions: [2, 4] }],
+    }],
+    requireStable: true,
+  };
+  assertReferenceBytes('offset-fetch-v10', encodeOffsetFetchRequest(10, offsetFetchRequest));
+  assert.deepEqual(decodeOffsetFetchRequest(10, referenceBytes('offset-fetch-v10')), offsetFetchRequest);
+  const offsetFetchGroup = {
+    groupId: 'orders-consumers',
+    topics: [{ name: null, topicId, partitions: [{
+      partitionIndex: 2,
+      committedOffset: 1_234n,
+      committedLeaderEpoch: 8,
+      metadata: 'processed',
+      errorCode: 0,
+    }] }],
+    errorCode: 0,
+  };
+  assertReferenceBytes('offset-fetch-response-v10', encodeOffsetFetchResponse(
+    10,
+    offsetFetchGroup.topics,
+    0,
+    17,
+    [offsetFetchGroup],
+  ));
+  assert.deepEqual(decodeOffsetFetchResponse(10, referenceBytes('offset-fetch-response-v10')), {
+    throttleTimeMs: 17,
+    errorCode: 0,
+    topics: offsetFetchGroup.topics,
+    groups: [offsetFetchGroup],
+  });
+
+  const metadataBrokers = [{ nodeId: 1, host: 'broker-1', port: 9092, rack: 'rack-a' }];
+  const metadataTopics = [{
+    errorCode: 0,
+    name: 'orders',
+    topicId,
+    isInternal: false,
+    topicAuthorizedOperations: -0x8000_0000,
+    partitions: [{
+      errorCode: 0,
+      partition: 2,
+      leaderId: 1,
+      leaderEpoch: 8,
+      replicas: [1, 2],
+      isr: [1],
+    }],
+  }];
+  assertReferenceBytes('metadata-response-v13', encodeMetadataResponse(
+    13,
+    metadataBrokers,
+    metadataTopics,
+    1,
+    'cluster-1',
+    -0x8000_0000,
+    19,
+  ));
+  assert.deepEqual(decodeMetadataResponse(13, referenceBytes('metadata-response-v13')), {
+    brokers: metadataBrokers,
+    topics: [{
+      errorCode: 0,
+      name: 'orders',
+      topicId,
+      isInternal: false,
+      topicAuthorizedOperations: -0x8000_0000,
+      partitions: [{
+        errorCode: 0,
+        partitionIndex: 2,
+        leaderId: 1,
+        leaderEpoch: 8,
+        replicas: [1, 2],
+        inSyncReplicas: [1],
+        offlineReplicas: [],
+      }],
+    }],
+    clusterId: 'cluster-1',
+    controllerId: 1,
+    throttleTimeMs: 19,
+    errorCode: 0,
+  });
+
+  const produceResponse = {
+    topics: [{
+      name: null,
+      topicId,
+      partitions: [{
+        partitionIndex: 2,
+        errorCode: 0,
+        baseOffset: 1_234n,
+        logAppendTimeMs: 987_654n,
+        logStartOffset: 90n,
+        recordErrors: [],
+        errorMessage: null,
+        currentLeader: { leaderId: 1, leaderEpoch: 8 },
+      }],
+    }],
+    throttleTimeMs: 23,
+    nodeEndpoints: [{ nodeId: 1, host: 'broker-1', port: 9092, rack: 'rack-a' }],
+  };
+  assertReferenceBytes('produce-response-v13', encodeProduceResponse(13, produceResponse));
+  assert.deepEqual(decodeProduceResponse(13, referenceBytes('produce-response-v13')), produceResponse);
+
+  const joinGroupRequest = {
+    groupId: 'orders-consumers',
+    sessionTimeoutMs: 45_000,
+    rebalanceTimeoutMs: 90_000,
+    memberId: 'member-1',
+    groupInstanceId: 'instance-1',
+    protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: Buffer.from([1, 2, 3, 4]) }],
+    reason: 'member joined',
+  };
+  assert.deepEqual(decodeJoinGroupRequest(9, referenceBytes('join-group-v9')), joinGroupRequest);
+  const joinGroupResponse = {
+    throttleTimeMs: 29,
+    errorCode: 0,
+    generationId: 12,
+    protocolType: 'consumer',
+    protocolName: 'range',
+    leader: 'member-1',
+    skipAssignment: true,
+    memberId: 'member-1',
+    members: [{
+      memberId: 'member-1',
+      groupInstanceId: 'instance-1',
+      metadata: Buffer.from([1, 2, 3]),
+    }],
+  };
+  assertReferenceBytes('join-group-response-v9', encodeJoinGroupResponse(9, joinGroupResponse));
+  assert.deepEqual(decodeJoinGroupResponse(9, referenceBytes('join-group-response-v9')), joinGroupResponse);
+
+  const heartbeatRequest = {
+    groupId: 'orders-consumers',
+    generationId: 12,
+    memberId: 'member-1',
+    groupInstanceId: 'instance-1',
+  };
+  assertReferenceBytes('heartbeat-v4', encodeHeartbeatRequest(4, heartbeatRequest));
+  assert.deepEqual(decodeHeartbeatRequest(4, referenceBytes('heartbeat-v4')), heartbeatRequest);
+  const heartbeatResponse = { throttleTimeMs: 31, errorCode: 0 };
+  assertReferenceBytes('heartbeat-response-v4', encodeHeartbeatResponse(4, heartbeatResponse));
+  assert.deepEqual(decodeHeartbeatResponse(4, referenceBytes('heartbeat-response-v4')), heartbeatResponse);
 });

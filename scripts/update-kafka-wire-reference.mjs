@@ -63,6 +63,15 @@ try {
     'init-producer-id-response-v6',
     'find-coordinator-v6',
     'find-coordinator-response-v6',
+    'list-offsets-v11',
+    'list-offsets-response-v11',
+    'offset-fetch-v10',
+    'offset-fetch-response-v10',
+    'metadata-response-v13',
+    'produce-response-v13',
+    'join-group-response-v9',
+    'heartbeat-v4',
+    'heartbeat-response-v4',
   ];
   if (expectedVectors.some((name) => !/^(?:[0-9a-f]{2})+$/u.test(vectors[name] ?? ''))) {
     throw new Error('Kafka wire-vector generator omitted a reference vector');
