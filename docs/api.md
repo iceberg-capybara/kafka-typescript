@@ -97,7 +97,81 @@ limit.
 Administrative operations are grouped by area. For example, create a topic
 with `kafka.admin.topics.createTopics(options)` and inspect a group with
 `kafka.admin.groups.describeGroups(options)`. `KafkaAdminClient` is available
-as a type when an application accepts the admin surface separately.
+as a type when an application accepts the admin surface separately. The
+signatures below describe its read-only namespaces; option and response types
+come from the client and protocol entry points.
+
+```ts
+type KafkaAdminClient = Readonly<{
+  topics: Readonly<{
+    describeTopicPartitions(request?: KafkaDescribeTopicPartitionsRequest): Promise<KafkaDescribeTopicPartitionsResponse>;
+    describeProducers(request: KafkaDescribeProducersRequest): Promise<KafkaDescribeProducersResponse>;
+    describeLogDirs(request?: KafkaDescribeLogDirsOptions): Promise<readonly KafkaDescribeLogDirsBrokerResponse[]>;
+    alterReplicaLogDirs(request: KafkaAlterReplicaLogDirsOptions): Promise<readonly KafkaAlterReplicaLogDirsBrokerResponse[]>;
+    electLeaders(request?: KafkaElectLeadersOptions): Promise<KafkaElectLeadersResponse>;
+    alterPartitionReassignments(request: KafkaAlterPartitionReassignmentsOptions): Promise<KafkaAlterPartitionReassignmentsResponse>;
+    listPartitionReassignments(request?: KafkaListPartitionReassignmentsOptions): Promise<KafkaListPartitionReassignmentsResponse>;
+    deleteRecords(options: KafkaDeleteRecordsOptions): Promise<readonly KafkaDeleteRecordsResult[]>;
+    createTopics(options: KafkaCreateTopicsOptions): Promise<KafkaCreateTopicsResponse>;
+    createPartitions(options: KafkaCreatePartitionsOptions): Promise<KafkaCreatePartitionsResponse>;
+    deleteTopics(options: KafkaDeleteTopicsOptions): Promise<KafkaDeleteTopicsResponse>;
+  }>;
+  transactions: Readonly<{
+    describeTransactions(request: KafkaDescribeTransactionsOptions): Promise<KafkaDescribeTransactionsResponse>;
+    listTransactions(request?: KafkaListTransactionsOptions): Promise<KafkaListTransactionsResponse>;
+  }>;
+  cluster: Readonly<{
+    describeMetadataQuorum(): Promise<KafkaDescribeQuorumResponse>;
+    addRaftVoter(request: KafkaAddRaftVoterRequest): Promise<import('kafka-typescript/protocol').KafkaRaftVoterResponse>;
+    removeRaftVoter(request: KafkaRemoveRaftVoterRequest): Promise<import('kafka-typescript/protocol').KafkaRaftVoterResponse>;
+    unregisterBroker(brokerId: number): Promise<void>;
+    registerController(request: KafkaControllerRegistrationRequest): Promise<void>;
+    unregisterController(controllerId: number): Promise<void>;
+    describeCluster(request?: KafkaDescribeClusterRequest): Promise<KafkaDescribeClusterResponse>;
+    updateFeatures(options: KafkaUpdateFeaturesOptions): Promise<KafkaUpdateFeaturesResponse>;
+  }>;
+  security: Readonly<{
+    describeAcls(filter: KafkaAclFilter): Promise<KafkaDescribeAclsResponse>;
+    createAcls(options: KafkaCreateAclsOptions): Promise<KafkaCreateAclsResponse>;
+    deleteAcls(options: KafkaDeleteAclsOptions): Promise<KafkaDeleteAclsResponse>;
+    describeUserScramCredentials(users?: readonly string[]): Promise<KafkaDescribeUserScramCredentialsResponse>;
+    alterUserScramCredentials(options: KafkaAlterUserScramCredentialsOptions): Promise<KafkaAlterUserScramCredentialsResponse>;
+    createDelegationToken(request: KafkaCreateDelegationTokenRequest): Promise<KafkaCreateDelegationTokenResponse>;
+    renewDelegationToken(request: KafkaRenewDelegationTokenRequest): Promise<KafkaRenewDelegationTokenResponse>;
+    expireDelegationToken(request: KafkaExpireDelegationTokenRequest): Promise<KafkaExpireDelegationTokenResponse>;
+    describeDelegationTokens(request?: KafkaDescribeDelegationTokenRequest): Promise<KafkaDescribeDelegationTokenResponse>;
+  }>;
+  quotas: Readonly<{
+    describeClientQuotas(request: KafkaDescribeClientQuotasRequest): Promise<KafkaDescribeClientQuotasResponse>;
+    alterClientQuotas(request: KafkaAlterClientQuotasRequest): Promise<KafkaAlterClientQuotasResponse>;
+  }>;
+  groups: Readonly<{
+    listGroups(options?: KafkaListGroupsOptions): Promise<readonly KafkaListedGroup[]>;
+    consumerGroupHeartbeat(request: KafkaConsumerGroupHeartbeatRequest): Promise<KafkaConsumerGroupHeartbeatResponse>;
+    shareGroupHeartbeat(request: KafkaShareGroupHeartbeatRequest): Promise<KafkaShareGroupHeartbeatResponse>;
+    streamsGroupHeartbeat(request: KafkaStreamsGroupHeartbeatRequest): Promise<KafkaStreamsGroupHeartbeatResponse>;
+    streamsGroupTopologyDescriptionUpdate(request: KafkaStreamsGroupTopologyDescriptionUpdateRequest): Promise<KafkaStreamsGroupTopologyDescriptionUpdateResponse>;
+    describeShareGroups(options: KafkaShareGroupDescribeRequest): Promise<readonly KafkaDescribedShareGroup[]>;
+    alterShareGroupOffsets(request: KafkaAlterShareGroupOffsetsRequest): Promise<KafkaAlterShareGroupOffsetsResponse>;
+    deleteShareGroupOffsets(request: KafkaDeleteShareGroupOffsetsRequest): Promise<KafkaDeleteShareGroupOffsetsResponse>;
+    describeGroups(options: KafkaDescribeGroupsOptions): Promise<readonly KafkaDescribedGroup[]>;
+    describeConsumerGroups(options: KafkaDescribeConsumerGroupsOptions): Promise<readonly KafkaDescribedConsumerGroup[]>;
+    describeStreamsGroups(options: KafkaDescribeStreamsGroupsOptions): Promise<readonly KafkaStreamsGroupDescribedGroup[]>;
+    deleteGroups(options: KafkaDeleteGroupsOptions): Promise<readonly KafkaDeletedGroup[]>;
+    deleteOffsets(options: KafkaDeleteOffsetsOptions): Promise<KafkaOffsetDeleteResponse>;
+  }>;
+  configs: Readonly<{
+    listConfigResources(request?: KafkaListConfigResourcesRequest): Promise<KafkaListConfigResourcesResponse>;
+    describeConfigs(options: KafkaDescribeConfigsOptions): Promise<KafkaDescribeConfigsResponse>;
+    incrementalAlterConfigs(options: KafkaIncrementalAlterConfigsOptions): Promise<KafkaIncrementalAlterConfigsResponse>;
+    alterConfigs(options: KafkaAlterConfigsOptions): Promise<KafkaAlterConfigsResponse>;
+  }>;
+  telemetry: Readonly<{
+    getSubscriptions(request: KafkaGetTelemetrySubscriptionsRequest): Promise<KafkaGetTelemetrySubscriptionsResponse>;
+    push(request: KafkaPushTelemetryRequest): Promise<KafkaPushTelemetryResponse>;
+  }>;
+}>;
+```
 
 See the [client guide](client.md) for producer, consumer, transaction, topic,
 group, and cluster administration examples.
