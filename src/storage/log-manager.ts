@@ -36,6 +36,15 @@ import { encodeRecordBatch } from '../protocol/produce.js';
 import { encodeKafkaLeaderChangeControlRecord } from '../raft/control-record.js';
 import { KafkaAppendSyncCoordinator } from './append-sync-coordinator.js';
 import {
+  loadKafkaDirectoryState,
+  logDirectoryPathSuffix,
+  partitionDirectoryStateKey,
+  saveKafkaDirectoryState,
+  type KafkaLocalDirectoryAssignment,
+  type KafkaPendingDirectoryMove,
+} from './directory-state.js';
+import { syncDirectory } from './filesystem.js';
+import {
   compactCommittedHistory,
   KafkaTopicPartitionMetadataHistory,
 } from './metadata-history.js';
@@ -79,28 +88,6 @@ interface PersistedMetadata {
   readonly version: 2;
   readonly clusterId: string;
   readonly topics: readonly PersistedTopic[];
-}
-
-interface KafkaLocalDirectoryAssignment {
-  readonly topicId: string;
-  readonly partition: number;
-  readonly directoryId: string;
-  readonly pathSuffix: string;
-}
-
-interface KafkaPendingDirectoryMove {
-  readonly topicId: string;
-  readonly topic: string;
-  readonly partition: number;
-  readonly sourceDirectoryId: string;
-  readonly destinationDirectoryId: string;
-  readonly pathSuffix: string;
-}
-
-interface PersistedDirectoryState {
-  readonly version: 1;
-  readonly assignments: readonly KafkaLocalDirectoryAssignment[];
-  readonly moves: readonly KafkaPendingDirectoryMove[];
 }
 
 interface KafkaDirectoryMoveWorker {
@@ -2923,90 +2910,26 @@ export class KafkaLogManager {
   }
 
   private async loadDirectoryState(): Promise<void> {
-    const statePath = this.directoryStatePath();
-    let contents: string;
-    try {
-      contents = await readFile(statePath, 'utf8');
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
-        return;
-      }
-      throw new KafkaProtocolError(`Kafka log directory state at ${statePath} could not be read`, { cause });
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(contents) as unknown;
-    } catch (cause) {
-      throw new KafkaProtocolError(`Kafka log directory state at ${statePath} is invalid JSON`, { cause });
-    }
-    if (!isObjectRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.assignments) ||
-      !Array.isArray(parsed.moves) || parsed.assignments.length > 1_000_000 || parsed.moves.length > 100_000) {
-      throw new KafkaProtocolError(`Kafka log directory state at ${statePath} has an invalid format`);
-    }
-    const configuredIds = new Set(this.storageDirectories.map((directory) => directory.directoryId));
-    for (const value of parsed.assignments) {
-      if (!isObjectRecord(value) || typeof value.topicId !== 'string' || value.topicId.length === 0 ||
-        !isPartitionNumber(value.partition) || typeof value.directoryId !== 'string' ||
-        !configuredIds.has(value.directoryId) || (value.pathSuffix !== '' &&
-          value.pathSuffix !== logDirectoryPathSuffix(value.directoryId))) {
-        throw new KafkaProtocolError(`Kafka log directory assignment in ${statePath} is invalid`);
-      }
-      const assignment = value as unknown as KafkaLocalDirectoryAssignment;
+    const state = await loadKafkaDirectoryState(
+      this.directoryStatePath(),
+      new Set(this.storageDirectories.map((directory) => directory.directoryId)),
+    );
+    for (const assignment of state.assignments) {
       const key = partitionDirectoryStateKey(assignment.topicId, assignment.partition);
-      if (this.localDirectoryAssignments.has(key)) {
-        throw new KafkaProtocolError(`Kafka log directory state repeats ${assignment.topicId}-${assignment.partition}`);
-      }
       this.localDirectoryAssignments.set(key, assignment);
     }
-    for (const value of parsed.moves) {
-      if (!isObjectRecord(value) || typeof value.topicId !== 'string' || value.topicId.length === 0 ||
-        typeof value.topic !== 'string' || value.topic.length === 0 || !isPartitionNumber(value.partition) ||
-        typeof value.sourceDirectoryId !== 'string' || !configuredIds.has(value.sourceDirectoryId) ||
-        typeof value.destinationDirectoryId !== 'string' || !configuredIds.has(value.destinationDirectoryId) ||
-        value.sourceDirectoryId === value.destinationDirectoryId ||
-        value.pathSuffix !== logDirectoryPathSuffix(value.destinationDirectoryId)) {
-        throw new KafkaProtocolError(`Kafka log directory move in ${statePath} is invalid`);
-      }
-      const move = value as unknown as KafkaPendingDirectoryMove;
+    for (const move of state.moves) {
       const key = partitionDirectoryStateKey(move.topicId, move.partition);
-      if (this.pendingDirectoryMoves.has(key)) {
-        throw new KafkaProtocolError(`Kafka log directory state repeats move ${move.topicId}-${move.partition}`);
-      }
       this.pendingDirectoryMoves.set(key, move);
     }
   }
 
   private persistDirectoryState(): Promise<void> {
-    const operation = this.directoryStateTail.then(async () => {
-      const state: PersistedDirectoryState = {
-        version: 1,
-        assignments: [...this.localDirectoryAssignments.values()]
-          .sort((left, right) => partitionDirectoryStateKey(left.topicId, left.partition)
-            .localeCompare(partitionDirectoryStateKey(right.topicId, right.partition))),
-        moves: [...this.pendingDirectoryMoves.values()]
-          .sort((left, right) => partitionDirectoryStateKey(left.topicId, left.partition)
-            .localeCompare(partitionDirectoryStateKey(right.topicId, right.partition))),
-      };
-      const statePath = this.directoryStatePath();
-      const temporaryPath = `${statePath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
-      const file = await open(temporaryPath, 'wx');
-      try {
-        await file.writeFile(JSON.stringify(state) + '\n', 'utf8');
-        await file.sync();
-      } catch (cause) {
-        await file.close().catch(() => undefined);
-        await unlink(temporaryPath).catch(() => undefined);
-        throw new KafkaProtocolError('Kafka log directory state could not be written', { cause });
-      }
-      await file.close();
-      try {
-        await rename(temporaryPath, statePath);
-        await syncDirectory(this.options.logDirectory);
-      } catch (cause) {
-        await unlink(temporaryPath).catch(() => undefined);
-        throw new KafkaProtocolError('Kafka log directory state could not be committed', { cause });
-      }
-    });
+    const operation = this.directoryStateTail.then(() => saveKafkaDirectoryState(
+      this.directoryStatePath(),
+      [...this.localDirectoryAssignments.values()],
+      [...this.pendingDirectoryMoves.values()],
+    ));
     this.directoryStateTail = operation.then(() => undefined, () => undefined);
     return operation;
   }
@@ -4215,22 +4138,6 @@ function topicCleanupPolicies(value: string): ReadonlySet<'delete' | 'compact'> 
   ));
 }
 
-function partitionDirectoryStateKey(topicId: string, partition: number): string {
-  return `${topicId}\u0000${partition}`;
-}
-
-function logDirectoryPathSuffix(directoryId: string): string {
-  return `.dir-${directoryId}`;
-}
-
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isPartitionNumber(value: unknown): value is number {
-  return Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= 0x7fff_ffff;
-}
-
 async function hasLogFiles(path: string): Promise<boolean> {
   let entries: string[];
   try {
@@ -4262,15 +4169,6 @@ async function removeLogFiles(path: string): Promise<void> {
     }
   }
   await syncDirectory(dirname(path));
-}
-
-async function syncDirectory(path: string): Promise<void> {
-  const directory = await open(path, 'r');
-  try {
-    await directory.sync();
-  } finally {
-    await directory.close();
-  }
 }
 
 function delay(timeoutMs: number, signal?: AbortSignal): Promise<void> {
