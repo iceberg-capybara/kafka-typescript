@@ -1,11 +1,7 @@
 import {
   coordinatorNotAvailable,
-  groupDeletionFailed,
-  groupIdNotFound,
   inconsistentGroupProtocol,
   invalidGroupId,
-  invalidRequest,
-  nonEmptyGroup,
   requestTimedOut,
 } from '../protocol/error-codes.js';
 import { KafkaShareGroupCoordinator } from './share-group-coordinator.js';
@@ -13,7 +9,7 @@ import type { KafkaShareGroupStateDeletion, KafkaShareGroupStateDeletionResult, 
 export type { KafkaShareGroupStateDeletion, KafkaShareGroupStateDeletionResult, KafkaShareGroupStateInitialization, KafkaShareGroupStateInitializationResult } from './share-group-coordinator.js';
 import { KafkaClassicGroupCoordinator } from './classic-group-coordinator.js';
 import { KafkaConsumerGroupCoordinator } from './consumer-group-coordinator.js';
-import { KafkaOffsetCoordinator, encodeOffsetCommitKey, offsetKeyIdentity, offsetsTopic } from './offset-coordinator.js';
+import { KafkaOffsetCoordinator, offsetsTopic } from './offset-coordinator.js';
 import type { KafkaOffsetCommitTopicRequest, KafkaOffsetFetchTopicRequest, OffsetCommitResponseTopic, OffsetValue, PendingOffsetKey } from './offset-coordinator.js';
 export type { KafkaOffsetCommitPartitionRequest, KafkaOffsetCommitTopicRequest, KafkaOffsetFetchTopicRequest } from './offset-coordinator.js';
 import type { ConsumerGroup, GroupMember, JoinGroupResponse, JoinWaiter, SyncGroupResponse, SyncWaiter } from './classic-group-coordinator.js';
@@ -22,6 +18,8 @@ import {
 } from './consumer-group-assignor.js';
 import { KafkaProduceError, KafkaProtocolError } from '../errors.js';
 import { KafkaStreamsGroupCoordinator } from './streams-group-coordinator.js';
+import { KafkaGroupDeletionCoordinator } from './group-deletion-coordinator.js';
+import { KafkaGroupAdminCoordinator } from './group-admin-coordinator.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
 import {
   type KafkaJoinGroupRequest,
@@ -49,7 +47,6 @@ import {
 import type {
   KafkaConsumerGroupHeartbeatRequest,
   KafkaConsumerGroupHeartbeatResponse,
-  KafkaConsumerGroupTopicPartitions,
 } from '../protocol/consumer-group.js';
 import {
   decodeShareGroupRecordKey,
@@ -62,7 +59,6 @@ import {
 } from '../protocol/share-group-record.js';
 import {
   decodeStreamsGroupRecordKey,
-  encodeStreamsGroupRecordKey,
   type KafkaStreamsGroupRecordKey,
 } from '../protocol/streams-group-record.js';
 import type {
@@ -85,7 +81,6 @@ import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaTransactionManager } from '../storage/transaction-manager.js';
 import type {
   KafkaDescribedConsumerGroup,
-  KafkaDescribedConsumerGroupAssignment,
 } from '../protocol/consumer-group-admin.js';
 import type {
   KafkaDeletedGroup,
@@ -103,10 +98,6 @@ import type {
   KafkaDeleteShareGroupOffsetsResponse,
 } from '../protocol/share-offsets.js';
 
-import {
-  cloneStreamsGroupState,
-  streamsGroupMetadataWrite,
-} from './streams-group-state.js';
 import type {
   StreamsGroupMemberState,
   StreamsGroupRecordWrite,
@@ -129,11 +120,8 @@ import type {
 
 import {
   emptyConsumerGroupCurrentAssignment,
-  flattenConsumerGroupPartitions,
-  groupConsumerGroupPartitions,
   newConsumerGroupMemberState,
   newConsumerGroupState,
-  protocolConsumerGroupPartitions,
 } from './consumer-group-state.js';
 import type {
   ConsumerGroupMemberState,
@@ -143,8 +131,6 @@ import type {
 
 const defaultOffsetsTopicPartitions = 50;
 const defaultOffsetRetentionMs = 7 * 24 * 60 * 60 * 1000;
-const storedDescriptionTopologyEpochNone = -1;
-const storedDescriptionTopologyEpochUncertain = -2;
 const memberExpirationRetryBaseMs = 1_000;
 const memberExpirationRetryMaxMs = 30_000;
 
@@ -265,6 +251,8 @@ export class KafkaGroupCoordinator {
   private readonly consumerGroupCoordinator: KafkaConsumerGroupCoordinator;
   private readonly shareGroupCoordinator: KafkaShareGroupCoordinator;
   private readonly offsetCoordinator: KafkaOffsetCoordinator;
+  private readonly groupDeletionCoordinator: KafkaGroupDeletionCoordinator;
+  private readonly groupAdminCoordinator: KafkaGroupAdminCoordinator;
   private readonly memberIdSequence = { value: 0 };
   private closed = false;
 
@@ -430,6 +418,43 @@ export class KafkaGroupCoordinator {
         cause instanceof KafkaStreamsTopologyDescriptionPermanentFailure,
     });
     this.streamsTopologyDescriptionBackoffs = this.streamsGroupCoordinator.streamsTopologyDescriptionBackoffs;
+    this.groupDeletionCoordinator = new KafkaGroupDeletionCoordinator({
+      groups: this.groups,
+      consumerGroups: this.consumerGroups,
+      shareGroups: this.shareGroups,
+      streamsGroups: this.streamsGroups,
+      offsets: this.offsets,
+      pendingGroupDeletions: this.pendingGroupDeletions,
+      logManager: this.logManager,
+      offsetsPartitions: () => this.offsetsPartitions,
+      streamsGroupTopologyDescriptionPlugin: this.streamsGroupTopologyDescriptionPlugin,
+      acquireStreamsTopologyDescriptionOperation: (groupId) =>
+        this.streamsGroupCoordinator.acquireStreamsTopologyDescriptionOperation(groupId),
+      clearTopologyDescriptionBackoff: (groupId) =>
+        this.streamsGroupCoordinator.clearTopologyDescriptionBackoff(groupId),
+      partitionFor: (groupId) => this.partitionFor(groupId),
+      isCoordinatorAvailable: (groupId) => this.isCoordinatorAvailable(groupId),
+      withOffsetPartitionMutation: (partition, operation) => this.withOffsetPartitionMutation(partition, operation),
+      refreshOffsetLogPartition: (partition) => this.refreshOffsetLogPartition(partition),
+      appendOffsetLogBatch: (partition, offsetLog, batch) =>
+        this.appendOffsetLogBatch(partition, offsetLog, batch),
+      appendStreamsGroupRecords: (partition, writes) => this.appendStreamsGroupRecords(partition, writes),
+      hasCommittedOffsets: (groupId) => this.hasCommittedOffsets(groupId),
+      hasPendingTransactionalOffsets: (groupId) => this.hasPendingTransactionalOffsets(groupId),
+      pendingOffsetKeysForGroup: (groupId) => this.pendingOffsetKeysForGroup(groupId),
+      removeGroup: (group) => this.removeGroup(group, false),
+    });
+    this.groupAdminCoordinator = new KafkaGroupAdminCoordinator({
+      groups: this.groups,
+      consumerGroups: this.consumerGroups,
+      shareGroups: this.shareGroups,
+      offsets: this.offsets,
+      consumerAssignors: this.consumerAssignors,
+      logManager: this.logManager,
+      hasCommittedOffsets: (groupId) => this.hasCommittedOffsets(groupId),
+      hasPendingTransactionalOffsets: (groupId) => this.hasPendingTransactionalOffsets(groupId),
+      pendingOffsetGroupIds: () => this.pendingOffsetGroupIds(),
+    });
   }
 
   static async open(
@@ -1028,226 +1053,21 @@ export class KafkaGroupCoordinator {
   private async expireConsumerGroupMember(groupId: string, memberId: string, heartbeatAt: number): Promise<void> { return this.consumerGroupCoordinator.expireConsumerGroupMember(groupId, memberId, heartbeatAt); }
 
   listGroups(statesFilter: readonly string[], typesFilter: readonly string[]): readonly KafkaListedGroup[] {
-    const stateFilter = new Set(statesFilter.map((state) => state.trim().toLowerCase()));
-    const typeFilter = new Set(typesFilter.map((type) => type.trim().toLowerCase()));
-    const groupIds = new Set(this.groups.keys());
-    for (const groupId of this.consumerGroups.keys()) {
-      groupIds.add(groupId);
-    }
-    for (const groupId of this.shareGroups.keys()) {
-      groupIds.add(groupId);
-    }
-    for (const groupId of this.offsets.keys()) {
-      if (this.hasCommittedOffsets(groupId) || this.hasPendingTransactionalOffsets(groupId)) {
-        groupIds.add(groupId);
-      }
-    }
-    for (const groupId of this.pendingOffsetGroupIds()) {
-      groupIds.add(groupId);
-    }
-    const listed: KafkaListedGroup[] = [];
-    for (const groupId of groupIds) {
-      const consumerGroup = this.consumerGroups.get(groupId);
-      if (consumerGroup) {
-        const state = describeConsumerGroupState(consumerGroup);
-        if ((stateFilter.size > 0 && !stateFilter.has(state.toLowerCase())) ||
-          (typeFilter.size > 0 && !typeFilter.has('consumer'))) {
-          continue;
-        }
-        listed.push({ groupId, protocolType: 'consumer', state, type: 'consumer' });
-        continue;
-      }
-      const shareGroup = this.shareGroups.get(groupId);
-      if (shareGroup) {
-        const state = shareGroup.members.size === 0 ? 'Empty' : 'Stable';
-        if ((stateFilter.size > 0 && !stateFilter.has(state.toLowerCase())) ||
-          (typeFilter.size > 0 && !typeFilter.has('share'))) {
-          continue;
-        }
-        listed.push({ groupId, protocolType: 'share', state, type: 'share' });
-        continue;
-      }
-      const group = this.groups.get(groupId);
-      const state = group ? describeGroupState(group.state) : 'Empty';
-      if ((stateFilter.size > 0 && !stateFilter.has(state.toLowerCase())) ||
-        (typeFilter.size > 0 && !typeFilter.has('classic'))) {
-        continue;
-      }
-      listed.push({ groupId, protocolType: group?.protocolType ?? '', state, type: 'classic' });
-    }
-    return listed.sort((left, right) => compareKafkaStrings(left.groupId, right.groupId));
+    return this.groupAdminCoordinator.listGroups(statesFilter, typesFilter);
   }
 
   describeGroups(groupIds: readonly string[], apiVersion: number): readonly KafkaDescribedGroup[] {
-    return groupIds.map((groupId) => {
-      const group = this.groups.get(groupId);
-      const hasOffsets = !group && (this.hasCommittedOffsets(groupId) || this.hasPendingTransactionalOffsets(groupId));
-      if (!group && !hasOffsets) {
-        return {
-          errorCode: apiVersion >= 6 ? groupIdNotFound : 0,
-          ...(apiVersion >= 6 ? { errorMessage: null } : {}),
-          groupId,
-          groupState: '',
-          protocolType: '',
-          protocolData: '',
-          members: [],
-          authorizedOperations: -0x8000_0000,
-        };
-      }
-      const isStable = group?.state === 'stable';
-      return {
-        errorCode: 0,
-        ...(apiVersion >= 6 ? { errorMessage: null } : {}),
-        groupId,
-        groupState: group ? describeGroupState(group.state) : 'Empty',
-        protocolType: group?.protocolType ?? '',
-        protocolData: isStable ? group.protocolName : '',
-        members: group
-          ? [...group.members.values()].map((member) => ({
-            memberId: member.memberId,
-            clientId: member.clientId,
-            clientHost: member.clientHost,
-            memberMetadata: isStable
-              ? member.protocols.get(group.protocolName) ?? new Uint8Array()
-              : new Uint8Array(),
-            memberAssignment: isStable ? member.assignment : new Uint8Array(),
-          }))
-          : [],
-        authorizedOperations: -0x8000_0000,
-      };
-    });
+    return this.groupAdminCoordinator.describeGroups(groupIds, apiVersion);
   }
 
   describeConsumerGroups(groupIds: readonly string[]): readonly KafkaDescribedConsumerGroup[] {
-    return groupIds.map((groupId) => {
-      const group = this.consumerGroups.get(groupId);
-      if (groupId.length === 0 || !group) {
-        return {
-          errorCode: groupId.length === 0 ? invalidGroupId : groupIdNotFound,
-          errorMessage: null,
-          groupId,
-          groupState: '',
-          groupEpoch: 0,
-          assignmentEpoch: 0,
-          assignorName: '',
-          members: [],
-          authorizedOperations: -0x8000_0000,
-        };
-      }
-      const assignorName = [...group.members.values()]
-        .map((member) => member.metadata.serverAssignor)
-        .find((assignor): assignor is string => assignor !== null) ?? this.consumerAssignors[0] ?? '';
-      const describeAssignment = (
-        topicPartitions: readonly KafkaConsumerGroupTopicPartitions[],
-      ): KafkaDescribedConsumerGroupAssignment => ({
-        topicPartitions: topicPartitions.flatMap(({ topicId, partitions }) => {
-          const topicName = this.logManager.getTopicName(topicId);
-          return topicName === undefined ? [] : [{ topicId, topicName, partitions: [...partitions] }];
-        }),
-      });
-      const members = [...group.members.values()]
-        .sort((left, right) => compareKafkaStrings(left.metadata.memberId, right.metadata.memberId))
-        .map((member) => {
-          const currentAssignment = groupConsumerGroupPartitions([
-            ...flattenConsumerGroupPartitions(member.currentAssignment.assignedPartitions),
-            ...flattenConsumerGroupPartitions(member.currentAssignment.partitionsPendingRevocation),
-          ]);
-          return {
-            memberId: member.metadata.memberId,
-            instanceId: member.metadata.instanceId,
-            rackId: member.metadata.rackId,
-            memberEpoch: member.currentAssignment.memberEpoch,
-            clientId: member.metadata.clientId,
-            clientHost: member.metadata.clientHost,
-            subscribedTopicNames: [...member.metadata.subscribedTopicNames],
-            subscribedTopicRegex: member.metadata.subscribedTopicRegex,
-            assignment: describeAssignment(protocolConsumerGroupPartitions(currentAssignment)),
-            targetAssignment: describeAssignment(group.targetAssignments.get(member.metadata.memberId) ?? []),
-            memberType: member.metadata.classicMemberMetadata === null ? 1 : 0,
-          };
-        });
-      return {
-        errorCode: 0,
-        errorMessage: null,
-        groupId,
-        groupState: describeConsumerGroupState(group),
-        groupEpoch: group.groupEpoch,
-        assignmentEpoch: group.assignmentEpoch,
-        assignorName,
-        members,
-        authorizedOperations: -0x8000_0000,
-      };
-    });
+    return this.groupAdminCoordinator.describeConsumerGroups(groupIds);
   }
 
+
+
   async deleteGroups(groupIds: readonly string[]): Promise<readonly KafkaDeletedGroup[]> {
-    const uniqueGroupIds = [...new Set(groupIds)];
-    const groupLocks = new Map<string, { readonly previous: Promise<void>; readonly release: () => void }>();
-    const topologyDescriptionReleases: Array<() => void> = [];
-    for (const groupId of uniqueGroupIds) {
-      if (groupId.length === 0) {
-        continue;
-      }
-      const previous = this.pendingGroupDeletions.get(groupId) ?? Promise.resolve();
-      let release = (): void => undefined;
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      this.pendingGroupDeletions.set(groupId, previous.then(() => gate));
-      groupLocks.set(groupId, { previous, release });
-    }
-
-    try {
-      await Promise.all([...groupLocks.values()].map(({ previous }) => previous));
-      for (const groupId of [...uniqueGroupIds].sort(compareKafkaStrings)) {
-        topologyDescriptionReleases.push(
-          await this.streamsGroupCoordinator.acquireStreamsTopologyDescriptionOperation(groupId),
-        );
-      }
-      const groupsByPartition = new Map<number, string[]>();
-      const immediateResults = new Map<string, KafkaDeletedGroup>();
-      for (const groupId of uniqueGroupIds) {
-        const partition = this.offsetsPartitions.length === 0 ? -1 : this.partitionFor(groupId);
-        const partitionGroupIds = groupsByPartition.get(partition) ?? [];
-        partitionGroupIds.push(groupId);
-        groupsByPartition.set(partition, partitionGroupIds);
-      }
-
-      const partitionResults = await Promise.all([...groupsByPartition].map(([partition, partitionGroupIds]) =>
-        this.withOffsetPartitionMutation(partition, async () => {
-          try {
-            return await this.deleteGroupsFromPartition(partition, partitionGroupIds);
-          } catch (cause) {
-            const errorCode = cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
-            const errorMessage = cause instanceof Error ? cause.message : null;
-            return partitionGroupIds.map((groupId) => ({ groupId, errorCode, errorMessage }));
-          }
-        })));
-      for (const results of partitionResults) {
-        for (const result of results) {
-          immediateResults.set(result.groupId, result);
-        }
-      }
-      return uniqueGroupIds.map((groupId) => immediateResults.get(groupId) ?? {
-        groupId,
-        errorCode: coordinatorNotAvailable,
-      });
-    } finally {
-      for (const release of topologyDescriptionReleases.reverse()) {
-        release();
-      }
-      for (const [groupId, lock] of groupLocks) {
-        lock.release();
-        const pending = this.pendingGroupDeletions.get(groupId);
-        if (pending) {
-          void pending.then(() => {
-            if (this.pendingGroupDeletions.get(groupId) === pending) {
-              this.pendingGroupDeletions.delete(groupId);
-            }
-          });
-        }
-      }
-    }
+    return this.groupDeletionCoordinator.deleteGroups(groupIds);
   }
 
   async joinGroup(
@@ -1394,251 +1214,6 @@ export class KafkaGroupCoordinator {
     this.shareGroups.clear();
     this.streamsGroups.clear();
     await Promise.all([...this.offsetRecoveryTails.values(), ...this.pendingClassicGroupWrites]);
-  }
-
-  private async deleteGroupsFromPartition(
-    partition: number,
-    groupIds: readonly string[],
-  ): Promise<readonly KafkaDeletedGroup[]> {
-    await this.refreshOffsetLogPartition(partition);
-    let eligibleGroupIds: string[] = [];
-    const results = new Map<string, KafkaDeletedGroup>();
-    for (const groupId of groupIds) {
-      if (!this.isCoordinatorAvailable(groupId)) {
-        results.set(groupId, { groupId, errorCode: coordinatorNotAvailable });
-        continue;
-      }
-      const group = this.groups.get(groupId);
-      const consumerGroup = this.consumerGroups.get(groupId);
-      const shareGroup = this.shareGroups.get(groupId);
-      const streamsGroup = this.streamsGroups.get(groupId);
-      if (group && group.members.size > 0) {
-        results.set(groupId, { groupId, errorCode: nonEmptyGroup });
-        continue;
-      }
-      if (consumerGroup && consumerGroup.members.size > 0) {
-        results.set(groupId, { groupId, errorCode: nonEmptyGroup });
-        continue;
-      }
-      if (shareGroup && shareGroup.members.size > 0) {
-        results.set(groupId, { groupId, errorCode: nonEmptyGroup });
-        continue;
-      }
-      if (streamsGroup && streamsGroup.members.size > 0) {
-        results.set(groupId, { groupId, errorCode: nonEmptyGroup });
-        continue;
-      }
-      if (!group && !consumerGroup && !shareGroup && !streamsGroup && !this.hasCommittedOffsets(groupId) &&
-        !this.hasPendingTransactionalOffsets(groupId)) {
-        results.set(groupId, { groupId, errorCode: groupIdNotFound });
-        continue;
-      }
-      eligibleGroupIds.push(groupId);
-    }
-    const plugin = this.streamsGroupTopologyDescriptionPlugin;
-    if (plugin && eligibleGroupIds.length > 0) {
-      const pluginDeleteGroupIds = eligibleGroupIds.filter((groupId) => {
-        const group = this.streamsGroups.get(groupId);
-        return group !== undefined &&
-          group.storedDescriptionTopologyEpoch !== storedDescriptionTopologyEpochNone;
-      });
-      const barrierWrites = pluginDeleteGroupIds.flatMap((groupId) => {
-        const group = this.streamsGroups.get(groupId);
-        if (!group || group.storedDescriptionTopologyEpoch === storedDescriptionTopologyEpochUncertain) {
-          return [];
-        }
-        const next = cloneStreamsGroupState(group);
-        next.storedDescriptionTopologyEpoch = storedDescriptionTopologyEpochUncertain;
-        return [streamsGroupMetadataWrite(next)];
-      });
-      let deleteGroupIds = pluginDeleteGroupIds;
-      if (barrierWrites.length > 0 && !await this.appendStreamsGroupRecords(partition, barrierWrites)) {
-        for (const groupId of pluginDeleteGroupIds) {
-          results.set(groupId, { groupId, errorCode: coordinatorNotAvailable });
-        }
-        deleteGroupIds = [];
-      } else {
-        const deleteResults = await Promise.all(deleteGroupIds.map(async (groupId) => {
-          try {
-            await plugin.deleteTopology(groupId);
-            return { groupId, errorCode: 0 } as const;
-          } catch (cause) {
-            return {
-              groupId,
-              errorCode: groupDeletionFailed,
-              errorMessage: cause instanceof Error ? cause.message : String(cause),
-            } as const;
-          }
-        }));
-        const failedDeletes = new Set<string>();
-        for (const result of deleteResults) {
-          if (result.errorCode !== 0) {
-            failedDeletes.add(result.groupId);
-            results.set(result.groupId, result);
-          }
-        }
-        deleteGroupIds = deleteGroupIds.filter((groupId) => !failedDeletes.has(groupId));
-      }
-      eligibleGroupIds = eligibleGroupIds.filter((groupId) => !pluginDeleteGroupIds.includes(groupId) ||
-        deleteGroupIds.includes(groupId));
-    }
-    if (eligibleGroupIds.length === 0) {
-      return groupIds.map((groupId) => results.get(groupId) ?? { groupId, errorCode: coordinatorNotAvailable });
-    }
-
-    const offsetLog = this.offsetsPartitions[partition];
-    const tombstonesByKey = new Map<string, { readonly key: Uint8Array; readonly value: null }>();
-    const consumerGroupTombstones = new Map<string, KafkaConsumerGroupRecordKey>();
-    const shareGroupTombstones = new Map<string, KafkaShareGroupRecordKey>();
-    const streamsGroupTombstones = new Map<string, KafkaStreamsGroupRecordKey>();
-    for (const groupId of eligibleGroupIds) {
-      const consumerGroup = this.consumerGroups.get(groupId);
-      const shareGroup = this.shareGroups.get(groupId);
-      const streamsGroup = this.streamsGroups.get(groupId);
-      if (consumerGroup) {
-        const addConsumerGroupTombstone = (key: KafkaConsumerGroupRecordKey): void => {
-          consumerGroupTombstones.set(JSON.stringify(key), key);
-        };
-        for (const memberId of consumerGroup.members.keys()) {
-          addConsumerGroupTombstone({ type: 'member-metadata', groupId, memberId });
-          addConsumerGroupTombstone({ type: 'current-assignment', groupId, memberId });
-        }
-        for (const memberId of consumerGroup.targetAssignments.keys()) {
-          addConsumerGroupTombstone({ type: 'target-assignment', groupId, memberId });
-        }
-        addConsumerGroupTombstone({ type: 'target-assignment-metadata', groupId });
-        addConsumerGroupTombstone({ type: 'group-metadata', groupId });
-      }
-      if (shareGroup) {
-        const addShareGroupTombstone = (key: KafkaShareGroupRecordKey): void => {
-          shareGroupTombstones.set(JSON.stringify(key), key);
-        };
-        for (const memberId of shareGroup.members.keys()) {
-          addShareGroupTombstone({ type: 'share-group-member-metadata', groupId, memberId });
-          addShareGroupTombstone({ type: 'share-group-current-assignment', groupId, memberId });
-        }
-        for (const memberId of shareGroup.targetAssignments.keys()) {
-          addShareGroupTombstone({ type: 'share-group-target-assignment', groupId, memberId });
-        }
-        addShareGroupTombstone({ type: 'share-group-target-assignment-metadata', groupId });
-        addShareGroupTombstone({ type: 'share-group-state-partition-metadata', groupId });
-        addShareGroupTombstone({ type: 'share-group-metadata', groupId });
-      }
-      if (streamsGroup) {
-        const addStreamsGroupTombstone = (key: KafkaStreamsGroupRecordKey): void => {
-          streamsGroupTombstones.set(JSON.stringify(key), key);
-        };
-        for (const memberId of streamsGroup.members.keys()) {
-          addStreamsGroupTombstone({ type: 'streams-group-member-metadata', groupId, memberId });
-          addStreamsGroupTombstone({ type: 'streams-group-current-assignment', groupId, memberId });
-        }
-        for (const memberId of streamsGroup.targetAssignments.keys()) {
-          addStreamsGroupTombstone({ type: 'streams-group-target-assignment', groupId, memberId });
-        }
-        addStreamsGroupTombstone({ type: 'streams-group-target-assignment-metadata', groupId });
-        addStreamsGroupTombstone({ type: 'streams-group-topology', groupId });
-        addStreamsGroupTombstone({ type: 'streams-group-metadata', groupId });
-      }
-      const groupOffsets = this.offsets.get(groupId);
-      for (const [topic, partitions] of groupOffsets ?? []) {
-        for (const partitionIndex of partitions.keys()) {
-          tombstonesByKey.set(offsetKeyIdentity(groupId, topic, partitionIndex), {
-            key: encodeOffsetCommitKey(groupId, topic, partitionIndex),
-            value: null,
-          });
-        }
-      }
-      for (const pendingOffset of this.pendingOffsetKeysForGroup(groupId)) {
-        tombstonesByKey.set(
-          offsetKeyIdentity(groupId, pendingOffset.topic, pendingOffset.partitionIndex),
-          {
-            key: encodeOffsetCommitKey(groupId, pendingOffset.topic, pendingOffset.partitionIndex),
-            value: null,
-          },
-        );
-      }
-    }
-    const tombstones = [...tombstonesByKey.values()];
-    const consumerRecordTombstones = [...consumerGroupTombstones.values()]
-      .sort((left, right) => Number(left.type === 'group-metadata') - Number(right.type === 'group-metadata'))
-      .map((key) => ({ key: encodeConsumerGroupRecordKey(key), value: null }));
-    const shareRecordTombstones = [...shareGroupTombstones.values()]
-      .sort((left, right) => Number(left.type === 'share-group-metadata') - Number(right.type === 'share-group-metadata'))
-      .map((key) => ({ key: encodeShareGroupRecordKey(key), value: null }));
-    const streamsRecordTombstones = [...streamsGroupTombstones.values()]
-      .sort((left, right) => Number(left.type === 'streams-group-metadata') - Number(right.type === 'streams-group-metadata'))
-      .map((key) => ({ key: encodeStreamsGroupRecordKey(key), value: null }));
-    const classicGroupRecordTombstones = eligibleGroupIds.map((groupId) => ({
-      key: encodeKafkaClassicGroupMetadataKey(groupId),
-      value: null,
-    }));
-    const recordTombstones = [
-      ...tombstones.map(({ key, value }) => ({ key, value })),
-      ...classicGroupRecordTombstones,
-      ...consumerRecordTombstones,
-      ...shareRecordTombstones,
-      ...streamsRecordTombstones,
-    ];
-    if (recordTombstones.length > 0 && !offsetLog) {
-      return groupIds.map((groupId) => results.get(groupId) ?? {
-        groupId,
-        errorCode: coordinatorNotAvailable,
-      });
-    }
-    if (offsetLog && recordTombstones.length > 0) {
-      const timestamp = Date.now();
-      let batch: Uint8Array;
-      try {
-        batch = encodeRecordBatch(
-          recordTombstones.map((record) => ({ ...record, timestamp })),
-          this.logManager.maxBatchBytes,
-        );
-      } catch {
-        return groupIds.map((groupId) => results.get(groupId) ?? { groupId, errorCode: invalidRequest });
-      }
-      try {
-        await this.appendOffsetLogBatch(partition, offsetLog, batch);
-      } catch (cause) {
-        const errorCode = cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
-        const errorMessage = cause instanceof Error ? cause.message : null;
-        return groupIds.map((groupId) => results.get(groupId) ?? {
-          groupId,
-          errorCode,
-          errorMessage,
-        });
-      }
-      await this.refreshOffsetLogPartition(partition);
-    }
-
-    for (const groupId of eligibleGroupIds) {
-      this.offsets.delete(groupId);
-      const group = this.groups.get(groupId);
-      if (group) {
-        this.removeGroup(group, false);
-      }
-      const consumerGroup = this.consumerGroups.get(groupId);
-      if (consumerGroup) {
-        for (const member of consumerGroup.members.values()) {
-          if (member.heartbeatTimer) {
-            clearTimeout(member.heartbeatTimer);
-          }
-        }
-        this.consumerGroups.delete(groupId);
-      }
-      const shareGroup = this.shareGroups.get(groupId);
-      if (shareGroup) {
-        for (const member of shareGroup.members.values()) {
-          if (member.heartbeatTimer) {
-            clearTimeout(member.heartbeatTimer);
-          }
-        }
-        this.shareGroups.delete(groupId);
-      }
-      this.streamsGroups.delete(groupId);
-      this.streamsGroupCoordinator.clearTopologyDescriptionBackoff(groupId);
-      results.set(groupId, { groupId, errorCode: 0 });
-    }
-    return groupIds.map((groupId) => results.get(groupId) ?? { groupId, errorCode: coordinatorNotAvailable });
   }
 
   private async withOffsetPartitionMutation<T>(partition: number, operation: () => Promise<T>): Promise<T> {
@@ -2275,47 +1850,6 @@ export class KafkaGroupCoordinator {
     }
   }
 }
-
-
-
-function describeGroupState(state: ConsumerGroup['state']): string {
-  switch (state) {
-    case 'preparing':
-      return 'PreparingRebalance';
-    case 'completing':
-      return 'CompletingRebalance';
-    case 'stable':
-      return 'Stable';
-  }
-}
-
-function describeConsumerGroupState(group: ConsumerGroupState): string {
-  if (group.members.size === 0) {
-    return 'Empty';
-  }
-  if (group.groupEpoch > group.assignmentEpoch) {
-    return 'Assigning';
-  }
-  if ([...group.members.values()].some((member) =>
-    member.currentAssignment.state !== 0 || member.currentAssignment.memberEpoch !== group.assignmentEpoch)) {
-    return 'Reconciling';
-  }
-  return 'Stable';
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

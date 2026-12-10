@@ -2904,15 +2904,15 @@ test('group deletion reports partition failures and fills missing results', asyn
     coordinator.refreshOffsetLogPartition = originalRefresh;
   }
 
-  const originalDelete = coordinator.deleteGroupsFromPartition;
-  coordinator.deleteGroupsFromPartition = async () => [];
+  const originalDelete = coordinator.groupDeletionCoordinator.deleteGroupsFromPartition;
+  coordinator.groupDeletionCoordinator.deleteGroupsFromPartition = async () => [];
   try {
     assert.deepEqual(await coordinator.deleteGroups(['delete-missing-result']), [{
       groupId: 'delete-missing-result',
       errorCode: 15,
     }]);
   } finally {
-    coordinator.deleteGroupsFromPartition = originalDelete;
+    coordinator.groupDeletionCoordinator.deleteGroupsFromPartition = originalDelete;
   }
 });
 
