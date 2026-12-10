@@ -244,7 +244,7 @@ export function decodeDescribeShareGroupOffsetsResponse(
     const groupId = input.readCompactString();
     const topics = input.readCompactArray((topicInput) => {
       const topicName = topicInput.readCompactString();
-      const topicId = decodeKafkaUuid(topicInput.readRawBytes(16), 'DescribeShareGroupOffsets topic ID');
+      const topicId = decodeKafkaUuid(topicInput.readRawBytesView(16), 'DescribeShareGroupOffsets topic ID');
       const partitions = topicInput.readCompactArray((partitionInput) => {
         const partitionIndex = partitionInput.readInt32();
         const startOffset = partitionInput.readInt64();
@@ -396,7 +396,7 @@ export function decodeAlterShareGroupOffsetsResponse(
   const errorMessage = decoder.readCompactNullableString();
   const responses = decoder.readCompactArray((input) => {
     const topicName = input.readCompactString();
-    const topicId = decodeKafkaUuid(input.readRawBytes(16), 'AlterShareGroupOffsets topic ID');
+    const topicId = decodeKafkaUuid(input.readRawBytesView(16), 'AlterShareGroupOffsets topic ID');
     const partitions = input.readCompactArray((partitionInput) => {
       const partitionIndex = partitionInput.readInt32();
       const partitionErrorCode = partitionInput.readInt16();
@@ -503,7 +503,7 @@ export function decodeDeleteShareGroupOffsetsResponse(
   const errorMessage = decoder.readCompactNullableString();
   const responses = decoder.readCompactArray((input) => {
     const topicName = input.readCompactString();
-    const topicId = decodeKafkaUuid(input.readRawBytes(16), 'DeleteShareGroupOffsets topic ID');
+    const topicId = decodeKafkaUuid(input.readRawBytesView(16), 'DeleteShareGroupOffsets topic ID');
     const topicErrorCode = input.readInt16();
     const topicErrorMessage = input.readCompactNullableString();
     input.readTaggedFields();

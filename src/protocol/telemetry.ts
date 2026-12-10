@@ -73,7 +73,7 @@ export function decodeGetTelemetrySubscriptionsRequest(
 ): KafkaGetTelemetrySubscriptionsRequest {
   assertVersion('GetTelemetrySubscriptions', apiVersion);
   const input = new KafkaDecoder(body);
-  const clientInstanceId = decodeKafkaUuid(input.readRawBytes(16), 'Client telemetry instance ID');
+  const clientInstanceId = decodeKafkaUuid(input.readRawBytesView(16), 'Client telemetry instance ID');
   input.readTaggedFields();
   input.expectEnd('GetTelemetrySubscriptions request');
   return { clientInstanceId };
@@ -120,7 +120,7 @@ export function decodeGetTelemetrySubscriptionsResponse(
   const input = new KafkaDecoder(body);
   const throttleTimeMs = input.readInt32();
   const errorCode = input.readInt16();
-  const clientInstanceId = decodeKafkaUuid(input.readRawBytes(16), 'Client telemetry instance ID');
+  const clientInstanceId = decodeKafkaUuid(input.readRawBytesView(16), 'Client telemetry instance ID');
   const subscriptionId = input.readInt32();
   const acceptedCompressionTypes = input.readCompactArray((entry) => entry.readInt8());
   const pushIntervalMs = input.readInt32();
@@ -169,7 +169,7 @@ export function encodePushTelemetryRequest(
 export function decodePushTelemetryRequest(apiVersion: number, body: Uint8Array): KafkaPushTelemetryRequest {
   assertVersion('PushTelemetry', apiVersion);
   const input = new KafkaDecoder(body);
-  const clientInstanceId = decodeKafkaUuid(input.readRawBytes(16), 'Client telemetry instance ID');
+  const clientInstanceId = decodeKafkaUuid(input.readRawBytesView(16), 'Client telemetry instance ID');
   const subscriptionId = input.readInt32();
   const terminating = input.readBoolean();
   const compressionType = input.readInt8();

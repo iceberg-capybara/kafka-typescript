@@ -174,7 +174,7 @@ export function decodeDescribeTopicPartitionsResponse(body: Uint8Array): KafkaDe
   const topics = decoder.readCompactArray((input) => {
     const errorCode = input.readInt16();
     const name = input.readCompactNullableString();
-    const topicId = decodeKafkaUuid(input.readRawBytes(16), 'DescribeTopicPartitions topic ID');
+    const topicId = decodeKafkaUuid(input.readRawBytesView(16), 'DescribeTopicPartitions topic ID');
     const isInternal = input.readBoolean();
     const partitions = input.readCompactArray((partitionInput) => {
       const partition = {

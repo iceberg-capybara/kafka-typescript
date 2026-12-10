@@ -248,7 +248,7 @@ function readRecordTopicPartitions(
   includeAssignmentEpochs: boolean,
 ): KafkaConsumerGroupRecordTopicPartitions[] {
   return decoder.readCompactArray((input) => {
-    const topicId = uuidString(input.readRawBytes(16));
+    const topicId = uuidString(input.readRawBytesView(16));
     const partitions = input.readCompactArray((partition) => partition.readInt32());
     const tags = input.readTaggedFields();
     const assignmentEpochsTag = includeAssignmentEpochs ? tags.get(0) : undefined;

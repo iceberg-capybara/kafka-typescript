@@ -261,7 +261,7 @@ export function decodeFetchRequest(apiVersion: number, body: Uint8Array): KafkaF
   const sessionId = apiVersion >= 7 ? decoder.readInt32() : 0;
   const sessionEpoch = apiVersion >= 7 ? decoder.readInt32() : -1;
   const readTopic = (input: KafkaDecoder): KafkaFetchRequestTopic => {
-    const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytes(16)) : undefined;
+    const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytesView(16)) : undefined;
     const name = topicId === undefined ? readString(input, flexible) : null;
     const partitions = readArray(input, (partition) => {
       const partitionIndex = partition.readInt32();
@@ -312,7 +312,7 @@ export function decodeFetchRequest(apiVersion: number, body: Uint8Array): KafkaF
   const topics = readArray(decoder, readTopic, flexible);
   const forgottenTopics = apiVersion >= 7
     ? readArray(decoder, (input) => {
-      const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytes(16)) : undefined;
+      const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytesView(16)) : undefined;
       const name = topicId === undefined ? readString(input, flexible) : null;
       const partitions = readArray(input, (partition) => partition.readInt32(), flexible);
       if (flexible) {
@@ -474,7 +474,7 @@ export function decodeFetchResponse(apiVersion: number, body: Uint8Array): Kafka
   const errorCode = apiVersion >= 7 ? decoder.readInt16() : 0;
   const sessionId = apiVersion >= 7 ? decoder.readInt32() : 0;
   const topics = readArray(decoder, (input) => {
-    const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytes(16)) : undefined;
+    const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytesView(16)) : undefined;
     const name = topicId === undefined ? readString(input, flexible) : null;
     const partitions = readArray(input, (partition) => {
       const partitionIndex = partition.readInt32();

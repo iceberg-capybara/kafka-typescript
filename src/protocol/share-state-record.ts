@@ -60,7 +60,7 @@ export function decodeKafkaShareStateKey(bytes: Uint8Array): KafkaShareStateKey 
   const decoder = new KafkaDecoder(bytes);
   const recordType = decoder.readInt16();
   const groupId = decoder.readString();
-  const topicId = decodeKafkaUuid(decoder.readRawBytes(16), 'Kafka share state topic ID');
+  const topicId = decodeKafkaUuid(decoder.readRawBytesView(16), 'Kafka share state topic ID');
   const partition = decoder.readInt32();
   decoder.expectEnd('Kafka share state key');
   if ((recordType !== recordTypeByKey.snapshot && recordType !== recordTypeByKey.update) ||

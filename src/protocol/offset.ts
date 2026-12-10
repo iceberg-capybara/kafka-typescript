@@ -120,7 +120,7 @@ function uuidBytes(value: string): Uint8Array {
 }
 
 function readUuid(input: KafkaDecoder): string {
-  return Buffer.from(input.readRawBytes(16)).toString('base64url');
+  return Buffer.from(input.readRawBytesView(16)).toString('base64url');
 }
 
 function writeNameOrId(

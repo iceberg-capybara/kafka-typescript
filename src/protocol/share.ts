@@ -455,7 +455,7 @@ export function decodeShareFetchRequest(apiVersion: number, body: Uint8Array): K
   const shareAcquireMode = apiVersion >= 2 ? decoder.readInt8() : undefined;
   const isRenewAck = apiVersion >= 2 ? decoder.readBoolean() : undefined;
   const topics = readRequiredArray(decoder.readCompactArray((input) => {
-    const topicId = uuidString(input.readRawBytes(16));
+    const topicId = uuidString(input.readRawBytesView(16));
     const partitions = readRequiredArray(input.readCompactArray((partitionInput) => {
       const partitionIndex = partitionInput.readInt32();
       const partitionMaxBytes = apiVersion === 0 ? partitionInput.readInt32() : undefined;
@@ -471,7 +471,7 @@ export function decodeShareFetchRequest(apiVersion: number, body: Uint8Array): K
     return { topicId, partitions };
   }), 'topic list');
   const forgottenTopicsData = readRequiredArray(decoder.readCompactArray((input) => {
-    const topicId = uuidString(input.readRawBytes(16));
+    const topicId = uuidString(input.readRawBytesView(16));
     const partitions = readRequiredArray(input.readCompactArray((partition) => partition.readInt32()), 'forgotten partition list');
     input.readTaggedFields();
     return { topicId, partitions };
@@ -535,7 +535,7 @@ export function decodeShareFetchResponse(apiVersion: number, body: Uint8Array): 
   const errorMessage = decoder.readCompactNullableString();
   const acquisitionLockTimeoutMs = apiVersion >= 1 ? decoder.readInt32() : 0;
   const responses = readRequiredArray(decoder.readCompactArray((input) => {
-    const topicId = uuidString(input.readRawBytes(16));
+    const topicId = uuidString(input.readRawBytesView(16));
     const partitions = readRequiredArray(input.readCompactArray((partition) => {
       const partitionIndex = partition.readInt32();
       const partitionErrorCode = partition.readInt16();
@@ -653,7 +653,7 @@ export function decodeShareAcknowledgeResponse(
   const errorMessage = decoder.readCompactNullableString();
   const acquisitionLockTimeoutMs = apiVersion >= 2 ? decoder.readInt32() : 0;
   const responses = readRequiredArray(decoder.readCompactArray((input) => {
-    const topicId = uuidString(input.readRawBytes(16));
+    const topicId = uuidString(input.readRawBytesView(16));
     const partitions = readRequiredArray(input.readCompactArray((partition) => {
       const partitionIndex = partition.readInt32();
       const errorCode = partition.readInt16();
@@ -685,7 +685,7 @@ function writeShareAcknowledgeTopic(topic: KafkaShareAcknowledgeTopic, output: K
 }
 
 function readShareAcknowledgeTopic(input: KafkaDecoder): KafkaShareAcknowledgeTopic {
-  const topicId = uuidString(input.readRawBytes(16));
+  const topicId = uuidString(input.readRawBytesView(16));
   const partitions = readRequiredArray(input.readCompactArray((partition) => {
     const partitionIndex = partition.readInt32();
     const acknowledgementBatches = readAcknowledgementBatches(partition);
@@ -734,7 +734,7 @@ function writeShareTopicPartitions(topic: KafkaShareTopicPartitions, output: Kaf
 }
 
 function readShareTopicPartitions(input: KafkaDecoder): KafkaShareTopicPartitions {
-  const topicId = uuidString(input.readRawBytes(16));
+  const topicId = uuidString(input.readRawBytesView(16));
   const partitions = readRequiredArray(input.readCompactArray((partition) => partition.readInt32()), 'partition list');
   input.readTaggedFields();
   return { topicId, partitions };
@@ -742,7 +742,7 @@ function readShareTopicPartitions(input: KafkaDecoder): KafkaShareTopicPartition
 
 function readShareGroupAssignment(input: KafkaDecoder): KafkaShareGroupAssignment {
   const topicPartitions = readRequiredArray(input.readCompactArray((topic) => {
-    const topicId = uuidString(topic.readRawBytes(16));
+    const topicId = uuidString(topic.readRawBytesView(16));
     const topicName = topic.readCompactString();
     const partitions = readRequiredArray(topic.readCompactArray((partition) => partition.readInt32()), 'partition list');
     topic.readTaggedFields();

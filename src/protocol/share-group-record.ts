@@ -208,7 +208,7 @@ export function decodeShareGroupRecordValue(
       const initializedTopics = readStateTopicPartitions(decoder);
       const deletingTopics = decoder.readCompactArray((input) => {
         const topic = {
-          topicId: uuidString(input.readRawBytes(16)),
+          topicId: uuidString(input.readRawBytesView(16)),
           topicName: input.readCompactString(),
         };
         input.readTaggedFields();
@@ -237,7 +237,7 @@ function writeStateTopicPartitions(
 
 function readStateTopicPartitions(decoder: KafkaDecoder): KafkaShareGroupStateTopicPartitions[] {
   return decoder.readCompactArray((input) => {
-    const topicId = uuidString(input.readRawBytes(16));
+    const topicId = uuidString(input.readRawBytesView(16));
     const topicName = input.readCompactString();
     const partitions = input.readCompactArray((partition) => partition.readInt32());
     input.readTaggedFields();
@@ -254,7 +254,7 @@ function writeTopicPartitions(encoder: KafkaEncoder, topics: readonly KafkaShare
 
 function readTopicPartitions(decoder: KafkaDecoder): KafkaShareTopicPartitions[] {
   return decoder.readCompactArray((input) => ({
-    topicId: uuidString(input.readRawBytes(16)),
+    topicId: uuidString(input.readRawBytesView(16)),
     partitions: input.readCompactArray((partition) => partition.readInt32()),
   }));
 }

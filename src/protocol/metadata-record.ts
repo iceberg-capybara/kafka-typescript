@@ -243,7 +243,7 @@ function uuidBytes(value: string, label: string): Uint8Array {
 }
 
 function readUuid(decoder: KafkaDecoder): string {
-  return Buffer.from(decoder.readRawBytes(16)).toString('base64url');
+  return Buffer.from(decoder.readRawBytesView(16)).toString('base64url');
 }
 
 function writeInt32Array(encoder: KafkaEncoder, values: readonly number[]): void {

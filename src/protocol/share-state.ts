@@ -183,7 +183,7 @@ export function encodeShareStateReadResponse(response: KafkaShareStateReadRespon
 export function decodeShareStateReadResponse(body: Uint8Array): KafkaShareStateReadResponse {
   const decoder = new KafkaDecoder(body);
   const results = readRequiredArray(decoder.readCompactArray((input) => {
-    const topicId = decodeKafkaUuid(input.readRawBytes(16), 'Kafka share state topic ID');
+    const topicId = decodeKafkaUuid(input.readRawBytesView(16), 'Kafka share state topic ID');
     const partitions = readRequiredArray(input.readCompactArray((partitionInput) => {
       const partition = {
         partition: partitionInput.readInt32(),
@@ -259,7 +259,7 @@ export function decodeShareStateSummaryResponse(
   assertReadShareGroupStateSummaryVersion(apiVersion);
   const decoder = new KafkaDecoder(body);
   const results = readRequiredArray(decoder.readCompactArray((input) => {
-    const topicId = decodeKafkaUuid(input.readRawBytes(16), 'Kafka share state topic ID');
+    const topicId = decodeKafkaUuid(input.readRawBytesView(16), 'Kafka share state topic ID');
     const partitions = readRequiredArray(input.readCompactArray((partitionInput) => {
       const partition = {
         partition: partitionInput.readInt32(),
@@ -369,7 +369,7 @@ function decodeRequest<Partition>(
   const decoder = new KafkaDecoder(body);
   const groupId = decoder.readCompactString();
   const topics = readRequiredArray(decoder.readCompactArray((input) => {
-    const topicId = decodeKafkaUuid(input.readRawBytes(16), 'Kafka share state topic ID');
+    const topicId = decodeKafkaUuid(input.readRawBytesView(16), 'Kafka share state topic ID');
     const partitions = readRequiredArray(input.readCompactArray(readPartition), 'share state partitions');
     input.readTaggedFields();
     return { topicId, partitions };
@@ -404,7 +404,7 @@ function decodePartitionResults(
 ): KafkaShareStateTopicResult<KafkaShareStatePartitionResult>[] {
   const decoder = new KafkaDecoder(body);
   const results = readRequiredArray(decoder.readCompactArray((input) => {
-    const topicId = decodeKafkaUuid(input.readRawBytes(16), 'Kafka share state topic ID');
+    const topicId = decodeKafkaUuid(input.readRawBytesView(16), 'Kafka share state topic ID');
     const partitions = readRequiredArray(input.readCompactArray((partitionInput) => {
       const result = {
         partition: partitionInput.readInt32(),

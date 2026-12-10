@@ -209,7 +209,7 @@ export function decodeConsumerGroupDescribeResponse(
 
 function readAssignment(decoder: KafkaDecoder): KafkaDescribedConsumerGroupAssignment {
   const topicPartitions = decoder.readCompactArray((topic) => {
-    const topicId = decodeKafkaUuid(topic.readRawBytes(16), 'ConsumerGroupDescribe topic ID');
+    const topicId = decodeKafkaUuid(topic.readRawBytesView(16), 'ConsumerGroupDescribe topic ID');
     const topicName = topic.readCompactString();
     const partitions = topic.readCompactArray((partition) => partition.readInt32(), true);
     topic.readTaggedFields();

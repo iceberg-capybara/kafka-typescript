@@ -162,7 +162,7 @@ export function decodeMetadataResponse(apiVersion: number, body: Uint8Array): Ka
   const topics = readArray(decoder, (input) => {
     const errorCode = input.readInt16();
     const name = apiVersion >= 12 ? readNullableString(input) : readString(input);
-    const topicId = apiVersion >= 10 ? kafkaUuidString(input.readRawBytes(16)) : undefined;
+    const topicId = apiVersion >= 10 ? kafkaUuidString(input.readRawBytesView(16)) : undefined;
     const isInternal = apiVersion >= 1 ? input.readBoolean() : undefined;
     const partitions = readArray(input, (partition) => {
       const partitionErrorCode = partition.readInt16();

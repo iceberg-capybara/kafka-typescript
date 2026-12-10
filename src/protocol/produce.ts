@@ -425,7 +425,7 @@ export function decodeProduceRequest(apiVersion: number, body: Uint8Array): Kafk
   const timeoutMs = decoder.readInt32();
   const topics = readArray(decoder, apiVersion, (input) => {
     const topicId = apiVersion >= produceTopicIdsVersion
-      ? topicIdString(input.readRawBytes(16))
+      ? topicIdString(input.readRawBytesView(16))
       : undefined;
     const name = topicId === undefined ? readString(input, apiVersion) : '';
     const partitions = readArray(input, apiVersion, (partition) => {
@@ -561,7 +561,7 @@ export function decodeProduceResponse(apiVersion: number, body: Uint8Array): Kaf
   const decoder = new KafkaDecoder(body);
   const topics = readArray(decoder, apiVersion, (input) => {
     const topicId = apiVersion >= produceTopicIdsVersion
-      ? topicIdString(input.readRawBytes(16))
+      ? topicIdString(input.readRawBytesView(16))
       : undefined;
     const name = topicId === undefined ? readString(input, apiVersion) : null;
     const partitions = readArray(input, apiVersion, (partition) => {

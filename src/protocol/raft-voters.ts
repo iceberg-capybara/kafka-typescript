@@ -143,7 +143,7 @@ export function decodeAddRaftVoterRequest(
   const clusterId = decoder.readCompactNullableString();
   const timeoutMs = decoder.readInt32();
   const voterId = decoder.readInt32();
-  const voterDirectoryId = decodeKafkaUuid(decoder.readRawBytes(16), 'Kafka voter directory ID');
+  const voterDirectoryId = decodeKafkaUuid(decoder.readRawBytesView(16), 'Kafka voter directory ID');
   const listeners = readRequiredCompactArray(decoder, 'Kafka voter listeners', (input) => {
     const listener = {
       name: input.readCompactString(),
@@ -183,7 +183,7 @@ export function decodeRemoveRaftVoterRequest(body: Uint8Array): KafkaRemoveRaftV
   const request = {
     clusterId: decoder.readCompactNullableString(),
     voterId: decoder.readInt32(),
-    voterDirectoryId: decodeKafkaUuid(decoder.readRawBytes(16), 'Kafka voter directory ID'),
+    voterDirectoryId: decodeKafkaUuid(decoder.readRawBytesView(16), 'Kafka voter directory ID'),
   };
   decoder.readTaggedFields();
   decoder.expectEnd('RemoveRaftVoter v0 request');
@@ -275,7 +275,7 @@ export function decodeUpdateRaftVoterRequest(
   const clusterId = decoder.readCompactNullableString();
   const currentLeaderEpoch = decoder.readInt32();
   const voterId = decoder.readInt32();
-  const voterDirectoryId = decodeKafkaUuid(decoder.readRawBytes(16), 'Kafka voter directory ID');
+  const voterDirectoryId = decodeKafkaUuid(decoder.readRawBytesView(16), 'Kafka voter directory ID');
   const listeners = readRequiredCompactArray(decoder, 'Kafka voter listeners', (input) => {
     const listener = {
       name: input.readCompactString(),

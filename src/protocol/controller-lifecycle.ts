@@ -104,7 +104,7 @@ export function decodeControllerRegistrationRequest(
   validateVersion(apiVersion, 'ControllerRegistration');
   const input = new KafkaDecoder(body);
   const controllerId = input.readInt32();
-  const incarnationId = decodeKafkaUuid(input.readRawBytes(16), 'Kafka controller incarnation ID');
+  const incarnationId = decodeKafkaUuid(input.readRawBytesView(16), 'Kafka controller incarnation ID');
   const zkMigrationReady = input.readBoolean();
   const listeners = input.readCompactArray((entry) => {
     const listener = {

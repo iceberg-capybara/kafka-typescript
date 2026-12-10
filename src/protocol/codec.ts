@@ -452,7 +452,7 @@ export class KafkaDecoder {
     if (length < 0) {
       throw new KafkaProtocolError('STRING has a negative length');
     }
-    return this.decodeString(this.readRawBytes(length));
+    return this.decodeString(this.readRawBytesView(length));
   }
 
   readNullableString(): string | null {
@@ -463,7 +463,7 @@ export class KafkaDecoder {
     if (length < 0) {
       throw new KafkaProtocolError('NULLABLE_STRING has an invalid negative length');
     }
-    return this.decodeString(this.readRawBytes(length));
+    return this.decodeString(this.readRawBytesView(length));
   }
 
   readCompactString(): string {
@@ -471,14 +471,14 @@ export class KafkaDecoder {
     if (encodedLength === 0) {
       throw new KafkaProtocolError('COMPACT_STRING cannot be null');
     }
-    return this.decodeString(this.readRawBytes(encodedLength - 1));
+    return this.decodeString(this.readRawBytesView(encodedLength - 1));
   }
 
   readCompactNullableString(): string | null {
     const encodedLength = this.readUnsignedVarInt();
     return encodedLength === 0
       ? null
-      : this.decodeString(this.readRawBytes(encodedLength - 1));
+      : this.decodeString(this.readRawBytesView(encodedLength - 1));
   }
 
   readCompactBytes(): Uint8Array {

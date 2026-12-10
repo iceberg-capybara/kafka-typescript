@@ -166,7 +166,7 @@ function writeTopicPartitions(
 
 function readTopicPartitions(input: KafkaDecoder): KafkaConsumerGroupTopicPartitions {
   const topic = {
-    topicId: uuidString(input.readRawBytes(16)),
+    topicId: uuidString(input.readRawBytesView(16)),
     partitions: input.readCompactArray((partition) => partition.readInt32()),
   };
   input.readTaggedFields();

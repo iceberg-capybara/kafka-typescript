@@ -140,7 +140,7 @@ function writeReplicaState(
 function readReplicaState(apiVersion: number, input: KafkaDecoder): KafkaDescribeQuorumReplicaState {
   const replicaId = input.readInt32();
   const replicaDirectoryId = apiVersion >= 2
-    ? decodeKafkaUuid(input.readRawBytes(16), 'Replica directory ID')
+    ? decodeKafkaUuid(input.readRawBytesView(16), 'Replica directory ID')
     : undefined;
   const logEndOffset = input.readInt64();
   const lastFetchTimestamp = apiVersion >= 1 ? input.readInt64() : undefined;

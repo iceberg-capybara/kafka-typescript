@@ -787,7 +787,7 @@ export function decodeTxnOffsetCommitRequest(
   const groupInstanceId = apiVersion >= 3 ? decoder.readCompactNullableString() : null;
   const readTopic = (input: KafkaDecoder): KafkaTxnOffsetCommitTopic & { readonly partitions: readonly KafkaTxnOffsetCommitPartitionV0[] } => {
     const identifier = apiVersion >= 6
-      ? { topicId: decodeKafkaUuid(input.readRawBytes(16), 'TxnOffsetCommit topic ID') }
+      ? { topicId: decodeKafkaUuid(input.readRawBytesView(16), 'TxnOffsetCommit topic ID') }
       : { name: flexible ? input.readCompactString() : input.readString() };
     const partitions = flexible
       ? input.readCompactArray((partition) => {
@@ -887,7 +887,7 @@ export function decodeTxnOffsetCommitResponse(apiVersion: number, body: Uint8Arr
   const throttleTimeMs = decoder.readInt32();
   const topics = decoder.readCompactArray((input) => {
     const identifier = apiVersion >= 6
-      ? { topicId: decodeKafkaUuid(input.readRawBytes(16), 'TxnOffsetCommit response topic ID') }
+      ? { topicId: decodeKafkaUuid(input.readRawBytesView(16), 'TxnOffsetCommit response topic ID') }
       : { name: input.readCompactString() };
     const partitions = input.readCompactArray((partition) => {
       const value = { partitionIndex: partition.readInt32(), errorCode: partition.readInt16() };
