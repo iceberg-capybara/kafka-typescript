@@ -4103,6 +4103,7 @@ export class KafkaLogManager {
     if (this.closed) {
       return;
     }
+    let partitionsVisited = 0;
     for (const [name, partitions] of this.topics) {
       if (!this.isTopicMetadataCommitted(name)) {
         continue;
@@ -4116,6 +4117,10 @@ export class KafkaLogManager {
       );
       const partitionRecords = this.partitionMetadata.get(name);
       for (let partition = 0; partition < partitions.length; partition += 1) {
+        if (partitionsVisited > 0 && partitionsVisited % 64 === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        partitionsVisited += 1;
         const log = partitions[partition];
         if (!log) {
           continue;
