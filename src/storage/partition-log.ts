@@ -71,6 +71,7 @@ const defaultMinCompactionLagMs = 0n;
 const defaultMaxCompactionLagMs = 0x7fff_ffff_ffff_ffffn;
 const defaultProducerIdExpirationMs = 86_400_000;
 const defaultIndexIntervalBytes = 4096;
+const appendBatchWindowBypassBytes = 8 * 1024;
 const maxBatchedAppendBytes = 4 * 1024 * 1024;
 const maxBatchedAppendRequests = 256;
 
@@ -1462,6 +1463,13 @@ export class KafkaPartitionLog {
     }
     const offsetSpan = this.batchableAppendOffsetSpan(recordSet, leaderEpoch);
     if (offsetSpan !== undefined) {
+      if (recordSet.byteLength >= appendBatchWindowBypassBytes &&
+        (this.options.appendBatchWindowMs ?? 0) <= 1) {
+        this.sealPendingAppendGroup();
+        const operation = this.appendTail.then(() => this.appendBatches(recordSet, true, leaderEpoch, false, true));
+        this.appendTail = operation.then(() => undefined, () => undefined);
+        return operation;
+      }
       return this.enqueueBatchedAppend(recordSet, leaderEpoch, offsetSpan);
     }
     this.sealPendingAppendGroup();

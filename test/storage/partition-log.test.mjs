@@ -98,6 +98,43 @@ test('partition log batches appends that arrive on different turns inside the co
   assert.equal(log.logEndOffset, 2n);
 });
 
+test('partition log bypasses the default append window for large record sets', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-large-append-'));
+  const logs = [];
+  t.after(async () => {
+    await Promise.all(logs.map((log) => log.close()));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const recordSet = encodeRecordBatch(Array.from({ length: 100 }, (_, index) => ({
+    key: null,
+    value: Buffer.alloc(100, 0x61),
+    timestamp: Date.now() + index,
+  })), 1_000_000);
+  assert.ok(recordSet.byteLength >= 8 * 1024);
+
+  for (const { appendBatchWindowMs, shouldBypassWindow } of [
+    { appendBatchWindowMs: 1, shouldBypassWindow: true },
+    { appendBatchWindowMs: 100, shouldBypassWindow: false },
+  ]) {
+    let appendWindowElapsed;
+    const log = await KafkaPartitionLog.open(options(join(root, `window-${appendBatchWindowMs}.log`), {
+      logSegmentBytes: 1_000_000,
+      appendBatchWindowMs,
+    }), async (files, windowElapsed) => {
+      appendWindowElapsed = windowElapsed;
+      await Promise.all(files.map((file) => file.datasync()));
+    });
+    logs.push(log);
+
+    const operation = log.append(recordSet);
+    assert.equal(log.pendingAppendGroup === undefined, shouldBypassWindow);
+    assert.equal(await operation, 0n);
+    assert.equal(appendWindowElapsed, true);
+    assert.equal(log.logEndOffset, 100n);
+  }
+});
+
 test('partition log isolates a malformed append from a queued append group', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-append-batch-invalid-'));
   const path = join(root, 'orders-0.log');

@@ -110,9 +110,11 @@ environment variables.
 | Share state snapshots and pruning | 500 updates; 5 minutes for idle snapshots and pruning | `--share-coordinator-snapshot-update-records-per-snapshot`, `--share-coordinator-cold-partition-snapshot-interval-ms`, `--share-coordinator-state-topic-prune-interval-ms` |
 | Share state replication wait | 5 seconds | `--share-coordinator-write-timeout-ms` |
 
-Concurrent appends can share a data sync during the configured delay. Each
-acknowledgement still waits until its record data is synced. Set the delay to
-`0` to sync each append immediately.
+Small concurrent appends can share a data sync during the configured delay.
+With the default 1 ms setting, record sets of 8 KiB or larger bypass that delay
+for lower latency. Acknowledgements wait until their record data is synced.
+Set the delay to `0` to sync each append immediately, or choose a longer delay
+to extend batching across larger record sets.
 
 Clean shutdowns persist CRC-protected batch indexes and segment metadata.
 Startup uses these checkpoints to restore batch, timestamp, producer, and
