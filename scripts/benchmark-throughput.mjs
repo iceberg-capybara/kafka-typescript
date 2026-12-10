@@ -199,15 +199,15 @@ async function runOnce(runNumber) {
       fetchMaxWaitMs: 25,
     });
     consumer.subscribe([topic]);
-    const consumedOffsets = new Set();
+    let consumedRecordCount = 0;
     const consumeStarted = performance.now();
     let firstPollElapsedMs = 0;
     let firstPollRecords = 0;
     let firstPollMeasured = false;
     const deadline = Date.now() + options.timeoutMs;
-    while (consumedOffsets.size < options.records) {
+    while (consumedRecordCount < options.records) {
       if (Date.now() >= deadline) {
-        throw new Error(`Consumer received ${consumedOffsets.size} of ${options.records} records before the deadline.`);
+        throw new Error(`Consumer received ${consumedRecordCount} of ${options.records} records before the deadline.`);
       }
       const pollStarted = performance.now();
       const records = await consumer.poll();
@@ -218,11 +218,14 @@ async function runOnce(runNumber) {
         if (record.value?.byteLength !== options.valueBytes) {
           throw new Error(`Expected a ${options.valueBytes}-byte value at offset ${record.offset}.`);
         }
-        const offset = record.offset.toString();
-        if (consumedOffsets.has(offset)) {
-          throw new Error(`Consumer delivered offset ${offset} more than once.`);
+        if (consumedRecordCount >= options.records) {
+          throw new Error(`Consumer delivered more than ${options.records} records.`);
         }
-        consumedOffsets.add(offset);
+        const expectedOffset = BigInt(consumedRecordCount);
+        if (record.offset !== expectedOffset) {
+          throw new Error(`Expected offset ${expectedOffset}, received ${record.offset}.`);
+        }
+        consumedRecordCount += 1;
       }
       if (!firstPollMeasured) {
         firstPollMeasured = true;
@@ -232,17 +235,12 @@ async function runOnce(runNumber) {
     }
     const consumeElapsedMs = performance.now() - consumeStarted;
     const postInitialPollElapsedMs = Math.max(0, consumeElapsedMs - firstPollElapsedMs);
-    const postInitialPollRecords = Math.max(0, consumedOffsets.size - firstPollRecords);
-    for (let offset = 0; offset < options.records; offset += 1) {
-      if (!consumedOffsets.has(String(offset))) {
-        throw new Error(`Consumer did not receive offset ${offset}.`);
-      }
-    }
+    const postInitialPollRecords = Math.max(0, consumedRecordCount - firstPollRecords);
 
     return {
       run: runNumber,
       acknowledgedRecords,
-      consumedRecords: consumedOffsets.size,
+      consumedRecords: consumedRecordCount,
       produceElapsedMs: Number(produceElapsedMs.toFixed(2)),
       consumeElapsedMs: Number(consumeElapsedMs.toFixed(2)),
       firstPollElapsedMs: Number(firstPollElapsedMs.toFixed(2)),
