@@ -1,431 +1,47 @@
 import { concurrentTransactions, duplicateSequenceNumber, fencedLeaderEpoch, kafkaStorageError, leaderNotAvailable, networkException, notEnoughReplicas, notEnoughReplicasAfterAppend, notLeaderOrFollower, replicaNotAvailable, requestTimedOut, unknownLeaderEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
-import { pbkdf2, randomBytes } from 'node:crypto';
+import { pbkdf2 } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { debuglog } from 'node:util';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
-import {
-  requestHeaderVersionForApi as requestHeaderVersion,
-  responseHeaderVersionForApi as responseHeaderVersion,
-} from '../protocol/frame.js';
-import {
-  apiVersionsKey,
-  decodeApiVersionsBody,
-  decodeApiVersionsResponseBody,
-  encodeApiVersionsRequestBodyV3,
-  negotiateApiVersion,
-  type KafkaApiVersion,
-} from '../protocol/api-versions.js';
-import {
-  decodeMetadataResponse,
-  decodeMetadataResponseV1,
-  encodeMetadataRequest,
-  type KafkaMetadata,
-  type KafkaMetadataTopicInput,
-} from '../protocol/metadata.js';
-import {
-  decodeDescribeTopicPartitionsResponse,
-  describeTopicPartitionsApiKey,
-  encodeDescribeTopicPartitionsRequest,
-  type KafkaDescribeTopicPartitionsRequest,
-  type KafkaDescribeTopicPartitionsResponse,
-} from '../protocol/topic-partitions.js';
-import {
-  decodeDescribeClusterResponse,
-  describeClusterApiKey,
-  describeClusterBrokerEndpoint,
-  describeClusterControllerEndpoint,
-  describeClusterMaxVersion,
-  describeClusterMinVersion,
-  encodeDescribeClusterRequest,
-  type KafkaDescribeClusterRequest,
-  type KafkaDescribeClusterResponse,
-} from '../protocol/describe-cluster.js';
-import {
-  decodeDescribeProducersResponse,
-  describeProducersApiKey,
-  encodeDescribeProducersRequest,
-  type KafkaDescribeProducersRequest,
-  type KafkaDescribeProducersResponse,
-} from '../protocol/describe-producers.js';
-import {
-  decodeDescribeLogDirsResponse,
-  describeLogDirsApiKey,
-  describeLogDirsMaxVersion,
-  describeLogDirsMinVersion,
-  encodeDescribeLogDirsRequest,
-  type KafkaDescribeLogDirsRequestTopic,
-  type KafkaDescribeLogDirsResponse,
-} from '../protocol/log-dirs.js';
-import {
-  alterReplicaLogDirsApiKey,
-  alterReplicaLogDirsMaxVersion,
-  alterReplicaLogDirsMinVersion,
-  decodeAlterReplicaLogDirsResponse,
-  encodeAlterReplicaLogDirsRequest,
-  type KafkaAlterReplicaLogDirsResponse,
-} from '../protocol/alter-replica-log-dirs.js';
-import {
-  electLeadersApiKey,
-  electLeadersMaxVersion,
-  electLeadersMinVersion,
-  encodeElectLeadersRequest,
-  decodeElectLeadersResponse,
-  preferredLeaderElection,
-  uncleanLeaderElection,
-  type KafkaElectLeadersResponse,
-} from '../protocol/elect-leaders.js';
-import {
-  alterPartitionReassignmentsApiKey,
-  alterPartitionReassignmentsMaxVersion,
-  alterPartitionReassignmentsMinVersion,
-  decodeAlterPartitionReassignmentsResponse,
-  decodeListPartitionReassignmentsResponse,
-  encodeAlterPartitionReassignmentsRequest,
-  encodeListPartitionReassignmentsRequest,
-  listPartitionReassignmentsApiKey,
-  listPartitionReassignmentsMaxVersion,
-  listPartitionReassignmentsMinVersion,
-  type KafkaAlterPartitionReassignmentsRequest,
-  type KafkaAlterPartitionReassignmentsResponse,
-  type KafkaListPartitionReassignmentsRequest,
-  type KafkaListPartitionReassignmentsResponse,
-} from '../protocol/partition-reassignments.js';
-import {
-  decodeDescribeTransactionsResponse,
-  decodeListTransactionsResponse,
-  describeTransactionsApiKey,
-  describeTransactionsMaxVersion,
-  describeTransactionsMinVersion,
-  encodeDescribeTransactionsRequest,
-  encodeListTransactionsRequest,
-  listTransactionsApiKey,
-  listTransactionsMaxVersion,
-  listTransactionsMinVersion,
-  type KafkaDescribeTransactionsRequest,
-  type KafkaDescribeTransactionsResponse,
-  type KafkaDescribeTransactionState,
-  type KafkaListTransactionsRequest,
-  type KafkaListTransactionsResponse,
-} from '../protocol/transaction-admin.js';
-import {
-  decodeDescribeQuorumResponse,
-  describeQuorumApiKey,
-  describeQuorumMaxVersion,
-  describeQuorumMinVersion,
-  encodeDescribeQuorumRequest,
-  type KafkaDescribeQuorumResponse,
-} from '../protocol/describe-quorum.js';
-import {
-  decodeUpdateFeaturesResponse,
-  encodeUpdateFeaturesRequest,
-  updateFeaturesApiKey,
-  updateFeaturesMaxVersion,
-  type KafkaUpdateFeaturesOptions,
-  type KafkaUpdateFeaturesResponse,
-} from '../protocol/update-features.js';
-import {
-  decodeUnregisterBrokerResponse,
-  encodeUnregisterBrokerRequest,
-  unregisterBrokerApiKey,
-  unregisterBrokerMaxVersion,
-} from '../protocol/broker-lifecycle.js';
-import {
-  decodeControllerLifecycleResponse,
-  encodeControllerRegistrationRequest,
-  encodeUnregisterControllerRequest,
-  controllerRegistrationApiKey,
-  controllerRegistrationMaxVersion,
-  unregisterControllerApiKey,
-  unregisterControllerMaxVersion,
-  type KafkaControllerRegistrationRequest,
-} from '../protocol/controller-lifecycle.js';
-import {
-  createDelegationTokenApiKey,
-  createDelegationTokenMaxVersion,
-  createDelegationTokenMinVersion,
-  decodeCreateDelegationTokenResponse,
-  decodeDescribeDelegationTokenResponse,
-  decodeExpireDelegationTokenResponse,
-  decodeRenewDelegationTokenResponse,
-  describeDelegationTokenApiKey,
-  describeDelegationTokenMaxVersion,
-  describeDelegationTokenMinVersion,
-  encodeCreateDelegationTokenRequest,
-  encodeDescribeDelegationTokenRequest,
-  encodeExpireDelegationTokenRequest,
-  encodeRenewDelegationTokenRequest,
-  expireDelegationTokenApiKey,
-  expireDelegationTokenMaxVersion,
-  expireDelegationTokenMinVersion,
-  renewDelegationTokenApiKey,
-  renewDelegationTokenMaxVersion,
-  renewDelegationTokenMinVersion,
-  type KafkaCreateDelegationTokenRequest,
-  type KafkaCreateDelegationTokenResponse,
-  type KafkaDescribeDelegationTokenRequest,
-  type KafkaDescribeDelegationTokenResponse,
-  type KafkaExpireDelegationTokenRequest,
-  type KafkaExpireDelegationTokenResponse,
-  type KafkaRenewDelegationTokenRequest,
-  type KafkaRenewDelegationTokenResponse,
-} from '../protocol/delegation-token.js';
-import {
-  addRaftVoterApiKey,
-  addRaftVoterMaxVersion,
-  decodeAddRaftVoterResponse,
-  decodeRemoveRaftVoterResponse,
-  encodeAddRaftVoterRequest,
-  encodeRemoveRaftVoterRequest,
-  removeRaftVoterApiKey,
-  removeRaftVoterMaxVersion,
-  type KafkaAddRaftVoterRequest,
-  type KafkaAddRaftVoterResponse,
-  type KafkaRemoveRaftVoterRequest,
-  type KafkaRemoveRaftVoterResponse,
-} from '../protocol/raft-voters.js';
-import {
-  decodeProduceResponse,
-  encodeProduceRequest,
-  encodeRecordBatch,
-  produceApiKey,
-  produceApiMaxVersion,
-  produceApiVersion,
-  type KafkaCompressionCodec,
-  type KafkaProduceMessage,
-} from '../protocol/produce.js';
-import {
-  decodeInitProducerIdResponse,
-  encodeInitProducerIdRequest,
-  initProducerIdApiKey,
-  initProducerIdApiMaxVersion,
-  initProducerIdApiMinVersion,
-} from '../protocol/producer-id.js';
-import {
-  decodeAddOffsetsToTxnResponse,
-  decodeAddPartitionsToTxnResponse,
-  decodeEndTxnResponse,
-  decodeTxnOffsetCommitResponse,
-  encodeAddOffsetsToTxnRequest,
-  encodeAddPartitionsToTxnRequest,
-  encodeEndTxnRequest,
-  encodeTxnOffsetCommitRequest,
-  addOffsetsToTxnApiKey,
-  addOffsetsToTxnApiMaxVersion,
-  addPartitionsToTxnApiKey,
-  addPartitionsToTxnApiMaxVersion,
-  endTxnApiKey,
-  endTxnApiMaxVersion,
-  txnOffsetCommitApiKey,
-  txnOffsetCommitApiMaxVersion,
-  type KafkaTxnOffsetCommitTopic,
-} from '../protocol/transaction.js';
-import {
-  decodeFindCoordinatorResponseV1,
-  encodeFindCoordinatorRequestV1,
-  findCoordinatorApiKey,
-  type KafkaCoordinator,
-} from '../protocol/consumer.js';
-import {
-  consumerGroupHeartbeatApiKey,
-  decodeConsumerGroupHeartbeatResponse,
-  encodeConsumerGroupHeartbeatRequest,
-  type KafkaConsumerGroupHeartbeatRequest,
-  type KafkaConsumerGroupHeartbeatResponse,
-} from '../protocol/consumer-group.js';
-import {
-  consumerGroupDescribeApiKey,
-  decodeConsumerGroupDescribeResponse,
-  encodeConsumerGroupDescribeRequest,
-  type KafkaConsumerGroupDescribeResponse,
-  type KafkaDescribedConsumerGroup,
-} from '../protocol/consumer-group-admin.js';
-import {
-  decodeShareGroupDescribeResponse,
-  decodeShareGroupHeartbeatResponse,
-  encodeShareGroupDescribeRequest,
-  encodeShareGroupHeartbeatRequest,
-  shareGroupDescribeApiKey,
-  shareGroupHeartbeatApiKey,
-  type KafkaShareGroupDescribeRequest,
-  type KafkaShareGroupHeartbeatRequest,
-  type KafkaShareGroupHeartbeatResponse,
-  type KafkaDescribedShareGroup,
-} from '../protocol/share.js';
-import {
-  decodeStreamsGroupHeartbeatResponse,
-  encodeStreamsGroupHeartbeatRequest,
-  decodeStreamsGroupDescribeResponse,
-  encodeStreamsGroupDescribeRequest,
-  decodeStreamsGroupTopologyDescriptionUpdateResponse,
-  encodeStreamsGroupTopologyDescriptionUpdateRequest,
-  streamsGroupHeartbeatApiKey,
-  streamsGroupDescribeApiKey,
-  streamsGroupTopologyDescriptionUpdateApiKey,
-  type KafkaStreamsGroupHeartbeatRequest,
-  type KafkaStreamsGroupHeartbeatResponse,
-  type KafkaStreamsGroupDescribeRequest,
-  type KafkaStreamsGroupDescribedGroup,
-  type KafkaStreamsGroupTopologyDescriptionUpdateRequest,
-  type KafkaStreamsGroupTopologyDescriptionUpdateResponse,
-} from '../protocol/streams-group.js';
-import {
-  alterShareGroupOffsetsApiKey,
-  decodeAlterShareGroupOffsetsResponse,
-  decodeDeleteShareGroupOffsetsResponse,
-  deleteShareGroupOffsetsApiKey,
-  encodeAlterShareGroupOffsetsRequest,
-  encodeDeleteShareGroupOffsetsRequest,
-  type KafkaAlterShareGroupOffsetsRequest,
-  type KafkaAlterShareGroupOffsetsResponse,
-  type KafkaDeleteShareGroupOffsetsRequest,
-  type KafkaDeleteShareGroupOffsetsResponse,
-} from '../protocol/share-offsets.js';
-import {
-  createPartitionsApiKey,
-  createPartitionsApiVersion,
-  createTopicsApiKey,
-  createTopicsApiVersion,
-  decodeCreatePartitionsResponseV1,
-  decodeCreateTopicsResponseV2,
-  decodeDeleteRecordsResponseV1,
-  decodeDeleteTopicsResponseV1,
-  deleteTopicsApiKey,
-  deleteTopicsApiVersion,
-  deleteRecordsApiKey,
-  deleteRecordsApiVersion,
-  encodeCreatePartitionsRequestV1,
-  encodeCreateTopicsRequestV2,
-  encodeDeleteRecordsRequestV1,
-  encodeDeleteTopicsRequestV1,
-  type KafkaCreatePartitionsRequestTopic,
-  type KafkaCreatePartitionsResponse,
-  type KafkaCreateTopicsRequestTopic,
-  type KafkaCreateTopicsResponse,
-  type KafkaDeleteTopicsResponse,
-  type KafkaDeleteRecordsRequestTopic,
-} from '../protocol/admin.js';
-import {
-  KafkaConnection,
-  type KafkaResponse,
-  type KafkaTLSOptions,
-} from '../network/kafka-connection.js';
-import {
-  alterConfigsApiKey,
-  alterConfigsMaxVersion,
-  alterConfigsMinVersion,
-  decodeAlterConfigsResponse,
-  decodeDescribeConfigsResponse,
-  decodeIncrementalAlterConfigsResponse,
-  describeConfigsApiKey,
-  describeConfigsMaxVersion,
-  describeConfigsMinVersion,
-  encodeAlterConfigsRequest,
-  encodeDescribeConfigsRequest,
-  encodeIncrementalAlterConfigsRequest,
-  incrementalAlterConfigsApiKey,
-  incrementalAlterConfigsMaxVersion,
-  incrementalAlterConfigsMinVersion,
-  type KafkaDescribeConfigsRequest,
-  type KafkaDescribeConfigsResponse,
-  type KafkaAlterConfigsRequest,
-  type KafkaAlterConfigsResponse,
-  type KafkaIncrementalAlterConfigsRequest,
-  type KafkaIncrementalAlterConfigsResponse,
-} from '../protocol/configs.js';
-import {
-  decodeListConfigResourcesResponse,
-  encodeListConfigResourcesRequest,
-  listConfigResourcesApiKey,
-  listConfigResourcesMaxVersion,
-  listConfigResourcesMinVersion,
-  type KafkaListConfigResourcesRequest,
-  type KafkaListConfigResourcesResponse,
-} from '../protocol/config-resources.js';
-import {
-  decodeGetTelemetrySubscriptionsResponse,
-  decodePushTelemetryResponse,
-  encodeGetTelemetrySubscriptionsRequest,
-  encodePushTelemetryRequest,
-  getTelemetrySubscriptionsApiKey,
-  getTelemetrySubscriptionsMaxVersion,
-  getTelemetrySubscriptionsMinVersion,
-  pushTelemetryApiKey,
-  pushTelemetryMaxVersion,
-  pushTelemetryMinVersion,
-  type KafkaGetTelemetrySubscriptionsRequest,
-  type KafkaGetTelemetrySubscriptionsResponse,
-  type KafkaPushTelemetryRequest,
-  type KafkaPushTelemetryResponse,
-} from '../protocol/telemetry.js';
-import {
-  alterUserScramCredentialsApiKey,
-  decodeAlterUserScramCredentialsResponse,
-  decodeDescribeUserScramCredentialsResponse,
-  describeUserScramCredentialsApiKey,
-  encodeAlterUserScramCredentialsRequest,
-  encodeDescribeUserScramCredentialsRequest,
-  type KafkaAlterUserScramCredentialsResponse,
-  type KafkaDescribeUserScramCredentialsResponse,
-  type KafkaScramCredentialDeletionInput,
-  type KafkaScramCredentialUpsertionInput,
-  type KafkaScramMechanismName,
-} from '../protocol/scram-admin.js';
-import {
-  aclsMaxVersion,
-  aclsMinVersion,
-  createAclsApiKey,
-  decodeCreateAclsResponse,
-  decodeDeleteAclsResponse,
-  decodeDescribeAclsResponse,
-  deleteAclsApiKey,
-  describeAclsApiKey,
-  encodeCreateAclsRequest,
-  encodeDeleteAclsRequest,
-  encodeDescribeAclsRequest,
-  type KafkaAclBinding,
-  type KafkaAclFilter,
-  type KafkaCreateAclsResponse,
-  type KafkaDeleteAclsResponse,
-  type KafkaDescribeAclsResponse,
-} from '../protocol/acl.js';
-import {
-  alterClientQuotasApiKey,
-  clientQuotasMaxVersion,
-  clientQuotasMinVersion,
-  decodeAlterClientQuotasResponse,
-  decodeDescribeClientQuotasResponse,
-  describeClientQuotasApiKey,
-  encodeAlterClientQuotasRequest,
-  encodeDescribeClientQuotasRequest,
-  type KafkaAlterClientQuotasRequest,
-  type KafkaAlterClientQuotasResponse,
-  type KafkaDescribeClientQuotasRequest,
-  type KafkaDescribeClientQuotasResponse,
-} from '../protocol/client-quotas.js';
+import { requestHeaderVersionForApi as requestHeaderVersion, responseHeaderVersionForApi as responseHeaderVersion } from '../protocol/frame.js';
+import { apiVersionsKey, decodeApiVersionsBody, decodeApiVersionsResponseBody, encodeApiVersionsRequestBodyV3, negotiateApiVersion, type KafkaApiVersion } from '../protocol/api-versions.js';
+import { decodeMetadataResponse, decodeMetadataResponseV1, encodeMetadataRequest, type KafkaMetadata, type KafkaMetadataTopicInput } from '../protocol/metadata.js';
+import { decodeDescribeTopicPartitionsResponse, describeTopicPartitionsApiKey, encodeDescribeTopicPartitionsRequest, type KafkaDescribeTopicPartitionsRequest, type KafkaDescribeTopicPartitionsResponse } from '../protocol/topic-partitions.js';
+import { decodeDescribeClusterResponse, describeClusterApiKey, describeClusterBrokerEndpoint, describeClusterControllerEndpoint, describeClusterMaxVersion, describeClusterMinVersion, encodeDescribeClusterRequest, type KafkaDescribeClusterRequest, type KafkaDescribeClusterResponse } from '../protocol/describe-cluster.js';
+import { decodeDescribeProducersResponse, describeProducersApiKey, encodeDescribeProducersRequest, type KafkaDescribeProducersRequest, type KafkaDescribeProducersResponse } from '../protocol/describe-producers.js';
+import { decodeDescribeLogDirsResponse, describeLogDirsApiKey, describeLogDirsMaxVersion, describeLogDirsMinVersion, encodeDescribeLogDirsRequest, type KafkaDescribeLogDirsRequestTopic, type KafkaDescribeLogDirsResponse } from '../protocol/log-dirs.js';
+import { alterReplicaLogDirsApiKey, alterReplicaLogDirsMaxVersion, alterReplicaLogDirsMinVersion, decodeAlterReplicaLogDirsResponse, encodeAlterReplicaLogDirsRequest, type KafkaAlterReplicaLogDirsResponse } from '../protocol/alter-replica-log-dirs.js';
+import { electLeadersApiKey, electLeadersMaxVersion, electLeadersMinVersion, encodeElectLeadersRequest, decodeElectLeadersResponse, preferredLeaderElection, uncleanLeaderElection, type KafkaElectLeadersResponse } from '../protocol/elect-leaders.js';
+import { alterPartitionReassignmentsApiKey, alterPartitionReassignmentsMaxVersion, alterPartitionReassignmentsMinVersion, decodeAlterPartitionReassignmentsResponse, decodeListPartitionReassignmentsResponse, encodeAlterPartitionReassignmentsRequest, encodeListPartitionReassignmentsRequest, listPartitionReassignmentsApiKey, listPartitionReassignmentsMaxVersion, listPartitionReassignmentsMinVersion, type KafkaAlterPartitionReassignmentsRequest, type KafkaAlterPartitionReassignmentsResponse, type KafkaListPartitionReassignmentsRequest, type KafkaListPartitionReassignmentsResponse } from '../protocol/partition-reassignments.js';
+import { decodeDescribeTransactionsResponse, decodeListTransactionsResponse, describeTransactionsApiKey, describeTransactionsMaxVersion, describeTransactionsMinVersion, encodeDescribeTransactionsRequest, encodeListTransactionsRequest, listTransactionsApiKey, listTransactionsMaxVersion, listTransactionsMinVersion, type KafkaDescribeTransactionsRequest, type KafkaDescribeTransactionsResponse, type KafkaDescribeTransactionState, type KafkaListTransactionsRequest, type KafkaListTransactionsResponse } from '../protocol/transaction-admin.js';
+import { decodeDescribeQuorumResponse, describeQuorumApiKey, describeQuorumMaxVersion, describeQuorumMinVersion, encodeDescribeQuorumRequest, type KafkaDescribeQuorumResponse } from '../protocol/describe-quorum.js';
+import { type KafkaUpdateFeaturesOptions, type KafkaUpdateFeaturesResponse } from '../protocol/update-features.js';
+import { decodeUnregisterBrokerResponse, encodeUnregisterBrokerRequest, unregisterBrokerApiKey, unregisterBrokerMaxVersion } from '../protocol/broker-lifecycle.js';
+import { decodeControllerLifecycleResponse, encodeControllerRegistrationRequest, encodeUnregisterControllerRequest, controllerRegistrationApiKey, controllerRegistrationMaxVersion, unregisterControllerApiKey, unregisterControllerMaxVersion, type KafkaControllerRegistrationRequest } from '../protocol/controller-lifecycle.js';
+import { type KafkaCreateDelegationTokenRequest, type KafkaCreateDelegationTokenResponse, type KafkaDescribeDelegationTokenRequest, type KafkaDescribeDelegationTokenResponse, type KafkaExpireDelegationTokenRequest, type KafkaExpireDelegationTokenResponse, type KafkaRenewDelegationTokenRequest, type KafkaRenewDelegationTokenResponse } from '../protocol/delegation-token.js';
+import { addRaftVoterApiKey, addRaftVoterMaxVersion, decodeAddRaftVoterResponse, decodeRemoveRaftVoterResponse, encodeAddRaftVoterRequest, encodeRemoveRaftVoterRequest, removeRaftVoterApiKey, removeRaftVoterMaxVersion, type KafkaAddRaftVoterRequest, type KafkaAddRaftVoterResponse, type KafkaRemoveRaftVoterRequest, type KafkaRemoveRaftVoterResponse } from '../protocol/raft-voters.js';
+import { decodeProduceResponse, encodeProduceRequest, encodeRecordBatch, produceApiKey, produceApiMaxVersion, produceApiVersion, type KafkaCompressionCodec, type KafkaProduceMessage } from '../protocol/produce.js';
+import { decodeInitProducerIdResponse, encodeInitProducerIdRequest, initProducerIdApiKey, initProducerIdApiMaxVersion, initProducerIdApiMinVersion } from '../protocol/producer-id.js';
+import { decodeAddOffsetsToTxnResponse, decodeAddPartitionsToTxnResponse, decodeEndTxnResponse, decodeTxnOffsetCommitResponse, encodeAddOffsetsToTxnRequest, encodeAddPartitionsToTxnRequest, encodeEndTxnRequest, encodeTxnOffsetCommitRequest, addOffsetsToTxnApiKey, addOffsetsToTxnApiMaxVersion, addPartitionsToTxnApiKey, addPartitionsToTxnApiMaxVersion, endTxnApiKey, endTxnApiMaxVersion, txnOffsetCommitApiKey, txnOffsetCommitApiMaxVersion, type KafkaTxnOffsetCommitTopic } from '../protocol/transaction.js';
+import { decodeFindCoordinatorResponseV1, encodeFindCoordinatorRequestV1, findCoordinatorApiKey, type KafkaCoordinator } from '../protocol/consumer.js';
+import { type KafkaConsumerGroupHeartbeatRequest, type KafkaConsumerGroupHeartbeatResponse } from '../protocol/consumer-group.js';
+import { type KafkaDescribedConsumerGroup } from '../protocol/consumer-group-admin.js';
+import { type KafkaShareGroupDescribeRequest, type KafkaShareGroupHeartbeatRequest, type KafkaShareGroupHeartbeatResponse, type KafkaDescribedShareGroup } from '../protocol/share.js';
+import { type KafkaStreamsGroupHeartbeatRequest, type KafkaStreamsGroupHeartbeatResponse, type KafkaStreamsGroupDescribedGroup, type KafkaStreamsGroupTopologyDescriptionUpdateRequest, type KafkaStreamsGroupTopologyDescriptionUpdateResponse } from '../protocol/streams-group.js';
+import { type KafkaAlterShareGroupOffsetsRequest, type KafkaAlterShareGroupOffsetsResponse, type KafkaDeleteShareGroupOffsetsRequest, type KafkaDeleteShareGroupOffsetsResponse } from '../protocol/share-offsets.js';
+import { type KafkaCreatePartitionsRequestTopic, type KafkaCreatePartitionsResponse, type KafkaCreateTopicsRequestTopic, type KafkaCreateTopicsResponse, type KafkaDeleteTopicsResponse } from '../protocol/admin.js';
+import { KafkaConnection, type KafkaResponse, type KafkaTLSOptions } from '../network/kafka-connection.js';
+import { type KafkaDescribeConfigsResponse, type KafkaAlterConfigsRequest, type KafkaAlterConfigsResponse, type KafkaIncrementalAlterConfigsRequest, type KafkaIncrementalAlterConfigsResponse } from '../protocol/configs.js';
+import { type KafkaListConfigResourcesRequest, type KafkaListConfigResourcesResponse } from '../protocol/config-resources.js';
+import { type KafkaGetTelemetrySubscriptionsRequest, type KafkaGetTelemetrySubscriptionsResponse, type KafkaPushTelemetryRequest, type KafkaPushTelemetryResponse } from '../protocol/telemetry.js';
+import { type KafkaAlterUserScramCredentialsResponse, type KafkaDescribeUserScramCredentialsResponse, type KafkaScramCredentialDeletionInput, type KafkaScramCredentialUpsertionInput, type KafkaScramMechanismName } from '../protocol/scram-admin.js';
+import { type KafkaAclBinding, type KafkaAclFilter, type KafkaCreateAclsResponse, type KafkaDeleteAclsResponse, type KafkaDescribeAclsResponse } from '../protocol/acl.js';
+import { type KafkaAlterClientQuotasRequest, type KafkaAlterClientQuotasResponse, type KafkaDescribeClientQuotasRequest, type KafkaDescribeClientQuotasResponse } from '../protocol/client-quotas.js';
 import type { KafkaBroker } from '../protocol/metadata.js';
-import {
-  decodeDeleteGroupsResponse,
-  decodeDescribeGroupsResponse,
-  decodeListGroupsResponse,
-  deleteGroupsApiKey,
-  describeGroupsApiKey,
-  encodeDeleteGroupsRequest,
-  encodeDescribeGroupsRequest,
-  encodeListGroupsRequest,
-  listGroupsApiKey,
-  type KafkaDeletedGroup,
-  type KafkaDescribedGroup,
-  type KafkaListedGroup,
-} from '../protocol/group-admin.js';
-import {
-  decodeOffsetDeleteResponseV0,
-  encodeOffsetDeleteRequestV0,
-  offsetDeleteApiKey,
-  offsetDeleteApiVersion,
-  type KafkaOffsetDeleteRequestTopic,
-  type KafkaOffsetDeleteResponse,
-} from '../protocol/offset-admin.js';
+import { type KafkaDeletedGroup, type KafkaDescribedGroup, type KafkaListedGroup } from '../protocol/group-admin.js';
+import { type KafkaOffsetDeleteRequestTopic, type KafkaOffsetDeleteResponse } from '../protocol/offset-admin.js';
 import { KafkaConsumer, type KafkaConsumerOptions } from './kafka-consumer.js';
+import { KafkaAdminApi } from './kafka-admin-api.js';
 import { authenticateKafkaConnection, type KafkaSASLOptions } from './sasl.js';
 
 const metadataApiKey = 3;
@@ -1120,6 +736,8 @@ export class KafkaClient {
   private transactionProducerIdentity: { readonly producerId: bigint; readonly producerEpoch: number } | undefined;
   private transactionFailure: Error | undefined;
   private nextPartition = 0;
+  /** @internal */
+  private readonly adminApi: KafkaAdminApi;
 
   constructor(options: KafkaClientOptions) {
     const brokers = options.brokers ?? [];
@@ -1178,6 +796,29 @@ export class KafkaClient {
         ? undefined
         : options.tls;
     this.saslOptions = options.sasl;
+    this.adminApi = new KafkaAdminApi({
+      requestTimeoutMs: this.requestTimeoutMs,
+      metadataApiKey,
+      brokerErrorNames,
+      metadataRequestBody: (topics, apiVersion) => metadataRequestBody(topics, apiVersion),
+      scramMechanismId: (mechanism) => scramMechanismId(mechanism),
+      validateScramCredentialInput: (input) => validateScramCredentialInput(input),
+      deriveScramSaltedPassword: (password, salt, iterations, mechanism) =>
+        deriveScramSaltedPassword(password, salt, iterations, mechanism),
+      fetchMetadata: (topics, requestTimeoutMs) => this.fetchMetadata(topics, requestTimeoutMs),
+      produceError: (errorCode, topic, partition) => this.produceError(errorCode, topic, partition),
+      requestToBroker: (broker, apiKey, versions, body, expectResponse, requestOptions) =>
+        this.requestToBroker(broker, apiKey, versions, body, expectResponse, requestOptions),
+      requestBootstrapBroker: (apiKey, versions, body, requestOptions) =>
+        this.requestBootstrapBroker(apiKey, versions, body, requestOptions),
+      requestBroker: (broker, apiKey, versions, body, requestOptions) =>
+        this.requestBroker(broker, apiKey, versions, body, requestOptions),
+      requestBrokerWithVersion: (broker, apiKey, versions, bodyForVersion, requestOptions) =>
+        this.requestBrokerWithVersion(broker, apiKey, versions, bodyForVersion, requestOptions),
+      requestAdminBroker: (apiKey, versions, body) => this.requestAdminBroker(apiKey, versions, body),
+      requestAdminBrokerWithVersion: (apiKey, versions, bodyForVersion) =>
+        this.requestAdminBrokerWithVersion(apiKey, versions, bodyForVersion),
+    });
   }
 
   get connected(): boolean {
@@ -2564,1027 +2205,217 @@ export class KafkaClient {
 
   /** @internal */
   async deleteRecords(options: KafkaDeleteRecordsOptions): Promise<readonly KafkaDeleteRecordsResult[]> {
-    const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff) {
-      throw new KafkaProtocolError('DeleteRecords timeout must be a non-negative INT32');
-    }
-    const seen = new Set<string>();
-    for (const partition of options.partitions) {
-      if (!partition.topic || partition.topic.length > 249 || !/^[a-zA-Z0-9._-]+$/u.test(partition.topic) ||
-        partition.topic === '.' || partition.topic === '..' ||
-        !Number.isSafeInteger(partition.partition) || partition.partition < 0 ||
-        partition.offset < -1n || partition.offset > 0x7fff_ffff_ffff_ffffn) {
-        throw new KafkaProtocolError('DeleteRecords contains an invalid topic, partition, or offset');
-      }
-      const key = JSON.stringify([partition.topic, partition.partition]);
-      if (seen.has(key)) {
-        throw new KafkaProtocolError(
-          `DeleteRecords contains duplicate ${partition.topic} partition ${partition.partition}`,
-        );
-      }
-      seen.add(key);
-    }
-    if (options.partitions.length === 0) {
-      return [];
-    }
-
-    const metadata = await this.fetchMetadata();
-    const brokers = new Map(metadata.brokers.map((broker) => [broker.nodeId, broker]));
-    const requestsByBroker = new Map<number, {
-      readonly broker: KafkaBroker;
-      readonly topics: Map<string, Array<{ readonly partitionIndex: number; readonly offset: bigint }>>;
-    }>();
-    for (const requested of options.partitions) {
-      const topicMetadata = metadata.topics.find(({ name }) => name === requested.topic);
-      if (!topicMetadata) {
-        throw this.produceError(3, requested.topic, requested.partition);
-      }
-      if (topicMetadata.errorCode !== 0) {
-        throw this.produceError(topicMetadata.errorCode, requested.topic, requested.partition);
-      }
-      const partitionMetadata = topicMetadata.partitions.find(({ partitionIndex }) =>
-        partitionIndex === requested.partition);
-      if (!partitionMetadata) {
-        throw this.produceError(3, requested.topic, requested.partition);
-      }
-      if (partitionMetadata.errorCode !== 0) {
-        throw this.produceError(partitionMetadata.errorCode, requested.topic, requested.partition);
-      }
-      if (partitionMetadata.leaderId < 0) {
-        throw this.produceError(5, requested.topic, requested.partition);
-      }
-      const broker = brokers.get(partitionMetadata.leaderId);
-      if (!broker) {
-        throw new KafkaProtocolError(`Kafka metadata has no address for leader ${partitionMetadata.leaderId}`);
-      }
-      const request = requestsByBroker.get(broker.nodeId) ?? { broker, topics: new Map() };
-      const topicPartitions = request.topics.get(requested.topic) ?? [];
-      topicPartitions.push({ partitionIndex: requested.partition, offset: requested.offset });
-      request.topics.set(requested.topic, topicPartitions);
-      requestsByBroker.set(broker.nodeId, request);
-    }
-
-    const resultsByPartition = new Map<string, KafkaDeleteRecordsResult>();
-    await Promise.all([...requestsByBroker.values()].map(async ({ broker, topics }) => {
-      const requestTopics: KafkaDeleteRecordsRequestTopic[] = [...topics].map(([name, partitions]) => ({
-        name,
-        partitions,
-      }));
-      const response = await this.requestToBroker(
-        broker,
-        deleteRecordsApiKey,
-        { minimum: deleteRecordsApiVersion, maximum: deleteRecordsApiVersion },
-        encodeDeleteRecordsRequestV1(requestTopics, timeoutMs),
-      );
-      if (!response) {
-        throw new KafkaProtocolError('Kafka broker returned no DeleteRecords response');
-      }
-      const decoded = decodeDeleteRecordsResponseV1(response.body);
-      for (const topic of decoded.topics) {
-        for (const partition of topic.partitions) {
-          if (partition.errorCode !== 0) {
-            throw this.produceError(partition.errorCode, topic.name, partition.partitionIndex);
-          }
-          const key = JSON.stringify([topic.name, partition.partitionIndex]);
-          resultsByPartition.set(key, {
-            topic: topic.name,
-            partition: partition.partitionIndex,
-            lowWatermark: partition.lowWatermark,
-          });
-        }
-      }
-    }));
-    return options.partitions.map(({ topic, partition }) => {
-      const result = resultsByPartition.get(JSON.stringify([topic, partition]));
-      if (!result) {
-        throw new KafkaProtocolError(`DeleteRecords response omitted ${topic} partition ${partition}`);
-      }
-      return result;
-    });
+    return this.adminApi.deleteRecords(options);
   }
 
   /** @internal */
   async createTopics(options: KafkaCreateTopicsOptions): Promise<KafkaCreateTopicsResponse> {
-    const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
-    const body = encodeCreateTopicsRequestV2(options.topics, {
-      timeoutMs,
-      validateOnly: options.validateOnly ?? false,
-    });
-    const response = await this.requestAdminBroker(
-      createTopicsApiKey,
-      { minimum: createTopicsApiVersion, maximum: createTopicsApiVersion },
-      body,
-    );
-    return decodeCreateTopicsResponseV2(response.body);
+    return this.adminApi.createTopics(options);
   }
 
   /** @internal */
   async createPartitions(
     options: KafkaCreatePartitionsOptions,
   ): Promise<KafkaCreatePartitionsResponse> {
-    const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
-    const body = encodeCreatePartitionsRequestV1(options.topics, {
-      timeoutMs,
-      validateOnly: options.validateOnly ?? false,
-    });
-    const response = await this.requestAdminBroker(
-      createPartitionsApiKey,
-      { minimum: 0, maximum: createPartitionsApiVersion },
-      body,
-    );
-    return decodeCreatePartitionsResponseV1(response.body);
+    return this.adminApi.createPartitions(options);
   }
 
   /** @internal */
   async deleteTopics(options: KafkaDeleteTopicsOptions): Promise<KafkaDeleteTopicsResponse> {
-    const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
-    const body = encodeDeleteTopicsRequestV1(options.topics, timeoutMs);
-    const response = await this.requestAdminBroker(
-      deleteTopicsApiKey,
-      { minimum: 1, maximum: deleteTopicsApiVersion },
-      body,
-    );
-    return decodeDeleteTopicsResponseV1(response.body);
+    return this.adminApi.deleteTopics(options);
   }
 
   /** @internal */
   async describeAcls(filter: KafkaAclFilter): Promise<KafkaDescribeAclsResponse> {
-    const result = await this.requestAdminBrokerWithVersion(describeAclsApiKey, {
-      minimum: aclsMinVersion,
-      maximum: aclsMaxVersion,
-    }, (apiVersion) => encodeDescribeAclsRequest(apiVersion, { filter }));
-    const response = decodeDescribeAclsResponse(result.apiVersion, result.response.body);
-    if (response.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(response.errorCode) ?? `Kafka error ${response.errorCode}`;
-      throw new KafkaBrokerError(response.errorCode,
-        `Kafka DescribeAcls failed: ${response.errorMessage ?? errorName}`);
-    }
-    return response;
+    return this.adminApi.describeAcls(filter);
   }
 
   /** @internal */
   async describeClientQuotas(
     request: KafkaDescribeClientQuotasRequest,
   ): Promise<KafkaDescribeClientQuotasResponse> {
-    const result = await this.requestAdminBrokerWithVersion(describeClientQuotasApiKey, {
-      minimum: clientQuotasMinVersion,
-      maximum: clientQuotasMaxVersion,
-    }, (apiVersion) => encodeDescribeClientQuotasRequest(apiVersion, request));
-    const response = decodeDescribeClientQuotasResponse(result.apiVersion, result.response.body);
-    if (response.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(response.errorCode) ?? `Kafka error ${response.errorCode}`;
-      throw new KafkaBrokerError(response.errorCode,
-        `Kafka DescribeClientQuotas failed: ${response.errorMessage ?? errorName}`);
-    }
-    return response;
+    return this.adminApi.describeClientQuotas(request);
   }
 
   /** @internal */
   async alterClientQuotas(request: KafkaAlterClientQuotasRequest): Promise<KafkaAlterClientQuotasResponse> {
-    const result = await this.requestAdminBrokerWithVersion(alterClientQuotasApiKey, {
-      minimum: clientQuotasMinVersion,
-      maximum: clientQuotasMaxVersion,
-    }, (apiVersion) => encodeAlterClientQuotasRequest(apiVersion, request));
-    return decodeAlterClientQuotasResponse(result.apiVersion, result.response.body);
+    return this.adminApi.alterClientQuotas(request);
   }
 
   /** @internal */
   async createAcls(options: KafkaCreateAclsOptions): Promise<KafkaCreateAclsResponse> {
-    const result = await this.requestAdminBrokerWithVersion(createAclsApiKey, {
-      minimum: aclsMinVersion,
-      maximum: aclsMaxVersion,
-    }, (apiVersion) => encodeCreateAclsRequest(apiVersion, { creations: options.creations }));
-    return decodeCreateAclsResponse(result.apiVersion, result.response.body);
+    return this.adminApi.createAcls(options);
   }
 
   /** @internal */
   async deleteAcls(options: KafkaDeleteAclsOptions): Promise<KafkaDeleteAclsResponse> {
-    const result = await this.requestAdminBrokerWithVersion(deleteAclsApiKey, {
-      minimum: aclsMinVersion,
-      maximum: aclsMaxVersion,
-    }, (apiVersion) => encodeDeleteAclsRequest(apiVersion, { filters: options.filters }));
-    return decodeDeleteAclsResponse(result.apiVersion, result.response.body);
+    return this.adminApi.deleteAcls(options);
   }
 
   /** @internal */
   async updateFeatures(options: KafkaUpdateFeaturesOptions): Promise<KafkaUpdateFeaturesResponse> {
-    const result = await this.requestAdminBrokerWithVersion(updateFeaturesApiKey, {
-      minimum: 0,
-      maximum: updateFeaturesMaxVersion,
-    }, (apiVersion) => encodeUpdateFeaturesRequest(apiVersion, {
-      timeoutMs: options.timeoutMs ?? this.requestTimeoutMs,
-      featureUpdates: options.featureUpdates,
-      validateOnly: options.validateOnly ?? false,
-    }));
-    const response = decodeUpdateFeaturesResponse(result.apiVersion, result.response.body);
-    if (response.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(response.errorCode) ?? `Kafka error ${response.errorCode}`;
-      throw new KafkaBrokerError(response.errorCode,
-        `Kafka UpdateFeatures failed: ${response.errorMessage ?? errorName}`);
-    }
-    const failedFeature = response.results.find(({ errorCode }) => errorCode !== 0);
-    if (failedFeature) {
-      const errorName = brokerErrorNames.get(failedFeature.errorCode) ?? `Kafka error ${failedFeature.errorCode}`;
-      throw new KafkaBrokerError(failedFeature.errorCode,
-        `Kafka UpdateFeatures failed for ${failedFeature.feature}: ${failedFeature.errorMessage ?? errorName}`);
-    }
-    return response;
+    return this.adminApi.updateFeatures(options);
   }
 
   /** @internal */
   async describeUserScramCredentials(
     users?: readonly string[],
   ): Promise<KafkaDescribeUserScramCredentialsResponse> {
-    const result = await this.requestAdminBrokerWithVersion(describeUserScramCredentialsApiKey, {
-      minimum: 0,
-      maximum: 0,
-    }, () => encodeDescribeUserScramCredentialsRequest(0, { users: users ?? null }));
-    const response = decodeDescribeUserScramCredentialsResponse(result.apiVersion, result.response.body);
-    if (response.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(response.errorCode) ?? `Kafka error ${response.errorCode}`;
-      throw new KafkaBrokerError(response.errorCode,
-        `Kafka DescribeUserScramCredentials failed: ${response.errorMessage ?? errorName}`);
-    }
-    return response;
+    return this.adminApi.describeUserScramCredentials(users);
   }
 
   /** @internal */
   async alterUserScramCredentials(
     options: KafkaAlterUserScramCredentialsOptions,
   ): Promise<KafkaAlterUserScramCredentialsResponse> {
-    const deletions = (options.deletions ?? []).map(({ name, mechanism }) => ({
-      name,
-      mechanism: scramMechanismId(mechanism),
-    }));
-    const upsertions = [];
-    for (const upsertion of options.upsertions ?? []) {
-      validateScramCredentialInput(upsertion);
-      const iterations = upsertion.iterations ?? 4_096;
-      const salt = randomBytes(32);
-      const mechanism = scramMechanismId(upsertion.mechanism);
-      const saltedPassword = await deriveScramSaltedPassword(upsertion.password, salt, iterations, mechanism);
-      upsertions.push({
-        name: upsertion.name,
-        mechanism,
-        iterations,
-        salt,
-        saltedPassword,
-      });
-    }
-    let body: Uint8Array;
-    try {
-      body = encodeAlterUserScramCredentialsRequest(0, { deletions, upsertions });
-    } finally {
-      for (const upsertion of upsertions) {
-        upsertion.saltedPassword.fill(0);
-      }
-    }
-    try {
-      const result = await this.requestAdminBrokerWithVersion(alterUserScramCredentialsApiKey, {
-        minimum: 0,
-        maximum: 0,
-      }, () => body);
-      return decodeAlterUserScramCredentialsResponse(result.apiVersion, result.response.body);
-    } finally {
-      body.fill(0);
-    }
+    return this.adminApi.alterUserScramCredentials(options);
   }
 
   /** @internal */
   async createDelegationToken(
     request: KafkaCreateDelegationTokenRequest,
   ): Promise<KafkaCreateDelegationTokenResponse> {
-    const result = await this.requestAdminBrokerWithVersion(createDelegationTokenApiKey, {
-      minimum: createDelegationTokenMinVersion,
-      maximum: createDelegationTokenMaxVersion,
-    }, (apiVersion) => encodeCreateDelegationTokenRequest(apiVersion, request));
-    const response = decodeCreateDelegationTokenResponse(result.apiVersion, result.response.body);
-    if (response.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(response.errorCode) ?? `Kafka error ${response.errorCode}`;
-      throw new KafkaBrokerError(response.errorCode, `Kafka CreateDelegationToken failed: ${errorName}`);
-    }
-    return response;
+    return this.adminApi.createDelegationToken(request);
   }
 
   /** @internal */
   async renewDelegationToken(
     request: KafkaRenewDelegationTokenRequest,
   ): Promise<KafkaRenewDelegationTokenResponse> {
-    const result = await this.requestAdminBrokerWithVersion(renewDelegationTokenApiKey, {
-      minimum: renewDelegationTokenMinVersion,
-      maximum: renewDelegationTokenMaxVersion,
-    }, (apiVersion) => encodeRenewDelegationTokenRequest(apiVersion, request));
-    const response = decodeRenewDelegationTokenResponse(result.apiVersion, result.response.body);
-    if (response.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(response.errorCode) ?? `Kafka error ${response.errorCode}`;
-      throw new KafkaBrokerError(response.errorCode, `Kafka RenewDelegationToken failed: ${errorName}`);
-    }
-    return response;
+    return this.adminApi.renewDelegationToken(request);
   }
 
   /** @internal */
   async expireDelegationToken(
     request: KafkaExpireDelegationTokenRequest,
   ): Promise<KafkaExpireDelegationTokenResponse> {
-    const result = await this.requestAdminBrokerWithVersion(expireDelegationTokenApiKey, {
-      minimum: expireDelegationTokenMinVersion,
-      maximum: expireDelegationTokenMaxVersion,
-    }, (apiVersion) => encodeExpireDelegationTokenRequest(apiVersion, request));
-    const response = decodeExpireDelegationTokenResponse(result.apiVersion, result.response.body);
-    if (response.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(response.errorCode) ?? `Kafka error ${response.errorCode}`;
-      throw new KafkaBrokerError(response.errorCode, `Kafka ExpireDelegationToken failed: ${errorName}`);
-    }
-    return response;
+    return this.adminApi.expireDelegationToken(request);
   }
 
   /** @internal */
   async describeDelegationTokens(
     request: KafkaDescribeDelegationTokenRequest = { owners: null },
   ): Promise<KafkaDescribeDelegationTokenResponse> {
-    const result = await this.requestAdminBrokerWithVersion(describeDelegationTokenApiKey, {
-      minimum: describeDelegationTokenMinVersion,
-      maximum: describeDelegationTokenMaxVersion,
-    }, (apiVersion) => encodeDescribeDelegationTokenRequest(apiVersion, request));
-    const response = decodeDescribeDelegationTokenResponse(result.apiVersion, result.response.body);
-    if (response.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(response.errorCode) ?? `Kafka error ${response.errorCode}`;
-      throw new KafkaBrokerError(response.errorCode, `Kafka DescribeDelegationToken failed: ${errorName}`);
-    }
-    return response;
+    return this.adminApi.describeDelegationTokens(request);
   }
 
   /** @internal */
   async listGroups(options: KafkaListGroupsOptions = {}): Promise<readonly KafkaListedGroup[]> {
-    const metadata = await this.fetchMetadata();
-    const groupsById = new Map<string, KafkaListedGroup>();
-    await Promise.all(metadata.brokers.map(async (broker) => {
-      const { response, apiVersion } = await this.requestBrokerWithVersion(
-        broker,
-        listGroupsApiKey,
-        { minimum: 0, maximum: 5 },
-        (version) => encodeListGroupsRequest(version, options),
-      );
-      const result = decodeListGroupsResponse(apiVersion, response.body);
-      if (result.errorCode !== 0) {
-        const errorName = brokerErrorNames.get(result.errorCode) ?? `Kafka error ${result.errorCode}`;
-        throw new KafkaBrokerError(result.errorCode, `Kafka ListGroups failed: ${errorName}`);
-      }
-      for (const group of result.groups) {
-        groupsById.set(group.groupId, group);
-      }
-    }));
-    return [...groupsById.values()].sort((left, right) => left.groupId.localeCompare(right.groupId));
+    return this.adminApi.listGroups(options);
   }
 
   /** @internal */
   async consumerGroupHeartbeat(
     request: KafkaConsumerGroupHeartbeatRequest,
   ): Promise<KafkaConsumerGroupHeartbeatResponse> {
-    if (!request.groupId) {
-      throw new KafkaProtocolError('Kafka consumer group ID must not be empty');
-    }
-    const lookupResponse = await this.requestBootstrapBroker(
-      findCoordinatorApiKey,
-      { minimum: 1, maximum: 1 },
-      encodeFindCoordinatorRequestV1(request.groupId, 0),
-    );
-    const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-    if (lookup.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-      throw new KafkaBrokerError(lookup.errorCode, `Kafka consumer group coordinator lookup failed: ${errorName}`);
-    }
-    const { response, apiVersion } = await this.requestBrokerWithVersion(
-      lookup.coordinator,
-      consumerGroupHeartbeatApiKey,
-      { minimum: 0, maximum: 1 },
-      (version) => encodeConsumerGroupHeartbeatRequest(version, request),
-    );
-    return decodeConsumerGroupHeartbeatResponse(apiVersion, response.body);
+    return this.adminApi.consumerGroupHeartbeat(request);
   }
 
   /** @internal */
   async shareGroupHeartbeat(
     request: KafkaShareGroupHeartbeatRequest,
   ): Promise<KafkaShareGroupHeartbeatResponse> {
-    if (!request.groupId) {
-      throw new KafkaProtocolError('Kafka share group ID must not be empty');
-    }
-    const lookupResponse = await this.requestBootstrapBroker(
-      findCoordinatorApiKey,
-      { minimum: 1, maximum: 1 },
-      encodeFindCoordinatorRequestV1(request.groupId, 0),
-    );
-    const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-    if (lookup.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-      throw new KafkaBrokerError(lookup.errorCode, `Kafka share group coordinator lookup failed: ${errorName}`);
-    }
-    const { response, apiVersion } = await this.requestBrokerWithVersion(
-      lookup.coordinator,
-      shareGroupHeartbeatApiKey,
-      { minimum: 1, maximum: 1 },
-      (version) => encodeShareGroupHeartbeatRequest(version, request),
-    );
-    return decodeShareGroupHeartbeatResponse(apiVersion, response.body);
+    return this.adminApi.shareGroupHeartbeat(request);
   }
 
   /** @internal */
   async streamsGroupHeartbeat(
     request: KafkaStreamsGroupHeartbeatRequest,
   ): Promise<KafkaStreamsGroupHeartbeatResponse> {
-    if (!request.groupId) {
-      throw new KafkaProtocolError('Kafka streams group ID must not be empty');
-    }
-    const lookupResponse = await this.requestBootstrapBroker(
-      findCoordinatorApiKey,
-      { minimum: 1, maximum: 1 },
-      encodeFindCoordinatorRequestV1(request.groupId, 0),
-    );
-    const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-    if (lookup.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-      throw new KafkaBrokerError(lookup.errorCode, `Kafka streams group coordinator lookup failed: ${errorName}`);
-    }
-    const { response, apiVersion } = await this.requestBrokerWithVersion(
-      lookup.coordinator,
-      streamsGroupHeartbeatApiKey,
-      { minimum: 0, maximum: 1 },
-      (version) => encodeStreamsGroupHeartbeatRequest(version, request),
-    );
-    return decodeStreamsGroupHeartbeatResponse(apiVersion, response.body);
+    return this.adminApi.streamsGroupHeartbeat(request);
   }
 
   /** @internal */
   async streamsGroupTopologyDescriptionUpdate(
     request: KafkaStreamsGroupTopologyDescriptionUpdateRequest,
   ): Promise<KafkaStreamsGroupTopologyDescriptionUpdateResponse> {
-    if (!request.groupId) {
-      throw new KafkaProtocolError('Kafka streams group ID must not be empty');
-    }
-    const lookupResponse = await this.requestBootstrapBroker(
-      findCoordinatorApiKey,
-      { minimum: 1, maximum: 1 },
-      encodeFindCoordinatorRequestV1(request.groupId, 0),
-    );
-    const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-    if (lookup.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-      throw new KafkaBrokerError(lookup.errorCode, `Kafka streams group coordinator lookup failed: ${errorName}`);
-    }
-    const { response, apiVersion } = await this.requestBrokerWithVersion(
-      lookup.coordinator,
-      streamsGroupTopologyDescriptionUpdateApiKey,
-      { minimum: 0, maximum: 0 },
-      (version) => encodeStreamsGroupTopologyDescriptionUpdateRequest(version, request),
-    );
-    return decodeStreamsGroupTopologyDescriptionUpdateResponse(apiVersion, response.body);
+    return this.adminApi.streamsGroupTopologyDescriptionUpdate(request);
   }
 
   /** @internal */
   async describeShareGroups(
     options: KafkaShareGroupDescribeRequest,
   ): Promise<readonly KafkaDescribedShareGroup[]> {
-    if (options.groupIds.length === 0) {
-      return [];
-    }
-    const groupsByCoordinator = new Map<number, {
-      readonly coordinator: KafkaCoordinator;
-      readonly groupIds: string[];
-    }>();
-    await Promise.all(options.groupIds.map(async (groupId) => {
-      const lookupResponse = await this.requestBootstrapBroker(
-        findCoordinatorApiKey,
-        { minimum: 1, maximum: 1 },
-        encodeFindCoordinatorRequestV1(groupId, 0),
-      );
-      const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-      if (lookup.errorCode !== 0) {
-        const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-        throw new KafkaBrokerError(lookup.errorCode, `Kafka share group coordinator lookup failed: ${errorName}`);
-      }
-      const entry = groupsByCoordinator.get(lookup.coordinator.nodeId) ?? {
-        coordinator: lookup.coordinator,
-        groupIds: [],
-      };
-      entry.groupIds.push(groupId);
-      groupsByCoordinator.set(lookup.coordinator.nodeId, entry);
-    }));
-
-    const described = new Map<string, KafkaDescribedShareGroup>();
-    await Promise.all([...groupsByCoordinator.values()].map(async ({ coordinator, groupIds }) => {
-      const requestOptions: KafkaShareGroupDescribeRequest = {
-        groupIds,
-        ...(options.includeAuthorizedOperations === undefined
-          ? {}
-          : { includeAuthorizedOperations: options.includeAuthorizedOperations }),
-      };
-      const { response, apiVersion } = await this.requestBrokerWithVersion(
-        coordinator,
-        shareGroupDescribeApiKey,
-        { minimum: 1, maximum: 1 },
-        (version) => encodeShareGroupDescribeRequest(version, requestOptions),
-      );
-      const result = decodeShareGroupDescribeResponse(apiVersion, response.body);
-      for (const group of result.groups) {
-        described.set(group.groupId, group);
-      }
-    }));
-    return options.groupIds.map((groupId) => {
-      const group = described.get(groupId);
-      if (!group) {
-        throw new KafkaProtocolError(`ShareGroupDescribe response omitted group ${groupId}`);
-      }
-      return group;
-    });
+    return this.adminApi.describeShareGroups(options);
   }
 
   /** @internal */
   async alterShareGroupOffsets(
     request: KafkaAlterShareGroupOffsetsRequest,
   ): Promise<KafkaAlterShareGroupOffsetsResponse> {
-    if (!request.groupId) {
-      throw new KafkaProtocolError('Kafka share group ID must not be empty');
-    }
-    const lookupResponse = await this.requestBootstrapBroker(
-      findCoordinatorApiKey,
-      { minimum: 1, maximum: 1 },
-      encodeFindCoordinatorRequestV1(request.groupId, 0),
-    );
-    const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-    if (lookup.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-      throw new KafkaBrokerError(lookup.errorCode, `Kafka share group coordinator lookup failed: ${errorName}`);
-    }
-    const { response, apiVersion } = await this.requestBrokerWithVersion(
-      lookup.coordinator,
-      alterShareGroupOffsetsApiKey,
-      { minimum: 0, maximum: 0 },
-      (version) => encodeAlterShareGroupOffsetsRequest(version, request),
-    );
-    return decodeAlterShareGroupOffsetsResponse(apiVersion, response.body);
+    return this.adminApi.alterShareGroupOffsets(request);
   }
 
   /** @internal */
   async deleteShareGroupOffsets(
     request: KafkaDeleteShareGroupOffsetsRequest,
   ): Promise<KafkaDeleteShareGroupOffsetsResponse> {
-    if (!request.groupId) {
-      throw new KafkaProtocolError('Kafka share group ID must not be empty');
-    }
-    const lookupResponse = await this.requestBootstrapBroker(
-      findCoordinatorApiKey,
-      { minimum: 1, maximum: 1 },
-      encodeFindCoordinatorRequestV1(request.groupId, 0),
-    );
-    const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-    if (lookup.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-      throw new KafkaBrokerError(lookup.errorCode, `Kafka share group coordinator lookup failed: ${errorName}`);
-    }
-    const { response, apiVersion } = await this.requestBrokerWithVersion(
-      lookup.coordinator,
-      deleteShareGroupOffsetsApiKey,
-      { minimum: 0, maximum: 0 },
-      (version) => encodeDeleteShareGroupOffsetsRequest(version, request),
-    );
-    return decodeDeleteShareGroupOffsetsResponse(apiVersion, response.body);
+    return this.adminApi.deleteShareGroupOffsets(request);
   }
 
   /** @internal */
   async describeGroups(options: KafkaDescribeGroupsOptions): Promise<readonly KafkaDescribedGroup[]> {
-    if (options.groupIds.length === 0) {
-      return [];
-    }
-    const groupsByCoordinator = new Map<number, {
-      readonly coordinator: KafkaCoordinator;
-      readonly groupIds: string[];
-    }>();
-    await Promise.all(options.groupIds.map(async (groupId) => {
-      const lookupResponse = await this.requestBootstrapBroker(
-        findCoordinatorApiKey,
-        { minimum: 1, maximum: 1 },
-        encodeFindCoordinatorRequestV1(groupId, 0),
-      );
-      const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-      if (lookup.errorCode !== 0) {
-        const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-        throw new KafkaBrokerError(lookup.errorCode, `Kafka group coordinator lookup failed: ${errorName}`);
-      }
-      const entry = groupsByCoordinator.get(lookup.coordinator.nodeId) ?? {
-        coordinator: lookup.coordinator,
-        groupIds: [],
-      };
-      entry.groupIds.push(groupId);
-      groupsByCoordinator.set(lookup.coordinator.nodeId, entry);
-    }));
-
-    const described = new Map<string, KafkaDescribedGroup>();
-    await Promise.all([...groupsByCoordinator.values()].map(async ({ coordinator, groupIds }) => {
-      const { response, apiVersion } = await this.requestBrokerWithVersion(
-        coordinator,
-        describeGroupsApiKey,
-        { minimum: 0, maximum: 6 },
-        (version) => encodeDescribeGroupsRequest(version, {
-          groupIds,
-          ...(options.includeAuthorizedOperations === undefined
-            ? {}
-            : { includeAuthorizedOperations: options.includeAuthorizedOperations }),
-        }),
-      );
-      const result = decodeDescribeGroupsResponse(apiVersion, response.body);
-      for (const group of result.groups) {
-        described.set(group.groupId, group);
-      }
-    }));
-    return options.groupIds.map((groupId) => {
-      const group = described.get(groupId);
-      if (!group) {
-        throw new KafkaProtocolError(`DescribeGroups response omitted group ${groupId}`);
-      }
-      return group;
-    });
+    return this.adminApi.describeGroups(options);
   }
 
   /** @internal */
   async describeConsumerGroups(
     options: KafkaDescribeConsumerGroupsOptions,
   ): Promise<readonly KafkaDescribedConsumerGroup[]> {
-    if (options.groupIds.length === 0) {
-      return [];
-    }
-    const groupsByCoordinator = new Map<number, {
-      readonly coordinator: KafkaCoordinator;
-      readonly groupIds: string[];
-    }>();
-    await Promise.all(options.groupIds.map(async (groupId) => {
-      const lookupResponse = await this.requestBootstrapBroker(
-        findCoordinatorApiKey,
-        { minimum: 1, maximum: 1 },
-        encodeFindCoordinatorRequestV1(groupId, 0),
-      );
-      const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-      if (lookup.errorCode !== 0) {
-        const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-        throw new KafkaBrokerError(lookup.errorCode, `Kafka consumer group coordinator lookup failed: ${errorName}`);
-      }
-      const entry = groupsByCoordinator.get(lookup.coordinator.nodeId) ?? {
-        coordinator: lookup.coordinator,
-        groupIds: [],
-      };
-      entry.groupIds.push(groupId);
-      groupsByCoordinator.set(lookup.coordinator.nodeId, entry);
-    }));
-
-    const described = new Map<string, KafkaDescribedConsumerGroup>();
-    await Promise.all([...groupsByCoordinator.values()].map(async ({ coordinator, groupIds }) => {
-      const { response, apiVersion } = await this.requestBrokerWithVersion(
-        coordinator,
-        consumerGroupDescribeApiKey,
-        { minimum: 0, maximum: 1 },
-        (version) => encodeConsumerGroupDescribeRequest(version, {
-          groupIds,
-          ...(options.includeAuthorizedOperations === undefined
-            ? {}
-            : { includeAuthorizedOperations: options.includeAuthorizedOperations }),
-        }),
-      );
-      const result: KafkaConsumerGroupDescribeResponse = decodeConsumerGroupDescribeResponse(apiVersion, response.body);
-      for (const group of result.groups) {
-        described.set(group.groupId, group);
-      }
-    }));
-    return options.groupIds.map((groupId) => {
-      const group = described.get(groupId);
-      if (!group) {
-        throw new KafkaProtocolError(`ConsumerGroupDescribe response omitted group ${groupId}`);
-      }
-      return group;
-    });
+    return this.adminApi.describeConsumerGroups(options);
   }
 
   /** @internal */
   async describeStreamsGroups(
     options: KafkaDescribeStreamsGroupsOptions,
   ): Promise<readonly KafkaStreamsGroupDescribedGroup[]> {
-    if (options.groupIds.length === 0) {
-      return [];
-    }
-    const groupsByCoordinator = new Map<number, {
-      readonly coordinator: KafkaCoordinator;
-      readonly groupIds: string[];
-    }>();
-    await Promise.all(options.groupIds.map(async (groupId) => {
-      const lookupResponse = await this.requestBootstrapBroker(
-        findCoordinatorApiKey,
-        { minimum: 1, maximum: 1 },
-        encodeFindCoordinatorRequestV1(groupId, 0),
-      );
-      const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-      if (lookup.errorCode !== 0) {
-        const errorName = brokerErrorNames.get(lookup.errorCode) ?? `Kafka error ${lookup.errorCode}`;
-        throw new KafkaBrokerError(lookup.errorCode, `Kafka streams group coordinator lookup failed: ${errorName}`);
-      }
-      const entry = groupsByCoordinator.get(lookup.coordinator.nodeId) ?? {
-        coordinator: lookup.coordinator,
-        groupIds: [],
-      };
-      entry.groupIds.push(groupId);
-      groupsByCoordinator.set(lookup.coordinator.nodeId, entry);
-    }));
-
-    const described = new Map<string, KafkaStreamsGroupDescribedGroup>();
-    await Promise.all([...groupsByCoordinator.values()].map(async ({ coordinator, groupIds }) => {
-      const request: KafkaStreamsGroupDescribeRequest = {
-        groupIds,
-        includeAuthorizedOperations: options.includeAuthorizedOperations ?? false,
-        ...(options.includeTopologyDescription === undefined
-          ? {}
-          : { includeTopologyDescription: options.includeTopologyDescription }),
-      };
-      const { response, apiVersion } = await this.requestBrokerWithVersion(
-        coordinator,
-        streamsGroupDescribeApiKey,
-        {
-          minimum: options.includeTopologyDescription ? 1 : 0,
-          maximum: 1,
-        },
-        (version) => encodeStreamsGroupDescribeRequest(version, request),
-      );
-      const result = decodeStreamsGroupDescribeResponse(apiVersion, response.body);
-      for (const group of result.groups) {
-        described.set(group.groupId, group);
-      }
-    }));
-    return options.groupIds.map((groupId) => {
-      const group = described.get(groupId);
-      if (!group) {
-        throw new KafkaProtocolError(`StreamsGroupDescribe response omitted group ${groupId}`);
-      }
-      return group;
-    });
+    return this.adminApi.describeStreamsGroups(options);
   }
 
   /** @internal */
   async deleteGroups(options: KafkaDeleteGroupsOptions): Promise<readonly KafkaDeletedGroup[]> {
-    const groupIds = [...new Set(options.groupIds)];
-    if (groupIds.length === 0) {
-      return [];
-    }
-    const groupsByCoordinator = new Map<number, {
-      readonly coordinator: KafkaCoordinator;
-      readonly groupIds: string[];
-    }>();
-    const results = new Map<string, KafkaDeletedGroup>();
-    await Promise.all(groupIds.map(async (groupId) => {
-      const lookupResponse = await this.requestBootstrapBroker(
-        findCoordinatorApiKey,
-        { minimum: 1, maximum: 1 },
-        encodeFindCoordinatorRequestV1(groupId, 0),
-      );
-      const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-      if (lookup.errorCode !== 0) {
-        results.set(groupId, { groupId, errorCode: lookup.errorCode });
-        return;
-      }
-      const entry = groupsByCoordinator.get(lookup.coordinator.nodeId) ?? {
-        coordinator: lookup.coordinator,
-        groupIds: [],
-      };
-      entry.groupIds.push(groupId);
-      groupsByCoordinator.set(lookup.coordinator.nodeId, entry);
-    }));
-
-    await Promise.all([...groupsByCoordinator.values()].map(async ({ coordinator, groupIds: coordinatorGroupIds }) => {
-      const { response, apiVersion } = await this.requestBrokerWithVersion(
-        coordinator,
-        deleteGroupsApiKey,
-        { minimum: 0, maximum: 3 },
-        (version) => encodeDeleteGroupsRequest(version, { groupIds: coordinatorGroupIds }),
-      );
-      const decoded = decodeDeleteGroupsResponse(apiVersion, response.body);
-      for (const result of decoded.results) {
-        results.set(result.groupId, result);
-      }
-    }));
-    return groupIds.map((groupId) => results.get(groupId) ?? {
-      groupId,
-      errorCode: 15,
-    });
+    return this.adminApi.deleteGroups(options);
   }
 
   /** @internal */
   async deleteOffsets(options: KafkaDeleteOffsetsOptions): Promise<KafkaOffsetDeleteResponse> {
-    if (options.groupId.length === 0) {
-      return { errorCode: 24, throttleTimeMs: 0, topics: [] };
-    }
-    const lookupResponse = await this.requestBootstrapBroker(
-      findCoordinatorApiKey,
-      { minimum: 1, maximum: 1 },
-      encodeFindCoordinatorRequestV1(options.groupId, 0),
-    );
-    const lookup = decodeFindCoordinatorResponseV1(lookupResponse.body);
-    if (lookup.errorCode !== 0) {
-      return { errorCode: lookup.errorCode, throttleTimeMs: lookup.throttleTimeMs, topics: [] };
-    }
-    const response = await this.requestBroker(
-      lookup.coordinator,
-      offsetDeleteApiKey,
-      { minimum: offsetDeleteApiVersion, maximum: offsetDeleteApiVersion },
-      encodeOffsetDeleteRequestV0(options),
-    );
-    return decodeOffsetDeleteResponseV0(response.body);
+    return this.adminApi.deleteOffsets(options);
   }
 
   /** @internal */
   async listConfigResources(
     request: KafkaListConfigResourcesRequest = {},
   ): Promise<KafkaListConfigResourcesResponse> {
-    const result = await this.requestAdminBrokerWithVersion(listConfigResourcesApiKey, {
-      minimum: listConfigResourcesMinVersion,
-      maximum: listConfigResourcesMaxVersion,
-    }, (apiVersion) => encodeListConfigResourcesRequest(apiVersion, request));
-    const response = decodeListConfigResourcesResponse(result.apiVersion, result.response.body);
-    if (response.errorCode !== 0) {
-      const errorName = brokerErrorNames.get(response.errorCode) ?? `Kafka error ${response.errorCode}`;
-      throw new KafkaBrokerError(response.errorCode, `Kafka ListConfigResources failed: ${errorName}`);
-    }
-    return response;
+    return this.adminApi.listConfigResources(request);
   }
 
   /** @internal */
   async getTelemetrySubscriptions(
     request: KafkaGetTelemetrySubscriptionsRequest,
   ): Promise<KafkaGetTelemetrySubscriptionsResponse> {
-    const response = await this.requestBootstrapBroker(
-      getTelemetrySubscriptionsApiKey,
-      { minimum: getTelemetrySubscriptionsMinVersion, maximum: getTelemetrySubscriptionsMaxVersion },
-      encodeGetTelemetrySubscriptionsRequest(0, request),
-    );
-    return decodeGetTelemetrySubscriptionsResponse(0, response.body);
+    return this.adminApi.getTelemetrySubscriptions(request);
   }
 
   /** @internal */
   async pushTelemetry(request: KafkaPushTelemetryRequest): Promise<KafkaPushTelemetryResponse> {
-    const response = await this.requestBootstrapBroker(
-      pushTelemetryApiKey,
-      { minimum: pushTelemetryMinVersion, maximum: pushTelemetryMaxVersion },
-      encodePushTelemetryRequest(0, request),
-    );
-    return decodePushTelemetryResponse(0, response.body);
+    return this.adminApi.pushTelemetry(request);
   }
 
   /** @internal */
   async describeConfigs(options: KafkaDescribeConfigsOptions): Promise<KafkaDescribeConfigsResponse> {
-    const request: KafkaDescribeConfigsRequest = {
-      resources: options.resources.map((resource) => ({
-        resourceType: resource.resourceType,
-        resourceName: resource.resourceName,
-        configurationKeys: resource.configurationKeys ?? null,
-      })),
-      includeSynonyms: options.includeSynonyms ?? false,
-      includeDocumentation: options.includeDocumentation ?? false,
-    };
-    const brokerResources = request.resources.map((resource, index) => ({ resource, index }))
-      .filter(({ resource }) => resource.resourceType === 4);
-    if (brokerResources.length === 0) {
-      const result = await this.requestAdminBrokerWithVersion(describeConfigsApiKey, {
-        minimum: describeConfigsMinVersion,
-        maximum: describeConfigsMaxVersion,
-      }, (apiVersion) => encodeDescribeConfigsRequest(apiVersion, request));
-      return decodeDescribeConfigsResponse(result.apiVersion, result.response.body);
-    }
-
-    type DescribeConfigResult = KafkaDescribeConfigsResponse['results'][number];
-    const results: (DescribeConfigResult | undefined)[] = new Array(request.resources.length);
-    let throttleTimeMs = 0;
-    const nonBrokerResources = request.resources.map((resource, index) => ({ resource, index }))
-      .filter(({ resource }) => resource.resourceType !== 4);
-    if (nonBrokerResources.length > 0) {
-      const nonBrokerRequest: KafkaDescribeConfigsRequest = {
-        ...request,
-        resources: nonBrokerResources.map(({ resource }) => resource),
-      };
-      const result = await this.requestAdminBrokerWithVersion(describeConfigsApiKey, {
-        minimum: describeConfigsMinVersion,
-        maximum: describeConfigsMaxVersion,
-      }, (apiVersion) => encodeDescribeConfigsRequest(apiVersion, nonBrokerRequest));
-      const decoded = decodeDescribeConfigsResponse(result.apiVersion, result.response.body);
-      throttleTimeMs = Math.max(throttleTimeMs, decoded.throttleTimeMs);
-      decoded.results.forEach((config, index) => {
-        const requestIndex = nonBrokerResources[index]?.index;
-        if (requestIndex !== undefined) {
-          results[requestIndex] = config;
-        }
-      });
-    }
-
-    const metadataResponse = await this.requestBootstrapBroker(
-      metadataApiKey,
-      { minimum: 1, maximum: 1 },
-      metadataRequestBody([], 1),
-    );
-    const metadata = decodeMetadataResponseV1(metadataResponse.body);
-    const brokersById = new Map(metadata.brokers.map((broker) => [broker.nodeId, broker]));
-    const resourcesByBroker = new Map<number, {
-      readonly broker: KafkaBroker;
-      readonly resources: { readonly resource: KafkaDescribeConfigsRequest['resources'][number]; readonly index: number }[];
-    }>();
-    for (const { resource, index } of brokerResources) {
-      if (!/^\d+$/.test(resource.resourceName)) {
-        results[index] = {
-          errorCode: 42,
-          errorMessage: `Broker ID '${resource.resourceName}' is invalid.`,
-          resourceType: resource.resourceType,
-          resourceName: resource.resourceName,
-          configs: [],
-        };
-        continue;
-      }
-      const brokerId = Number(resource.resourceName);
-      if (!Number.isSafeInteger(brokerId) || brokerId > 0x7fff_ffff) {
-        results[index] = {
-          errorCode: 42,
-          errorMessage: `Broker ID '${resource.resourceName}' is invalid.`,
-          resourceType: resource.resourceType,
-          resourceName: resource.resourceName,
-          configs: [],
-        };
-        continue;
-      }
-      const broker = brokersById.get(brokerId);
-      if (!broker) {
-        results[index] = {
-          errorCode: 8,
-          errorMessage: `Broker ${resource.resourceName} is not available.`,
-          resourceType: resource.resourceType,
-          resourceName: resource.resourceName,
-          configs: [],
-        };
-        continue;
-      }
-      const brokerResourcesForNode = resourcesByBroker.get(brokerId) ?? { broker, resources: [] };
-      brokerResourcesForNode.resources.push({ resource, index });
-      resourcesByBroker.set(brokerId, brokerResourcesForNode);
-    }
-
-    await Promise.all([...resourcesByBroker.values()].map(async ({ broker, resources: indexedResources }) => {
-      const brokerRequest: KafkaDescribeConfigsRequest = {
-        ...request,
-        resources: indexedResources.map(({ resource }) => resource),
-      };
-      const result = await this.requestBrokerWithVersion(broker, describeConfigsApiKey, {
-        minimum: describeConfigsMinVersion,
-        maximum: describeConfigsMaxVersion,
-      }, (apiVersion) => encodeDescribeConfigsRequest(apiVersion, brokerRequest));
-      const decoded = decodeDescribeConfigsResponse(result.apiVersion, result.response.body);
-      throttleTimeMs = Math.max(throttleTimeMs, decoded.throttleTimeMs);
-      decoded.results.forEach((config, index) => {
-        const requestIndex = indexedResources[index]?.index;
-        if (requestIndex !== undefined) {
-          results[requestIndex] = config;
-        }
-      });
-    }));
-
-    return {
-      throttleTimeMs,
-      results: results.map((config, index) => config ?? {
-        errorCode: 8,
-        errorMessage: `Configuration for resource '${request.resources[index]?.resourceName ?? ''}' is not available.`,
-        resourceType: request.resources[index]?.resourceType ?? 0,
-        resourceName: request.resources[index]?.resourceName ?? '',
-        configs: [],
-      }),
-    };
+    return this.adminApi.describeConfigs(options);
   }
 
   /** @internal */
   async incrementalAlterConfigs(
     options: KafkaIncrementalAlterConfigsOptions,
   ): Promise<KafkaIncrementalAlterConfigsResponse> {
-    const request: KafkaIncrementalAlterConfigsRequest = {
-      resources: options.resources,
-      validateOnly: options.validateOnly ?? false,
-    };
-    const result = await this.requestAdminBrokerWithVersion(incrementalAlterConfigsApiKey, {
-      minimum: incrementalAlterConfigsMinVersion,
-      maximum: incrementalAlterConfigsMaxVersion,
-    }, (apiVersion) => encodeIncrementalAlterConfigsRequest(apiVersion, request));
-    return decodeIncrementalAlterConfigsResponse(result.apiVersion, result.response.body);
+    return this.adminApi.incrementalAlterConfigs(options);
   }
 
   /** @internal */
   async alterConfigs(options: KafkaAlterConfigsOptions): Promise<KafkaAlterConfigsResponse> {
-    const request: KafkaAlterConfigsRequest = {
-      resources: options.resources,
-      validateOnly: options.validateOnly ?? false,
-    };
-    const result = await this.requestAdminBrokerWithVersion(alterConfigsApiKey, {
-      minimum: alterConfigsMinVersion,
-      maximum: alterConfigsMaxVersion,
-    }, (apiVersion) => encodeAlterConfigsRequest(apiVersion, request));
-    return decodeAlterConfigsResponse(result.apiVersion, result.response.body);
+    return this.adminApi.alterConfigs(options);
   }
 
   private async sendIdempotently(
