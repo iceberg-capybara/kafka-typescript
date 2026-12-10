@@ -5302,45 +5302,78 @@ test('Streams groups reject new members after reaching their configured size', a
 
 test('Streams group heartbeat timers remove members after the configured session timeout', async (t) => {
   const { coordinator } = await createFixture(t, { streamsGroupSessionTimeoutMs: 100 });
+  const scheduledTimers = [];
+  const nativeSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay === 100) {
+      const handle = nativeSetTimeout(() => {}, delay);
+      scheduledTimers.push({ callback, handle });
+      return handle;
+    }
+    return nativeSetTimeout(callback, delay, ...args);
+  };
   const groupId = 'streams-timer-expiry';
-  const response = await coordinator.streamsGroupHeartbeat(1, {
-    groupId,
-    memberId: 'member-a',
-    memberEpoch: 0,
-    endpointInformationEpoch: -1,
-    instanceId: null,
-    rackId: null,
-    rebalanceTimeoutMs: 10_000,
-    topology: {
-      epoch: 1,
-      subtopologies: [{
-        subtopologyId: 'source',
-        sourceTopics: ['orders'],
-        sourceTopicRegex: [],
-        stateChangelogTopics: [],
-        repartitionSinkTopics: [],
-        repartitionSourceTopics: [],
-        copartitionGroups: [],
-      }],
-    },
-    activeTasks: null,
-    standbyTasks: null,
-    warmupTasks: null,
-    processId: null,
-    userEndpoint: null,
-    clientTags: null,
-    taskOffsets: null,
-    taskEndOffsets: null,
-    shutdownApplication: false,
-  }, 'timer-client', '127.0.0.1');
-  assert.equal(response.errorCode, 0);
-  assert.ok(coordinator.streamsGroups.get(groupId)?.members.has('member-a'));
+  try {
+    const response = await coordinator.streamsGroupHeartbeat(1, {
+      groupId,
+      memberId: 'member-a',
+      memberEpoch: 0,
+      endpointInformationEpoch: -1,
+      instanceId: null,
+      rackId: null,
+      rebalanceTimeoutMs: 10_000,
+      topology: {
+        epoch: 1,
+        subtopologies: [{
+          subtopologyId: 'source',
+          sourceTopics: ['orders'],
+          sourceTopicRegex: [],
+          stateChangelogTopics: [],
+          repartitionSinkTopics: [],
+          repartitionSourceTopics: [],
+          copartitionGroups: [],
+        }],
+      },
+      activeTasks: null,
+      standbyTasks: null,
+      warmupTasks: null,
+      processId: null,
+      userEndpoint: null,
+      clientTags: null,
+      taskOffsets: null,
+      taskEndOffsets: null,
+      shutdownApplication: false,
+    }, 'timer-client', '127.0.0.1');
+    assert.equal(response.errorCode, 0);
+    const member = coordinator.streamsGroups.get(groupId)?.members.get('member-a');
+    assert.ok(member);
+    const timer = scheduledTimers.find(({ handle }) => handle === member.heartbeatTimer);
+    assert.ok(timer);
 
-  const expiryDeadline = Date.now() + 15_000;
-  while (coordinator.streamsGroups.get(groupId)?.members.has('member-a') && Date.now() < expiryDeadline) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    const streamsCoordinator = coordinator.streamsGroupCoordinator;
+    const originalExpire = streamsCoordinator.expireStreamsGroupMember;
+    const originalNow = Date.now;
+    let expiry;
+    streamsCoordinator.expireStreamsGroupMember = (...args) => {
+      expiry = originalExpire.apply(streamsCoordinator, args);
+      return expiry;
+    };
+    Date.now = () => originalNow() + 120_000;
+    try {
+      timer.callback();
+      assert.ok(expiry);
+      await expiry;
+    } finally {
+      Date.now = originalNow;
+      streamsCoordinator.expireStreamsGroupMember = originalExpire;
+    }
+    assert.equal(coordinator.streamsGroups.get(groupId)?.members.has('member-a'), false);
+  } finally {
+    globalThis.setTimeout = nativeSetTimeout;
+    for (const { handle } of scheduledTimers) {
+      clearTimeout(handle);
+    }
   }
-  assert.equal(coordinator.streamsGroups.get(groupId)?.members.has('member-a'), false);
 });
 
 test('group coordinator close clears active consumer, share, and Streams heartbeat timers', async (t) => {
