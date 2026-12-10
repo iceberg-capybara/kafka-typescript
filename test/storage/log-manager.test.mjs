@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
 import { KafkaLogManager } from '../../dist/storage/log-manager.js';
 import { KafkaPartitionLog } from '../../dist/storage/partition-log.js';
+import { encodeLogTruncationMarker } from '../../dist/storage/partition-log-format.js';
 import { formatKafkaStorage, loadKafkaStorageDirectoryIdentity } from '../../dist/storage/storage-format.js';
 
 const clusterId = 'AQEBAQEBAQEBAQEBAQEBAQ';
@@ -96,6 +97,87 @@ test('log manager keeps healthy partitions available when one recovered log is d
   const healthyTopic = await manager.createTopicIfAbsent('healthy-orders', 1, 100);
   assert.equal(healthyTopic.committed, true);
   assert.equal(logEvents.length, 1);
+});
+
+test('log manager completes interrupted multi-segment truncations during storage reopen', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-truncate-recovery-'));
+  let manager;
+  t.after(async () => {
+    await manager?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  for (const scenario of [
+    { topic: 'truncate-legacy-target', offset: 1n, targetBaseOffset: 0n, retainedRecords: 1 },
+    { topic: 'truncate-segment-target', offset: 3n, targetBaseOffset: 2n, retainedRecords: 3 },
+  ]) {
+    const logDirectory = join(root, scenario.topic);
+    await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+    const managerOptions = {
+      logDirectory,
+      nodeId: 1,
+      maxBatchBytes: 1_000_000,
+      defaultPartitions: 1,
+      logSegmentBytes: 161,
+      logRetentionCheckIntervalMs: 60_000,
+    };
+    manager = await KafkaLogManager.open(managerOptions);
+    await manager.createTopicIfAbsent(scenario.topic, 1, 100);
+    const partitionLog = manager.getTopic(scenario.topic)?.[0];
+    assert.ok(partitionLog);
+    const timestampBase = Date.now();
+    const batches = Array.from({ length: 7 }, (_, index) => encodeRecordBatch([{
+      key: `key-${index}`,
+      value: `value-${index}`,
+      timestamp: timestampBase + index,
+    }], 1_000_000));
+    for (const batch of batches) {
+      await partitionLog.append(batch);
+    }
+    assert.deepEqual(partitionLog.segments.map(({ baseOffset }) => baseOffset), [0n, 2n, 4n, 6n]);
+
+    const basePath = partitionLog.segments[0]?.path;
+    const targetSegment = partitionLog.segments.find(({ baseOffset }) => baseOffset === scenario.targetBaseOffset);
+    assert.ok(basePath);
+    assert.ok(targetSegment);
+    const firstRemovedSegment = partitionLog.segments.find(({ baseOffset }) => baseOffset === 4n);
+    assert.ok(firstRemovedSegment);
+    const batchInTarget = scenario.targetBaseOffset === 0n ? batches[0] : batches[2];
+    await manager.close();
+    manager = undefined;
+
+    // Remove the clean-shutdown marker to model a process stopping during truncation.
+    await unlink(`${basePath}.clean`);
+    await writeFile(`${basePath}.truncate`, encodeLogTruncationMarker({
+      offset: scenario.offset,
+      segmentBaseOffset: scenario.targetBaseOffset,
+      truncatePosition: batchInTarget.byteLength,
+      legacySegment: scenario.targetBaseOffset === 0n,
+    }));
+    if (scenario.targetBaseOffset !== 0n) {
+      const targetBytes = await readFile(targetSegment.path);
+      await writeFile(targetSegment.path, targetBytes.subarray(0, batchInTarget.byteLength));
+      await unlink(firstRemovedSegment.path);
+    }
+    manager = await KafkaLogManager.open(managerOptions);
+    const recoveredLog = manager.getTopic(scenario.topic)?.[0];
+    assert.ok(recoveredLog);
+    assert.equal(recoveredLog.logEndOffset, scenario.offset);
+    assert.equal(recoveredLog.highWatermark, scenario.offset);
+    assert.equal(recoveredLog.logStartOffset, 0n);
+    assert.deepEqual(
+      recoveredLog.segments.map(({ baseOffset }) => baseOffset),
+      scenario.targetBaseOffset === 0n ? [0n] : [0n, 2n],
+    );
+    const fetched = await recoveredLog.fetch(0n, 1_000_000);
+    assert.deepEqual(
+      decodeRecordSetWithPosition(fetched.records).records.map(({ key }) => Buffer.from(key ?? []).toString()),
+      Array.from({ length: scenario.retainedRecords }, (_, index) => `key-${index}`),
+    );
+    await assert.rejects(readFile(`${basePath}.truncate`), { code: 'ENOENT' });
+    await manager.close();
+    manager = undefined;
+  }
 });
 
 async function waitForDirectoryMove(manager, topic, path) {

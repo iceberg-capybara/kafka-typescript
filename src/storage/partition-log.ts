@@ -266,6 +266,49 @@ async function writeDurableFile(path: string, contents: Uint8Array): Promise<voi
   }
 }
 
+async function clampTruncationHighWatermark(options: KafkaPartitionLogOptions, offset: bigint): Promise<void> {
+  const path = `${options.path}.highwatermark`;
+  let checkpoint: Buffer;
+  try {
+    checkpoint = await readFile(path);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw new KafkaProtocolError(
+      `Kafka high watermark for ${options.topic}-${options.partition} could not be read during truncation recovery`,
+      { cause },
+    );
+  }
+
+  const isLegacyCheckpoint = checkpoint.byteLength === legacyHighWatermarkBytes &&
+    checkpoint.subarray(0, legacyHighWatermarkMagic.byteLength).equals(legacyHighWatermarkMagic);
+  const isCurrentCheckpoint = checkpoint.byteLength === highWatermarkBytes &&
+    checkpoint.subarray(0, highWatermarkMagic.byteLength).equals(highWatermarkMagic) &&
+    checkpoint.readUInt32BE(12) === crc32c(checkpoint.subarray(0, 12));
+  if (!isLegacyCheckpoint && !isCurrentCheckpoint) {
+    throw new KafkaProtocolError(
+      `Kafka high watermark for ${options.topic}-${options.partition} has an invalid format`,
+    );
+  }
+
+  const highWatermark = checkpoint.readBigInt64BE(highWatermarkMagic.byteLength);
+  if (highWatermark < 0n) {
+    throw new KafkaProtocolError(
+      `Kafka high watermark for ${options.topic}-${options.partition} is outside the log bounds`,
+    );
+  }
+  if (highWatermark <= offset) {
+    return;
+  }
+
+  const clampedCheckpoint = Buffer.alloc(highWatermarkBytes);
+  highWatermarkMagic.copy(clampedCheckpoint);
+  clampedCheckpoint.writeBigInt64BE(offset, highWatermarkMagic.byteLength);
+  clampedCheckpoint.writeUInt32BE(crc32c(clampedCheckpoint.subarray(0, 12)), 12);
+  await writeDurableFile(path, clampedCheckpoint);
+}
+
 async function completeLogTruncation(options: KafkaPartitionLogOptions): Promise<void> {
   const markerPath = logTruncationMarkerPath(options.path);
   let markerBytes: Buffer;
@@ -323,6 +366,7 @@ async function completeLogTruncation(options: KafkaPartitionLogOptions): Promise
     });
   }
   await syncDirectory(directory);
+  await clampTruncationHighWatermark(options, marker.offset);
   await unlink(markerPath);
   await syncDirectory(directory);
 }
