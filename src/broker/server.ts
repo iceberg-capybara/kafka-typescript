@@ -30,7 +30,6 @@ import { debuglog } from 'node:util';
 import { KafkaConnection } from '../network/kafka-connection.js';
 import {
   KafkaBrokerError,
-  KafkaMetadataCommitTimeoutError,
   KafkaProtocolError,
 } from '../errors.js';
 import { KafkaSecurityApiHandler } from './security-api-handler.js';
@@ -69,6 +68,7 @@ import { KafkaDescribeApiHandler } from './describe-api-handler.js';
 import { internalOffsetsTopic, produceApiResponse, type KafkaProduceApiHandlerContext } from './produce-api-handler.js';
 import { fetchApiResponse, type KafkaFetchApiHandlerContext } from './fetch-api-handler.js';
 import { listOffsetsApiResponse } from './list-offsets-api-handler.js';
+import { metadataApiResponse as handleMetadataApiResponse } from './metadata-api-handler.js';
 import {
   alterShareGroupOffsetsApiResponse,
   deleteShareGroupOffsetsApiResponse,
@@ -292,9 +292,7 @@ import {
   decodeApiVersionsRequest,
   brokerApiVersions,
   controllerApiVersions,
-  decodeMetadataRequest,
   encodeApiVersionsResponse,
-  encodeMetadataResponse,
 } from './protocol.js';
 
 
@@ -2012,130 +2010,25 @@ export class KafkaBrokerServer {
     clientId: string | null,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array> {
-    const logManager = this.requireLogManager();
-    const { topics: requestedTopics, allowAutoTopicCreation } = decodeMetadataRequest(apiVersion, body);
-    const nameQueries = requestedTopics ??
-      logManager.listTopics().map(({ name }) => ({ name, topicId: undefined }));
-    const requestedTopicIds = apiVersion >= 10
-      ? [...new Set(nameQueries
-        .map(({ topicId }) => topicId)
-        .filter((topicId): topicId is string => topicId !== undefined && topicId !== ZERO_TOPIC_ID))]
-      : [];
-    const idLookups = requestedTopicIds.length > 0;
-    if (apiVersion < 12 && idLookups) {
-      throw new KafkaProtocolError(`Metadata API version ${apiVersion} does not support topic ID lookups`);
-    }
-    if (requestedTopics !== null && nameQueries.some(({ name }) => name === null) && !idLookups) {
-      throw new KafkaProtocolError(`Metadata API version ${apiVersion} requires a topic name for name lookups`);
-    }
-    const topicQueries = idLookups
-      ? requestedTopicIds.map((topicId) => ({ topicId, name: logManager.getTopicName(topicId) ?? null }))
-      : (() => {
-        const seenNames = new Set<string>();
-        return nameQueries.filter((topic): topic is { readonly name: string; readonly topicId?: string } => {
-          if (topic.name === null || seenNames.has(topic.name)) {
-            return false;
-          }
-          seenNames.add(topic.name);
-          return true;
-        });
-      })();
-    const topics = [];
-    for (const query of topicQueries) {
-      if (query.topicId !== undefined && query.name === null) {
-        topics.push({
-          name: null,
-          topicId: query.topicId,
-          errorCode: unknownTopicId,
-          partitions: [],
-        });
-        continue;
-      }
-      const name = query.name;
-      if (name === null) {
-        continue;
-      }
-      if (!this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        name,
-        kafkaAclOperations.describe,
-      )) {
-        if (requestedTopics !== null) {
-          topics.push({
-            name,
-            ...(query.topicId === undefined ? {} : { topicId: query.topicId }),
-            errorCode: topicAuthorizationFailed,
-            partitions: [],
-          });
-        }
-        continue;
-      }
-      let topicExists = logManager.getTopicId(name) !== undefined;
-      const shouldAutoCreate = !idLookups && requestedTopics !== null && allowAutoTopicCreation &&
-        this.autoCreateTopics && this.requireController().isLeader;
-      const canCreateTopic = this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.cluster,
-        clusterResourceName,
-        kafkaAclOperations.create,
-      ) || this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        name,
-        kafkaAclOperations.create,
-      );
-      if (shouldAutoCreate && !topicExists && !canCreateTopic) {
-        topics.push({
-          name,
-          ...(apiVersion >= 10 ? { topicId: ZERO_TOPIC_ID } : {}),
-          errorCode: topicAuthorizationFailed,
-          partitions: [],
-        });
-        continue;
-      }
-      if (shouldAutoCreate) {
-        if (!topicExists) {
-          const quotaResult = this.clientQuotaManager.recordControllerMutation(
-            principal,
-            clientId,
-            this.defaultPartitions,
-            false,
-          );
-          quotaContext.throttleTimeMs = Math.max(quotaContext.throttleTimeMs, quotaResult.throttleTimeMs);
-        }
-        try {
-          await logManager.ensureTopic(name, this.defaultPartitions);
-          topicExists = logManager.getTopicId(name) !== undefined;
-        } catch (cause) {
-          if (!(cause instanceof KafkaMetadataCommitTimeoutError)) {
-            throw cause;
-          }
-        }
-      }
-      topics.push({
-        name,
-        ...(apiVersion >= 10 ? { topicId: logManager.getTopicId(name) ?? ZERO_TOPIC_ID } : {}),
-        errorCode: topicExists ? 0 : unknownTopicOrPartition,
-        isInternal: internalTopicNames.has(name),
-        partitions: logManager.getTopicPartitionMetadata(name).map((partition) => ({
-          ...partition,
-          errorCode: partition.leaderId < 0 ? leaderNotAvailable : 0,
-        })),
-      });
-    }
-    return encodeMetadataResponse(
-      apiVersion,
-      this.brokerMetadata(),
-      topics,
-      this.requireController().leaderId,
-      logManager.clusterId,
-      -0x8000_0000,
-      quotaContext.throttleTimeMs,
-    );
+    return handleMetadataApiResponse({
+      autoCreateTopics: this.autoCreateTopics,
+      clusterResourceName,
+      defaultPartitions: this.defaultPartitions,
+      internalTopicNames,
+      zeroTopicId: ZERO_TOPIC_ID,
+      brokerMetadata: () => this.brokerMetadata(),
+      isAuthorized: (requestPrincipal, requestClientHost, resourceType, resourceName, operation) =>
+        this.isAuthorized(requestPrincipal, requestClientHost, resourceType, resourceName, operation),
+      recordControllerMutation: (requestPrincipal, requestClientId, partitionMutations) =>
+        this.clientQuotaManager.recordControllerMutation(
+          requestPrincipal,
+          requestClientId,
+          partitionMutations,
+          false,
+        ),
+      requireController: () => this.requireController(),
+      requireLogManager: () => this.requireLogManager(),
+    }, apiVersion, body, principal, clientHost, clientId, quotaContext);
   }
 
   private groupAuthorizedOperations(principal: string, clientHost: string, groupId: string): number {
