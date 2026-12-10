@@ -556,7 +556,7 @@ test('group, offsets, metadata, and produce codecs match Kafka 4.4 Java bytes', 
     memberId: 'member-1',
     groupInstanceId: 'instance-1',
     protocolType: 'consumer',
-    protocols: [{ name: 'range', metadata: Buffer.from([1, 2, 3, 4]) }],
+    protocols: [{ name: 'range', metadata: Uint8Array.of(1, 2, 3, 4) }],
     reason: 'member joined',
   };
   assert.deepEqual(decodeJoinGroupRequest(9, referenceBytes('join-group-v9')), joinGroupRequest);
@@ -572,7 +572,7 @@ test('group, offsets, metadata, and produce codecs match Kafka 4.4 Java bytes', 
     members: [{
       memberId: 'member-1',
       groupInstanceId: 'instance-1',
-      metadata: Buffer.from([1, 2, 3]),
+      metadata: Uint8Array.of(1, 2, 3),
     }],
   };
   assertReferenceBytes('join-group-response-v9', encodeJoinGroupResponse(9, joinGroupResponse));
@@ -682,7 +682,7 @@ test('share-group codecs match Kafka 4.4 Java bytes', () => {
         acknowledgeErrorCode: 0,
         acknowledgeErrorMessage: null,
         currentLeader: { leaderId: 2, leaderEpoch: 5 },
-        records: Buffer.alloc(0),
+        records: new Uint8Array(0),
         acquiredRecords: [{ firstOffset: 20n, lastOffset: 22n, deliveryCount: 2 }],
       }],
     }],

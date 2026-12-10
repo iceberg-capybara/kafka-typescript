@@ -412,7 +412,7 @@ export class KafkaDecoder {
       throw new KafkaProtocolError('Byte length must be a non-negative integer');
     }
     this.ensureReadable(length);
-    const value = this.bytes.slice(this.position, this.position + length);
+    const value = new Uint8Array(this.bytes.subarray(this.position, this.position + length));
     this.position += length;
     return value;
   }

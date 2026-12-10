@@ -1559,7 +1559,10 @@ export class KafkaPartitionLog {
 
   private isValidBatchedAppendRequest(recordSet: Uint8Array): boolean {
     try {
-      const decoded = decodeRecordSetWithPosition(recordSet, { includeControlRecords: true });
+      const decoded = decodeRecordSetWithPosition(recordSet, {
+        includeControlRecords: true,
+        borrowRecordPayloads: true,
+      });
       return decoded.batches.length > 0 && decoded.nextOffset !== null && decoded.batches.every((batch) =>
         batch.producerId === -1n && !batch.isTransactional && !batch.isControlBatch);
     } catch {
@@ -3580,7 +3583,10 @@ export class KafkaPartitionLog {
       }
       const sourceBaseOffset = batchView.getBigInt64(0, false);
       const lastOffsetDelta = batchView.getInt32(23, false);
-      const decoded = decodeRecordSetWithPosition(batchBytes, { includeControlRecords: true });
+      const decoded = decodeRecordSetWithPosition(batchBytes, {
+        includeControlRecords: true,
+        borrowRecordPayloads: true,
+      });
       if (lastOffsetDelta < 0 || decoded.nextOffset === null ||
         decoded.nextOffset !== sourceBaseOffset + BigInt(lastOffsetDelta) + 1n) {
         throw new KafkaProtocolError('Kafka Produce record batch has an invalid offset range');

@@ -150,6 +150,19 @@ test('Record batch encoder writes exact record lengths across varint boundaries'
   assert.equal(records[1]?.value?.byteLength, 128);
 });
 
+test('record payload decoding copies by default and supports scoped internal views', () => {
+  const bytes = Buffer.from(batch());
+  const copied = decodeRecordSetWithPosition(bytes).records[0]?.value;
+  const viewed = decodeRecordSetWithPosition(bytes, { borrowRecordPayloads: true }).records[0]?.value;
+
+  assert.ok(copied);
+  assert.ok(viewed);
+  assert.notEqual(copied.buffer, bytes.buffer);
+  assert.equal(viewed.buffer, bytes.buffer);
+  assert.equal(bytesText(copied), 'alpha');
+  assert.equal(bytesText(viewed), 'alpha');
+});
+
 test('record sets keep complete batches before an incomplete final fetch batch', () => {
   const completeBatch = batch();
   const incompleteBatch = batch({ baseOffset: 13n, baseTimestamp: 120 });

@@ -172,10 +172,14 @@ test('raw byte reads preserve copies and expose an explicit input-backed view', 
   const bytes = Uint8Array.of(1, 2, 3, 4);
   const copied = new KafkaDecoder(bytes).readRawBytes(2);
   const viewed = new KafkaDecoder(bytes).readRawBytesView(2);
+  const buffer = Buffer.from([5, 6, 7, 8]);
+  const copiedBuffer = new KafkaDecoder(buffer).readRawBytes(2);
 
   bytes[0] = 9;
+  buffer[0] = 10;
   assert.deepEqual(copied, Uint8Array.of(1, 2));
   assert.deepEqual(viewed, Uint8Array.of(9, 2));
+  assert.deepEqual(copiedBuffer, Uint8Array.of(5, 6));
   assert.throws(() => new KafkaDecoder(bytes).readRawBytesView(-1), KafkaProtocolError);
   assert.throws(() => new KafkaDecoder(bytes).readRawBytesView(5), KafkaProtocolError);
 });

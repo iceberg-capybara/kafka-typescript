@@ -48,7 +48,7 @@ const maximumRecordsPerBatch = 1_000_000;
 const maximumDecompressedBytes = 100 * 1024 * 1024;
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
 
-function readVarBytes(decoder: KafkaDecoder, label: string): Uint8Array | null {
+function readVarBytes(decoder: KafkaDecoder, label: string, borrow = false): Uint8Array | null {
   const length = decoder.readVarInt();
   if (length === -1) {
     return null;
@@ -56,7 +56,7 @@ function readVarBytes(decoder: KafkaDecoder, label: string): Uint8Array | null {
   if (length < 0) {
     throw new KafkaProtocolError(`${label} has an invalid negative length`);
   }
-  return decoder.readRawBytes(length);
+  return borrow ? decoder.readRawBytesView(length) : decoder.readRawBytes(length);
 }
 
 function writeVarBytes(encoder: KafkaEncoder, bytes: Uint8Array | null): void {
@@ -76,8 +76,8 @@ function rebaseRecordTimestampDelta(
   const attributes = decoder.readInt8();
   const timestampDelta = decoder.readVarLong();
   const offsetDelta = decoder.readVarInt();
-  const key = readVarBytes(decoder, 'Kafka record key');
-  const value = readVarBytes(decoder, 'Kafka record value');
+  const key = readVarBytes(decoder, 'Kafka record key', true);
+  const value = readVarBytes(decoder, 'Kafka record value', true);
   const headerCount = decoder.readVarInt();
   if (offsetDelta < 0 || headerCount < 0 || headerCount > maximumRecordsPerBatch) {
     throw new KafkaProtocolError('Kafka record batch compaction found invalid record metadata');
@@ -89,8 +89,8 @@ function rebaseRecordTimestampDelta(
       throw new KafkaProtocolError('Kafka record batch compaction found an invalid header key length');
     }
     headers.push({
-      key: decoder.readRawBytes(keyLength),
-      value: readVarBytes(decoder, 'Kafka record header value'),
+      key: decoder.readRawBytesView(keyLength),
+      value: readVarBytes(decoder, 'Kafka record header value', true),
     });
   }
   decoder.expectEnd('Kafka record batch compaction timestamp rewrite');
@@ -118,6 +118,7 @@ function decodeRecord(
   isControlBatch: boolean,
   producerId: bigint,
   isTransactional: boolean,
+  borrowRecordPayloads: boolean,
 ): KafkaDecodedRecord {
   const decoder = new KafkaDecoder(bytes);
   const attributes = decoder.readInt8();
@@ -129,8 +130,8 @@ function decodeRecord(
   if (offsetDelta < 0) {
     throw new KafkaProtocolError('Kafka record has a negative offset delta');
   }
-  const key = readVarBytes(decoder, 'Kafka record key');
-  const value = readVarBytes(decoder, 'Kafka record value');
+  const key = readVarBytes(decoder, 'Kafka record key', borrowRecordPayloads);
+  const value = readVarBytes(decoder, 'Kafka record value', borrowRecordPayloads);
   const headerCount = decoder.readVarInt();
   if (headerCount < 0 || headerCount > maximumRecordsPerBatch) {
     throw new KafkaProtocolError('Kafka record has an invalid header count');
@@ -141,8 +142,8 @@ function decodeRecord(
     if (keyLength < 0) {
       throw new KafkaProtocolError('Kafka record header key has an invalid length');
     }
-    const headerKey = textDecoder.decode(decoder.readRawBytes(keyLength));
-    const headerValue = readVarBytes(decoder, 'Kafka record header value');
+    const headerKey = textDecoder.decode(decoder.readRawBytesView(keyLength));
+    const headerValue = readVarBytes(decoder, 'Kafka record header value', borrowRecordPayloads);
     headers.push({ key: headerKey, value: headerValue });
   }
   decoder.expectEnd('Kafka record');
@@ -224,6 +225,8 @@ export function decodeRecordSetWithPosition(
     readonly includeControlRecords?: boolean;
     readonly allowIncompleteLastBatch?: boolean;
     readonly skipOrdinaryRecordParsing?: boolean;
+    /** @internal Payload arrays alias the input and must not outlive its validation call. */
+    readonly borrowRecordPayloads?: boolean;
   } = {},
 ): KafkaDecodedRecordSet {
   const decoder = new KafkaDecoder(bytes);
@@ -325,6 +328,7 @@ export function decodeRecordSetWithPosition(
         isControlBatch,
         producerId,
         isTransactional,
+        options.borrowRecordPayloads === true,
       );
       if (record.offset > baseOffset + BigInt(lastOffsetDelta)) {
         throw new KafkaProtocolError('Kafka record offset exceeds its record batch range');
@@ -374,7 +378,10 @@ export function filterRecordBatchRange(
   minimumOffset: bigint,
   maximumOffset?: bigint,
 ): Uint8Array | null {
-  const decoded = decodeRecordSetWithPosition(bytes, { includeControlRecords: true });
+  const decoded = decodeRecordSetWithPosition(bytes, {
+    includeControlRecords: true,
+    borrowRecordPayloads: true,
+  });
   if (decoded.batches.length !== 1) {
     throw new KafkaProtocolError('Kafka record batch filtering requires exactly one batch');
   }
@@ -399,7 +406,7 @@ export function filterRecordBatchRange(
     lastOffsetDelta < 0) {
     throw new KafkaProtocolError('Kafka record batch filtering received invalid batch metadata');
   }
-  const recordBytes = decompressRecords(attributes & 0x07, batchInput.readRawBytes(batchInput.remaining));
+  const recordBytes = decompressRecords(attributes & 0x07, batchInput.readRawBytesView(batchInput.remaining));
   const recordInput = new KafkaDecoder(recordBytes);
   const retainedRecords: Uint8Array[] = [];
   let filtered = false;
@@ -416,7 +423,7 @@ export function filterRecordBatchRange(
     if (recordLength < 0) {
       throw new KafkaProtocolError('Kafka record batch filtering found a negative record length');
     }
-    const record = recordInput.readRawBytes(recordLength);
+    const record = recordInput.readRawBytesView(recordLength);
     const recordInputView = new KafkaDecoder(record);
     recordInputView.readInt8();
     recordInputView.readVarLong();
@@ -472,7 +479,10 @@ export function filterRecordBatchByRemovedOffsets(
   if (removedOffsets.size === 0 && options.deleteHorizonMs === undefined) {
     return bytes;
   }
-  const decoded = decodeRecordSetWithPosition(bytes, { includeControlRecords: true });
+  const decoded = decodeRecordSetWithPosition(bytes, {
+    includeControlRecords: true,
+    borrowRecordPayloads: true,
+  });
   if (decoded.batches.length !== 1) {
     throw new KafkaProtocolError('Kafka record batch compaction requires exactly one batch');
   }
@@ -503,7 +513,7 @@ export function filterRecordBatchByRemovedOffsets(
     throw new KafkaProtocolError('Kafka record batch compaction received invalid batch metadata');
   }
 
-  const recordBytes = decompressRecords(attributes & 0x07, batchInput.readRawBytes(batchInput.remaining));
+  const recordBytes = decompressRecords(attributes & 0x07, batchInput.readRawBytesView(batchInput.remaining));
   const recordInput = new KafkaDecoder(recordBytes);
   const decodedRecordsByOffset = new Map(decoded.records.map((record) => [record.offset, record]));
   const retainedRecords: Array<{ readonly bytes: Uint8Array; readonly record: KafkaDecodedRecord }> = [];
@@ -512,7 +522,7 @@ export function filterRecordBatchByRemovedOffsets(
     if (recordLength < 0) {
       throw new KafkaProtocolError('Kafka record batch compaction found a negative record length');
     }
-    const record = recordInput.readRawBytes(recordLength);
+    const record = recordInput.readRawBytesView(recordLength);
     const recordInputView = new KafkaDecoder(record);
     recordInputView.readInt8();
     recordInputView.readVarLong();

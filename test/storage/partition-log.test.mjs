@@ -561,7 +561,8 @@ test('partition log rolls back a partial segment write after ENOSPC and resumes 
 
   assert.equal(await log.append(batch('space-restored', 'committed', 2)), 0n);
   assert.deepEqual(decodeRecordSetWithPosition((await log.fetch(0n, 1_000_000)).records).records
-    .map(({ key, offset }) => ({ key: key?.toString(), offset })), [{ key: 'space-restored', offset: 0n }]);
+    .map(({ key, offset }) => ({ key: Buffer.from(key ?? []).toString(), offset })),
+  [{ key: 'space-restored', offset: 0n }]);
 });
 
 test('partition log restores clean shutdowns from batch indexes without scanning segment data', async (t) => {
@@ -633,7 +634,7 @@ test('partition log falls back to full recovery when a batch index is corrupt', 
   assert.equal(recoveryCalls, 1);
   assert.equal(log.logEndOffset, 1n);
   assert.deepEqual(decodeRecordSetWithPosition((await log.fetch(0n, 1_000_000)).records)
-    .records.map(({ value }) => value?.toString()), ['from-data']);
+    .records.map(({ value }) => Buffer.from(value ?? []).toString()), ['from-data']);
   await assert.rejects(readFile(path + '.clean'), { code: 'ENOENT' });
 });
 
