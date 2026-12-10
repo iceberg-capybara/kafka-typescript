@@ -59,6 +59,7 @@
     "start": "node dist/bin/kafka-server.js",
     "coverage": "npm run build && node --test --experimental-test-coverage \"test/**/*.test.mjs\"",
     "test": "npm run build && node --test \"test/**/*.test.mjs\"",
+    "test:package": "node scripts/verify-package-install.mjs",
     "test:chaos": "npm run build && node --test test/compat/crash-recovery.integration.mjs",
     "test:kafka4": "npm run build && node --test test/compat/kafka4.integration.mjs test/compat/kafka4-broker.integration.mjs",
     "test:multi-broker": "npm run build && node --test test/compat/multi-broker.integration.mjs",

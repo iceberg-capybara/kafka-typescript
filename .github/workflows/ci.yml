@@ -25,6 +25,8 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
+      - run: npm run test:package
+        if: matrix.node-version == '22.x'
 
   kafka4-compat:
     runs-on: ubuntu-latest
