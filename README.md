@@ -1,5 +1,7 @@
 # kafka-typescript
 
+[![CI](https://github.com/iceberg-capybara/kafka-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/iceberg-capybara/kafka-typescript/actions/workflows/ci.yml)
+
 Run a Kafka broker in Node.js, or use the TypeScript client to produce and
 consume records on an existing Kafka cluster. The broker stores records on
 disk and manages cluster metadata with Kafka's KRaft protocol.
@@ -106,6 +108,11 @@ Run `npm run benchmark:throughput` for three independent single-broker runs
 with 100-byte records. It prints the per-run results and median produce and
 consume rates as JSON. Use `-- --records=200000 --batch-size=200` to adjust
 the workload.
+
+CI checks lint, types, and tests on Node.js 22 and 24, and verifies the packed
+package on Node.js 22. It also checks client and broker interoperability with
+Apache Kafka 4.0.2 and 4.4.0, including multi-broker replication and crash
+recovery.
 
 ## License
 
