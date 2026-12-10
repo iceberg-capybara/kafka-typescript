@@ -1,9 +1,25 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer, connect } from 'node:net';
 import test from 'node:test';
 import { KafkaBrokerConnectionManager } from '../dist/broker/connection-manager.js';
+import { encodeRequestFrame } from '../dist/protocol/frame.js';
 
-function manager(maxBufferedResponseBytes = 10) {
-  return new KafkaBrokerConnectionManager({ maxBufferedResponseBytes });
+function manager(maxBufferedResponseBytes = 10, maxBufferedRequestBytes = 10, requestReceiveTimeoutMs = 0) {
+  return new KafkaBrokerConnectionManager({
+    maxBufferedResponseBytes,
+    maxBufferedRequestBytes,
+    requestReceiveTimeoutMs,
+    responseWriteTimeoutMs: 0,
+  });
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 test('response capacity is granted to queued requests in FIFO order', async () => {
@@ -48,23 +64,168 @@ test('aborted response waiters leave the queue without changing reservations', a
   assert.equal(connectionManager.bufferedResponseBytesValue, 0);
 });
 
-test('response capacity queue rejects arrivals after its waiter limit', async () => {
+test('request capacity is granted to paused connections in FIFO order', async () => {
+  const connectionManager = manager(10, 10);
+  const signal = new AbortController().signal;
+  await connectionManager.reserveBufferedRequestBytes(8, signal, 0);
+
+  let firstGranted = false;
+  let secondGranted = false;
+  const first = connectionManager.reserveBufferedRequestBytes(7, signal, 0).then(() => {
+    firstGranted = true;
+  });
+  const second = connectionManager.reserveBufferedRequestBytes(4, signal, 0).then(() => {
+    secondGranted = true;
+  });
+
+  assert.equal(firstGranted, false);
+  assert.equal(secondGranted, false);
+  connectionManager.releaseBufferedRequestBytes(8);
+  await first;
+  assert.equal(firstGranted, true);
+  assert.equal(secondGranted, false);
+
+  connectionManager.releaseBufferedRequestBytes(7);
+  await second;
+  assert.equal(secondGranted, true);
+  connectionManager.releaseBufferedRequestBytes(4);
+  assert.equal(connectionManager.bufferedRequestBytesValue, 0);
+});
+
+test('aborted and timed out request budget waiters leave the queue', async () => {
+  const connectionManager = manager(10, 10, 20);
+  await connectionManager.reserveBufferedRequestBytes(10, new AbortController().signal, 0);
+
+  const abortController = new AbortController();
+  const aborted = connectionManager.reserveBufferedRequestBytes(1, abortController.signal, 20);
+  abortController.abort();
+  await assert.rejects(aborted, /Kafka request reservation was aborted/u);
+
+  const keepAlive = setInterval(() => {}, 1_000);
+  try {
+    await assert.rejects(
+      connectionManager.reserveBufferedRequestBytes(1, new AbortController().signal, 20),
+      /Kafka request buffer wait timed out/u,
+    );
+  } finally {
+    clearInterval(keepAlive);
+  }
+  assert.equal(connectionManager.requestBudgetWaiters.length, 0);
+  assert.equal(connectionManager.bufferedRequestBytesValue, 10);
+  connectionManager.releaseBufferedRequestBytes(10);
+  assert.equal(connectionManager.bufferedRequestBytesValue, 0);
+});
+
+test('request larger than the aggregate buffer limit is rejected without waiting', async () => {
+  const connectionManager = manager(10, 10);
+  await assert.rejects(
+    connectionManager.reserveBufferedRequestBytes(11, new AbortController().signal, 0),
+    /reservation exceeds the aggregate request buffer limit/u,
+  );
+  assert.equal(connectionManager.requestBudgetWaiters.length, 0);
+  assert.equal(connectionManager.bufferedRequestBytesValue, 0);
+});
+
+test('a connection pauses for shared request capacity and resumes when it is released', {
+  timeout: 5_000,
+}, async () => {
+  const firstStarted = deferred();
+  const secondStarted = deferred();
+  const releaseFirst = deferred();
+  let connectionManager;
+  const server = createServer((socket) => connectionManager.accept(socket, 'broker'));
+  connectionManager = new KafkaBrokerConnectionManager({
+    maxRequestBytes: 1024,
+    maxUnauthenticatedRequestBytes: 1024,
+    maxBufferedRequestBytes: 2_500,
+    maxBufferedResponseBytes: 4_096,
+    maxResponseBytes: 4_096,
+    responseWriteTimeoutMs: 100,
+    maxConnections: 4,
+    maxConnectionsPerIp: 4,
+    connectionsMaxIdleMs: 0,
+    requestReceiveTimeoutMs: 1_000,
+    saslMechanisms: [],
+    clientQuotaManager: {
+      recordConnectionCreation: async () => true,
+      recordRequestTime: () => 0,
+    },
+    clientTelemetryManager: { onDisconnect: () => undefined },
+    canAcceptConnection: () => true,
+    isClosing: () => false,
+    applyTlsClientPrincipal: async () => true,
+    getShareFetchManager: () => undefined,
+    dispatch: async (request) => {
+      if (request.clientId === 'hold1') {
+        firstStarted.resolve();
+        await releaseFirst.promise;
+      } else if (request.clientId === 'hold2') {
+        secondStarted.resolve();
+      }
+      return null;
+    },
+    acceptWithQuota: async (socket, listener) => connectionManager.acceptWithQuota(socket, listener),
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  let firstSocket;
+  let secondSocket;
+
+  try {
+    const sendRequest = async (clientId) => {
+      const socket = connect(address.port, '127.0.0.1');
+      await once(socket, 'connect');
+      socket.write(encodeRequestFrame({
+        apiKey: 18,
+        apiVersion: 0,
+        correlationId: 1,
+        clientId,
+      }, new Uint8Array(0)));
+      return socket;
+    };
+    firstSocket = await sendRequest('hold1');
+    await firstStarted.promise;
+    secondSocket = await sendRequest('hold2');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.equal(secondSocket.destroyed, false);
+    assert.equal(connectionManager.requestBudgetWaiters.length, 1);
+
+    releaseFirst.resolve();
+    await secondStarted.promise;
+    const deadline = Date.now() + 1_000;
+    while (connectionManager.bufferedRequestBytesValue > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(connectionManager.bufferedRequestBytesValue, 0);
+    assert.equal(secondSocket.destroyed, false);
+  } finally {
+    releaseFirst.resolve();
+    firstSocket?.destroy();
+    secondSocket?.destroy();
+    connectionManager.closeConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('response capacity queue waits for every connected requester in FIFO order', async () => {
   const connectionManager = manager(1);
   await connectionManager.reserveBufferedResponseBytes(1, new AbortController().signal);
-  const abortController = new AbortController();
-  const waiters = Array.from({ length: 1_024 }, () =>
-    connectionManager.reserveBufferedResponseBytes(1, abortController.signal));
+  const waiters = Array.from({ length: 1_025 }, () => {
+    const waiting = connectionManager.reserveBufferedResponseBytes(1, new AbortController().signal);
+    return waiting;
+  });
+  assert.equal(connectionManager.responseBudgetWaiters.length, 1_025);
 
-  await assert.rejects(
-    connectionManager.reserveBufferedResponseBytes(1, new AbortController().signal),
-    /queue is full/u,
-  );
-  assert.equal(connectionManager.responseBudgetWaiters.length, 1_024);
-
-  abortController.abort();
-  const results = await Promise.allSettled(waiters);
-  assert.ok(results.every(({ status }) => status === 'rejected'));
-  assert.equal(connectionManager.responseBudgetWaiters.length, 0);
   connectionManager.releaseBufferedResponseBytes(1);
+  for (const waiter of waiters) {
+    await waiter;
+    connectionManager.releaseBufferedResponseBytes(1);
+  }
   assert.equal(connectionManager.bufferedResponseBytesValue, 0);
+  assert.equal(connectionManager.responseBudgetWaiters.length, 0);
 });

@@ -129,9 +129,17 @@ const parsed = parseArgs({
       type: 'string',
       default: process.env.KAFKA_CONNECTIONS_MAX_IDLE_MS ?? '600000',
     },
+    'connections-max-reauth-ms': {
+      type: 'string',
+      default: process.env.KAFKA_CONNECTIONS_MAX_REAUTH_MS ?? '0',
+    },
     'request-receive-timeout-ms': {
       type: 'string',
       default: process.env.KAFKA_REQUEST_RECEIVE_TIMEOUT_MS ?? '300000',
+    },
+    'response-write-timeout-ms': {
+      type: 'string',
+      default: process.env.KAFKA_RESPONSE_WRITE_TIMEOUT_MS ?? '30000',
     },
     'producer-id-expiration-ms': {
       type: 'string',
@@ -156,6 +164,10 @@ const parsed = parseArgs({
     'log-retention-check-interval-ms': {
       type: 'string',
       default: process.env.KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS ?? '300000',
+    },
+    'log-append-sync-interval-ms': {
+      type: 'string',
+      default: process.env.KAFKA_LOG_APPEND_SYNC_INTERVAL_MS ?? '1',
     },
     'metadata-snapshot-max-record-bytes-between-snapshots': {
       type: 'string',
@@ -271,7 +283,7 @@ async function main(): Promise<void> {
       '  --tls-ca-file <path>              Broker trusted certificate authority (PEM)\n' +
       '  --controller-tls-cert-file <path> Controller listener certificate (PEM)\n' +
       '  --controller-tls-key-file <path>  Controller listener private key (PEM)\n' +
-      '  --controller-tls-ca-file <path>   Controller trusted authority (PEM; enables mutual TLS)\n' +
+      '  --controller-tls-ca-file <path>   Controller trusted authority (PEM; required for mutual TLS)\n' +
       '  --sasl-mechanisms <names>          Enable SCRAM-SHA-256 and/or SCRAM-SHA-512\n' +
       '  --delegation-token-secret-key <text> Secret used to sign delegation tokens\n' +
       '  --delegation-token-max-lifetime-ms <ms> (default: 604800000)\n' +
@@ -299,13 +311,16 @@ async function main(): Promise<void> {
       '  --max-connections <number>       Maximum simultaneous connections (default: 10000)\n' +
       '  --max-connections-per-ip <number> Maximum simultaneous connections per IP (default: 1000)\n' +
       '  --connections-max-idle-ms <ms>   Idle connection timeout (default: 600000; 0 disables)\n' +
+      '  --connections-max-reauth-ms <ms> Maximum SASL session lifetime (default: 0; 0 disables)\n' +
       '  --request-receive-timeout-ms <ms> Incomplete frame deadline (default: 300000; 0 disables)\n' +
+      '  --response-write-timeout-ms <ms> Response write deadline (default: 30000; 0 disables)\n' +
       '  --producer-id-expiration-ms <ms> Producer ID idle expiration (default: one day)\n' +
       '  --log-segment-bytes <number>     Maximum bytes per log segment\n' +
       '  --log-segment-ms <number>        Maximum segment age before rolling\n' +
       '  --log-retention-ms <number>      Retention age in milliseconds (-1 disables)\n' +
       '  --log-retention-bytes <number>   Retention size per partition (-1 disables)\n' +
       '  --log-retention-check-interval-ms <number> Retention check interval\n' +
+      '  --log-append-sync-interval-ms <ms> Append sync batching delay (default: 1; 0 syncs immediately)\n' +
       '  --metadata-snapshot-max-record-bytes-between-snapshots <bytes> (default: 20971520)\n' +
       '  --metadata-snapshot-max-interval-ms <ms> (default: 3600000)\n' +
       '  --share-coordinator-snapshot-update-records-per-snapshot <number> (default: 500)\n' +
@@ -375,7 +390,9 @@ async function main(): Promise<void> {
     maxConnections: integerOption('max-connections', values['max-connections']),
     maxConnectionsPerIp: integerOption('max-connections-per-ip', values['max-connections-per-ip']),
     connectionsMaxIdleMs: integerOption('connections-max-idle-ms', values['connections-max-idle-ms']),
+    connectionsMaxReauthMs: integerOption('connections-max-reauth-ms', values['connections-max-reauth-ms']),
     requestReceiveTimeoutMs: integerOption('request-receive-timeout-ms', values['request-receive-timeout-ms']),
+    responseWriteTimeoutMs: integerOption('response-write-timeout-ms', values['response-write-timeout-ms']),
     producerIdExpirationMs: integerOption('producer-id-expiration-ms', values['producer-id-expiration-ms']),
     logSegmentBytes: integerOption('log-segment-bytes', values['log-segment-bytes']),
     logSegmentMs: bigintOption('log-segment-ms', values['log-segment-ms']),
@@ -384,6 +401,10 @@ async function main(): Promise<void> {
     logRetentionCheckIntervalMs: integerOption(
       'log-retention-check-interval-ms',
       values['log-retention-check-interval-ms'],
+    ),
+    logAppendSyncIntervalMs: integerOption(
+      'log-append-sync-interval-ms',
+      values['log-append-sync-interval-ms'],
     ),
     metadataSnapshotMaxRecordBytesBetweenSnapshots: bigintOption(
       'metadata-snapshot-max-record-bytes-between-snapshots',

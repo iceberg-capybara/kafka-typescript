@@ -1,5 +1,14 @@
+import {
+  duplicateSequenceNumber,
+  invalidProducerEpoch,
+  invalidRecord,
+  invalidTransactionState,
+  messageTooLarge,
+  outOfOrderSequenceNumber,
+  transactionCoordinatorFenced,
+} from '../protocol/error-codes.js';
 import { randomBytes } from 'node:crypto';
-import { mkdir, open, readFile, readdir, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { KafkaProduceError, KafkaProtocolError } from '../errors.js';
 import { crc32c } from '../protocol/crc32c.js';
@@ -21,13 +30,11 @@ const defaultMinCompactionLagMs = 0n;
 const defaultMaxCompactionLagMs = 0x7fff_ffff_ffff_ffffn;
 const defaultProducerIdExpirationMs = 86_400_000;
 const defaultIndexIntervalBytes = 4096;
-const outOfOrderSequenceNumber = 45;
-const duplicateSequenceNumber = 46;
-const invalidProducerEpoch = 47;
-const invalidTransactionState = 48;
-const transactionCoordinatorFenced = 52;
-const messageTooLarge = 10;
-const invalidRecord = 87;
+const maxBatchedAppendBytes = 4 * 1024 * 1024;
+const maxBatchedAppendRequests = 256;
+
+
+
 const maxBuffersPerWrite = 64;
 const recoveryReadBufferBytes = 1024 * 1024;
 const legacyHighWatermarkMagic = Buffer.from('KHW1', 'ascii');
@@ -41,12 +48,22 @@ const cleanerOffsetBytes = 16;
 const offsetIndexMagic = Buffer.from('KOF1', 'ascii');
 const timeIndexMagic = Buffer.from('KTI1', 'ascii');
 const transactionIndexMagic = Buffer.from('KTN1', 'ascii');
+const batchIndexMagic = Buffer.from('KBI1', 'ascii');
+const cleanShutdownMagic = Buffer.from('KCL1', 'ascii');
 const indexHeaderBytes = 20;
 const indexChecksumBytes = 4;
+const batchIndexHeaderBytes = 28;
+const batchIndexEntryBytes = 48;
+const cleanShutdownHeaderBytes = 12;
+const cleanShutdownEntryBytes = 40;
+const cleanShutdownMaximumBytes = 64 * 1024 * 1024;
+const minimumBatchBytes = batchHeaderBytes + minimumBatchLength;
 const legacyPartitionStateMagic = Buffer.from('KPS1', 'ascii');
 const partitionStateMagic = Buffer.from('KPS2', 'ascii');
 const snapshotInstallMagic = Buffer.from('KSI1', 'ascii');
 const snapshotInstallMarkerBytes = 22;
+const logTruncationMagic = Buffer.from('KTR1', 'ascii');
+const logTruncationMarkerBytes = 35;
 const partitionStateHeaderBytes = 24;
 const legacyProducerStateEntryBytes = 20 + maxRecentProducerBatches * 16;
 const producerStateEntryHeaderBytes = 32;
@@ -80,6 +97,45 @@ interface LogSegment {
   maxTimestampSoFar: bigint;
   maxTimestampOffset: bigint;
   maxTimestampPosition: number;
+  batchIndexChecksum: number | undefined;
+}
+
+interface CleanShutdownSegment {
+  readonly baseOffset: bigint;
+  readonly dataSize: number;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly batchCount: number;
+  readonly batchIndexChecksum: number;
+}
+
+interface LogTruncationPlan {
+  readonly offset: bigint;
+  readonly targetSegment: LogSegment;
+  readonly keepBatchCount: number;
+  readonly keepSegmentCount: number;
+  readonly truncatePosition: number;
+}
+
+interface PendingAppendRequest {
+  readonly recordSet: Uint8Array;
+  readonly offsetSpan: bigint;
+  readonly resolve: (baseOffset: bigint) => void;
+  readonly reject: (cause: unknown) => void;
+}
+
+interface PendingAppendGroup {
+  readonly leaderEpoch: number | undefined;
+  readonly requests: PendingAppendRequest[];
+  byteLength: number;
+  sealed: boolean;
+}
+
+interface LogTruncationMarker {
+  readonly offset: bigint;
+  readonly segmentBaseOffset: bigint;
+  readonly truncatePosition: number;
+  readonly legacySegment: boolean;
 }
 
 interface RecentProducerBatch {
@@ -124,7 +180,140 @@ function createLogSegment(
     maxTimestampSoFar: -1n,
     maxTimestampOffset: -1n,
     maxTimestampPosition: 0,
+    batchIndexChecksum: undefined,
   };
+}
+
+function cleanShutdownPath(path: string): string {
+  return path + '.clean';
+}
+
+function encodeBatchIndexEntry(batch: StoredBatch): Buffer {
+  const entry = Buffer.alloc(batchIndexEntryBytes);
+  let flags = 0;
+  if (batch.isTransactional) {
+    flags |= 1;
+  }
+  if (batch.isControlBatch) {
+    flags |= 2;
+  }
+  if (batch.controlRecordType !== undefined) {
+    flags |= 4;
+  }
+  if (batch.coordinatorEpoch !== undefined) {
+    flags |= 8;
+  }
+  entry.writeBigInt64BE(batch.baseOffset, 0);
+  entry.writeInt32BE(batch.leaderEpoch, 8);
+  entry.writeBigInt64BE(batch.maxTimestamp, 12);
+  entry.writeBigInt64BE(batch.producerId, 20);
+  entry.writeInt16BE(batch.producerEpoch, 28);
+  entry.writeInt32BE(batch.baseSequence, 30);
+  entry.writeInt32BE(batch.lastOffsetDelta, 34);
+  entry.writeUInt8(flags, 38);
+  entry.writeUInt8(batch.controlRecordType ?? 0, 39);
+  entry.writeInt32BE(batch.coordinatorEpoch ?? 0, 40);
+  entry.writeUInt32BE(batch.byteLength, 44);
+  return entry;
+}
+
+function decodeBatchIndexEntry(
+  entry: Buffer,
+  expectedSegmentBaseOffset: bigint,
+  expectedPosition: number,
+): StoredBatch {
+  const flags = entry.readUInt8(38);
+  const baseOffset = entry.readBigInt64BE(0);
+  const lastOffsetDelta = entry.readInt32BE(34);
+  const batch: StoredBatch = {
+    baseOffset,
+    endOffset: baseOffset + BigInt(lastOffsetDelta) + 1n,
+    leaderEpoch: entry.readInt32BE(8),
+    maxTimestamp: entry.readBigInt64BE(12),
+    producerId: entry.readBigInt64BE(20),
+    producerEpoch: entry.readInt16BE(28),
+    baseSequence: entry.readInt32BE(30),
+    lastOffsetDelta,
+    isTransactional: (flags & 1) !== 0,
+    isControlBatch: (flags & 2) !== 0,
+    ...((flags & 4) === 0 ? {} : { controlRecordType: entry.readUInt8(39) }),
+    ...((flags & 8) === 0 ? {} : { coordinatorEpoch: entry.readInt32BE(40) }),
+    segmentBaseOffset: expectedSegmentBaseOffset,
+    position: expectedPosition,
+    byteLength: entry.readUInt32BE(44),
+  };
+  if ((flags & 0xf0) !== 0 || batch.baseOffset < 0n || batch.endOffset <= batch.baseOffset ||
+    batch.endOffset > 0x7fff_ffff_ffff_ffffn ||
+    batch.leaderEpoch < -1 || batch.maxTimestamp < -1n || batch.producerId < -1n ||
+    batch.producerEpoch < -1 || batch.baseSequence < -1 || batch.lastOffsetDelta < 0 ||
+    (batch.coordinatorEpoch !== undefined && batch.coordinatorEpoch < -1) ||
+    (batch.isTransactional && batch.producerId < 0n) ||
+    batch.endOffset !== batch.baseOffset + BigInt(batch.lastOffsetDelta) + 1n ||
+    batch.segmentBaseOffset !== expectedSegmentBaseOffset || batch.byteLength < minimumBatchBytes ||
+    (batch.controlRecordType !== undefined && (!batch.isControlBatch ||
+      (batch.controlRecordType !== 0 && batch.controlRecordType !== 1)))) {
+    throw new KafkaProtocolError('Kafka partition batch index contains invalid batch metadata');
+  }
+  return batch;
+}
+
+function encodeCleanShutdownMarker(segments: readonly CleanShutdownSegment[]): Buffer {
+  const contentLength = cleanShutdownHeaderBytes + segments.length * cleanShutdownEntryBytes;
+  const marker = Buffer.alloc(contentLength + indexChecksumBytes);
+  cleanShutdownMagic.copy(marker);
+  marker.writeUInt16BE(1, 4);
+  marker.writeUInt32BE(segments.length, 8);
+  let position = cleanShutdownHeaderBytes;
+  for (const segment of segments) {
+    marker.writeBigInt64BE(segment.baseOffset, position);
+    marker.writeBigUInt64BE(BigInt(segment.dataSize), position + 8);
+    marker.writeBigUInt64BE(segment.mtimeNs, position + 16);
+    marker.writeBigUInt64BE(segment.ctimeNs, position + 24);
+    marker.writeUInt32BE(segment.batchCount, position + 32);
+    marker.writeUInt32BE(segment.batchIndexChecksum, position + 36);
+    position += cleanShutdownEntryBytes;
+  }
+  marker.writeUInt32BE(crc32c(marker.subarray(0, contentLength)), contentLength);
+  return marker;
+}
+
+function decodeCleanShutdownMarker(bytes: Buffer): CleanShutdownSegment[] {
+  if (bytes.byteLength < cleanShutdownHeaderBytes + indexChecksumBytes ||
+    !bytes.subarray(0, cleanShutdownMagic.byteLength).equals(cleanShutdownMagic) ||
+    bytes.readUInt16BE(4) !== 1 || bytes.readUInt16BE(6) !== 0) {
+    throw new KafkaProtocolError('Kafka clean shutdown marker has an invalid format');
+  }
+  const segmentCount = bytes.readUInt32BE(8);
+  const contentLength = cleanShutdownHeaderBytes + segmentCount * cleanShutdownEntryBytes;
+  if (!Number.isSafeInteger(contentLength) || contentLength + indexChecksumBytes !== bytes.byteLength ||
+    bytes.readUInt32BE(contentLength) !== crc32c(bytes.subarray(0, contentLength))) {
+    throw new KafkaProtocolError('Kafka clean shutdown marker has an invalid checksum or length');
+  }
+  const segments: CleanShutdownSegment[] = [];
+  let position = cleanShutdownHeaderBytes;
+  for (let index = 0; index < segmentCount; index += 1) {
+    const baseOffset = bytes.readBigInt64BE(position);
+    const dataSize = bytes.readBigUInt64BE(position + 8);
+    const mtimeNs = bytes.readBigUInt64BE(position + 16);
+    const ctimeNs = bytes.readBigUInt64BE(position + 24);
+    const batchCount = bytes.readUInt32BE(position + 32);
+    const batchIndexChecksum = bytes.readUInt32BE(position + 36);
+    const previous = segments[index - 1];
+    if (baseOffset < 0n || (previous && baseOffset <= previous.baseOffset) ||
+      dataSize > BigInt(Number.MAX_SAFE_INTEGER) || batchCount > Number(dataSize / BigInt(minimumBatchBytes))) {
+      throw new KafkaProtocolError('Kafka clean shutdown marker contains invalid segment metadata');
+    }
+    segments.push({
+      baseOffset,
+      dataSize: Number(dataSize),
+      mtimeNs,
+      ctimeNs,
+      batchCount,
+      batchIndexChecksum,
+    });
+    position += cleanShutdownEntryBytes;
+  }
+  return segments;
 }
 
 function replaceArrayContents<Value>(target: Value[], source: readonly Value[]): void {
@@ -368,7 +557,7 @@ function segmentOwnerName(entry: string, legacyName: string): string | undefined
   if (isSegmentName(entry)) {
     return entry;
   }
-  for (const suffix of ['.offset-index', '.time-index', '.transaction-index']) {
+  for (const suffix of ['.offset-index', '.time-index', '.transaction-index', '.batch-index']) {
     const suffixPosition = entry.indexOf(suffix);
     if (suffixPosition < 0) {
       continue;
@@ -380,6 +569,121 @@ function segmentOwnerName(entry: string, legacyName: string): string | undefined
     }
   }
   return undefined;
+}
+
+function segmentOwnerBaseOffset(owner: string, legacyName: string): bigint | undefined {
+  if (owner === legacyName) {
+    return 0n;
+  }
+  const segmentPrefix = `${legacyName}.segment.`;
+  if (!owner.startsWith(segmentPrefix)) {
+    return undefined;
+  }
+  const match = /^(\d{20})(?:\.(?:deleted|cleaning)\.[0-9a-f]{16})?$/u.exec(owner.slice(segmentPrefix.length));
+  return match?.[1] === undefined ? undefined : BigInt(match[1]);
+}
+
+function logTruncationMarkerPath(path: string): string {
+  return `${path}.truncate`;
+}
+
+function encodeLogTruncationMarker(marker: LogTruncationMarker): Buffer {
+  if (marker.offset < 0n || marker.offset > 0x7fff_ffff_ffff_ffffn || marker.segmentBaseOffset < 0n ||
+    marker.segmentBaseOffset > marker.offset || !Number.isSafeInteger(marker.truncatePosition) ||
+    marker.truncatePosition < 0) {
+    throw new KafkaProtocolError('Kafka log truncation marker contains an invalid boundary');
+  }
+  const bytes = Buffer.alloc(logTruncationMarkerBytes);
+  logTruncationMagic.copy(bytes);
+  bytes.writeUInt16BE(1, 4);
+  bytes.writeBigInt64BE(marker.segmentBaseOffset, 6);
+  bytes.writeBigInt64BE(marker.offset, 14);
+  bytes.writeBigUInt64BE(BigInt(marker.truncatePosition), 22);
+  bytes.writeUInt8(marker.legacySegment ? 1 : 0, 30);
+  bytes.writeUInt32BE(crc32c(bytes.subarray(0, 31)), 31);
+  return bytes;
+}
+
+function decodeLogTruncationMarker(bytes: Buffer): LogTruncationMarker {
+  if (bytes.byteLength !== logTruncationMarkerBytes ||
+    !bytes.subarray(0, logTruncationMagic.byteLength).equals(logTruncationMagic) ||
+    bytes.readUInt16BE(4) !== 1 || bytes.readUInt32BE(31) !== crc32c(bytes.subarray(0, 31)) ||
+    bytes.readUInt8(30) > 1) {
+    throw new KafkaProtocolError('Kafka log truncation marker has an invalid format');
+  }
+  const segmentBaseOffset = bytes.readBigInt64BE(6);
+  const offset = bytes.readBigInt64BE(14);
+  const truncatePosition = bytes.readBigUInt64BE(22);
+  if (segmentBaseOffset < 0n || offset < segmentBaseOffset || truncatePosition > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new KafkaProtocolError('Kafka log truncation marker contains an invalid boundary');
+  }
+  return {
+    segmentBaseOffset,
+    offset,
+    truncatePosition: Number(truncatePosition),
+    legacySegment: bytes.readUInt8(30) === 1,
+  };
+}
+
+async function completeLogTruncation(options: KafkaPartitionLogOptions): Promise<void> {
+  const markerPath = logTruncationMarkerPath(options.path);
+  let markerBytes: Buffer;
+  try {
+    markerBytes = await readFile(markerPath);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw new KafkaProtocolError('Kafka log truncation marker could not be read', { cause });
+  }
+
+  const marker = decodeLogTruncationMarker(markerBytes);
+  const directory = dirname(options.path);
+  const legacyName = basename(options.path);
+  const targetName = marker.legacySegment
+    ? legacyName
+    : `${legacyName}.segment.${marker.segmentBaseOffset.toString().padStart(20, '0')}`;
+  const targetPath = join(directory, targetName);
+  let targetFile: FileHandle | undefined;
+  try {
+    targetFile = await open(targetPath, 'r+');
+    const stat = await targetFile.stat({ bigint: true });
+    if (stat.size < BigInt(marker.truncatePosition)) {
+      throw new KafkaProtocolError('Kafka log truncation marker is beyond the target segment end');
+    }
+    await targetFile.truncate(marker.truncatePosition);
+    await targetFile.sync();
+  } catch (cause) {
+    if (cause instanceof KafkaProtocolError) {
+      throw cause;
+    }
+    throw new KafkaProtocolError('Kafka log truncation target segment could not be recovered', { cause });
+  } finally {
+    await targetFile?.close();
+  }
+
+  for (const entry of await readdir(directory)) {
+    const owner = segmentOwnerName(entry, legacyName);
+    if (owner === undefined) {
+      continue;
+    }
+    const baseOffset = segmentOwnerBaseOffset(owner, legacyName);
+    if (baseOffset === undefined || baseOffset < marker.segmentBaseOffset) {
+      continue;
+    }
+    const keepTargetData = baseOffset === marker.segmentBaseOffset && owner === targetName && entry === owner;
+    if (keepTargetData) {
+      continue;
+    }
+    await unlink(join(directory, entry)).catch((cause: unknown) => {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw cause;
+      }
+    });
+  }
+  await syncDirectory(directory);
+  await unlink(markerPath);
+  await syncDirectory(directory);
 }
 
 async function completeMetadataSnapshotInstall(options: KafkaPartitionLogOptions): Promise<void> {
@@ -493,6 +797,7 @@ export interface KafkaPartitionLogOptions {
   readonly maxCompactionLagMs?: bigint;
   readonly singleReplica?: boolean;
   readonly initialLogStartOffset?: bigint;
+  readonly appendBatchWindowMs?: number;
 }
 
 export interface KafkaPartitionLogRuntimeConfig {
@@ -558,16 +863,24 @@ export class KafkaPartitionLog {
   private stateSnapshotOffset = 0n;
   private highWatermarkTail: Promise<void> = Promise.resolve();
   private appendTail: Promise<void> = Promise.resolve();
+  private pendingAppendGroup: PendingAppendGroup | undefined;
   private readonly readOperations = new Set<Promise<unknown>>();
   private indexPersistenceFailed = false;
   private recoveredDamagedTail = false;
   private isClosed = false;
+  private closeRequested = false;
   private runtimeConfig: KafkaPartitionLogRuntimeConfig;
   private redirectTransition: Promise<KafkaPartitionLog> | undefined;
   private completeRedirectTransition: ((log: KafkaPartitionLog) => void) | undefined;
   private redirectTarget: KafkaPartitionLog | undefined;
 
-  private constructor(private readonly options: KafkaPartitionLogOptions) {
+  private constructor(
+    private readonly options: KafkaPartitionLogOptions,
+    private readonly syncAppendFiles: (
+      files: readonly FileHandle[],
+      appendWindowElapsed?: boolean,
+    ) => Promise<void>,
+  ) {
     this.runtimeConfig = {
       logSegmentBytes: options.logSegmentBytes ?? defaultSegmentBytes,
       logSegmentMs: options.logSegmentMs ?? defaultSegmentMs,
@@ -580,7 +893,17 @@ export class KafkaPartitionLog {
     };
   }
 
-  static async open(options: KafkaPartitionLogOptions): Promise<KafkaPartitionLog> {
+  static async open(
+    options: KafkaPartitionLogOptions,
+    syncAppendFiles: (
+      files: readonly FileHandle[],
+      appendWindowElapsed?: boolean,
+    ) => Promise<void> = async (files) => {
+      for (const file of files) {
+        await file.datasync();
+      }
+    },
+  ): Promise<KafkaPartitionLog> {
     const logSegmentBytes = options.logSegmentBytes ?? defaultSegmentBytes;
     const producerIdExpirationMs = options.producerIdExpirationMs ?? defaultProducerIdExpirationMs;
     if (!Number.isSafeInteger(logSegmentBytes) || logSegmentBytes < 1 || logSegmentBytes > 0x7fff_ffff) {
@@ -602,16 +925,27 @@ export class KafkaPartitionLog {
       (options.maxCompactionLagMs !== undefined &&
         (options.maxCompactionLagMs < 1n || options.maxCompactionLagMs > 0x7fff_ffff_ffff_ffffn)) ||
       (options.initialLogStartOffset !== undefined &&
-        (options.initialLogStartOffset < 0n || options.initialLogStartOffset > 0x7fff_ffff_ffff_ffffn))) {
+        (options.initialLogStartOffset < 0n || options.initialLogStartOffset > 0x7fff_ffff_ffff_ffffn)) ||
+      (options.appendBatchWindowMs !== undefined &&
+        (!Number.isSafeInteger(options.appendBatchWindowMs) || options.appendBatchWindowMs < 0 ||
+          options.appendBatchWindowMs > 1000))) {
       throw new KafkaProtocolError('Kafka log segment, retention, and compaction limits are invalid');
     }
     await mkdir(dirname(options.path), { recursive: true });
     await completeMetadataSnapshotInstall(options);
-    const log = new KafkaPartitionLog(options);
+    await completeLogTruncation(options);
+    const log = new KafkaPartitionLog(options, syncAppendFiles);
     try {
       await log.openSegments();
       await log.loadPartitionStateSnapshot();
-      await log.recover();
+      const recoveredFromCleanIndex = await log.loadCleanShutdownBatchIndex();
+      await log.invalidateCleanShutdownMarker();
+      if (recoveredFromCleanIndex) {
+        log.rebuildSegmentIndexes();
+        log.rebuildProducerStates();
+      } else {
+        await log.recover();
+      }
       await log.loadHighWatermark();
       if (options.initialLogStartOffset !== undefined &&
         options.initialLogStartOffset > log.stateSnapshotOffset &&
@@ -785,6 +1119,7 @@ export class KafkaPartitionLog {
   }
 
   async waitForPendingOperations(): Promise<void> {
+    this.sealPendingAppendGroup();
     await Promise.all([this.appendTail, this.highWatermarkTail]);
   }
 
@@ -814,6 +1149,8 @@ export class KafkaPartitionLog {
       config.maxCompactionLagMs > 0x7fff_ffff_ffff_ffffn) {
       throw new KafkaProtocolError('Kafka log segment and retention limits are invalid');
     }
+    this.sealPendingAppendGroup();
+    await this.appendTail;
     const changed = config.logSegmentBytes !== this.runtimeConfig.logSegmentBytes ||
       config.logSegmentMs !== this.runtimeConfig.logSegmentMs || config.retentionMs !== this.runtimeConfig.retentionMs ||
       config.retentionBytes !== this.runtimeConfig.retentionBytes ||
@@ -881,7 +1218,7 @@ export class KafkaPartitionLog {
       closeFailure = cause;
     });
     try {
-      return await KafkaPartitionLog.open(this.options);
+      return await KafkaPartitionLog.open(this.options, this.syncAppendFiles);
     } catch (cause) {
       if (closeFailure !== undefined) {
         throw new AggregateError(
@@ -985,6 +1322,7 @@ export class KafkaPartitionLog {
     if (offset < 0n) {
       return Promise.reject(new KafkaProtocolError('Kafka log start offset must be non-negative'));
     }
+    this.sealPendingAppendGroup();
     const operation = this.appendTail.then(() => this.advanceLogStartOffsetInOrder(offset));
     this.appendTail = operation.then(() => undefined, () => undefined);
     return operation;
@@ -1001,6 +1339,7 @@ export class KafkaPartitionLog {
     if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
       return Promise.reject(new KafkaProtocolError('Kafka retention check time must be a non-negative safe integer'));
     }
+    this.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
       await this.highWatermarkTail;
       const inactiveSegments = this.segments.slice(0, -1);
@@ -1008,16 +1347,23 @@ export class KafkaPartitionLog {
         return;
       }
       const candidates: Array<{ readonly segment: LogSegment; readonly endOffset: bigint }> = [];
-      for (const segment of inactiveSegments) {
+      const batchIterator = this.batches[Symbol.iterator]();
+      let nextBatch = batchIterator.next();
+      for (let segmentIndex = 0; segmentIndex < inactiveSegments.length; segmentIndex += 1) {
+        const segment = inactiveSegments[segmentIndex];
+        if (!segment) {
+          continue;
+        }
+        if (segmentIndex > 0 && segmentIndex % 64 === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
         let lastBatch: StoredBatch | undefined;
-        for (const batch of this.batches) {
-          if (batch.segmentBaseOffset < segment.baseOffset) {
-            continue;
-          }
-          if (batch.segmentBaseOffset > segment.baseOffset) {
-            break;
-          }
-          lastBatch = batch;
+        while (!nextBatch.done && nextBatch.value.segmentBaseOffset < segment.baseOffset) {
+          nextBatch = batchIterator.next();
+        }
+        while (!nextBatch.done && nextBatch.value.segmentBaseOffset === segment.baseOffset) {
+          lastBatch = nextBatch.value;
+          nextBatch = batchIterator.next();
         }
         if (!lastBatch || lastBatch.endOffset > this.highWatermarkValue) {
           break;
@@ -1087,6 +1433,7 @@ export class KafkaPartitionLog {
       !Number.isSafeInteger(nowMs) || nowMs < 0) {
       return Promise.reject(new KafkaProtocolError('Kafka compaction limits must be non-negative and within range'));
     }
+    this.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
       await this.highWatermarkTail;
       const activeSegment = this.activeSegment;
@@ -1403,9 +1750,155 @@ export class KafkaPartitionLog {
     if (this.isClosed) {
       return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
     }
+    const offsetSpan = this.batchableAppendOffsetSpan(recordSet, leaderEpoch);
+    if (offsetSpan !== undefined) {
+      return this.enqueueBatchedAppend(recordSet, leaderEpoch, offsetSpan);
+    }
+    this.sealPendingAppendGroup();
     const operation = this.appendTail.then(() => this.appendBatches(recordSet, true, leaderEpoch));
     this.appendTail = operation.then(() => undefined, () => undefined);
     return operation;
+  }
+
+  private batchableAppendOffsetSpan(recordSet: Uint8Array, leaderEpoch: number | undefined): bigint | undefined {
+    if (recordSet.byteLength === 0 || recordSet.byteLength > maxBatchedAppendBytes ||
+      (leaderEpoch !== undefined && (!Number.isSafeInteger(leaderEpoch) || leaderEpoch < 0 ||
+        leaderEpoch > 0x7fff_ffff))) {
+      return undefined;
+    }
+    let position = 0;
+    let offsetSpan = 0n;
+    let batchCount = 0;
+    try {
+      while (position < recordSet.byteLength) {
+        if (recordSet.byteLength - position < batchHeaderBytes) {
+          return undefined;
+        }
+        const view = new DataView(
+          recordSet.buffer,
+          recordSet.byteOffset + position,
+          recordSet.byteLength - position,
+        );
+        const batchLength = view.getInt32(8, false);
+        if (batchLength < minimumBatchLength || batchLength > this.options.maxBatchBytes - batchHeaderBytes) {
+          return undefined;
+        }
+        const batchBytesLength = batchHeaderBytes + batchLength;
+        if (batchBytesLength > recordSet.byteLength - position) {
+          return undefined;
+        }
+        const attributes = view.getInt16(21, false);
+        const producerId = view.getBigInt64(43, false);
+        const lastOffsetDelta = view.getInt32(23, false);
+        if (producerId !== -1n || (attributes & 0x10) !== 0 || (attributes & 0x20) !== 0 ||
+          lastOffsetDelta < 0) {
+          return undefined;
+        }
+        offsetSpan += BigInt(lastOffsetDelta) + 1n;
+        batchCount += 1;
+        position += batchBytesLength;
+      }
+    } catch {
+      return undefined;
+    }
+    return batchCount > 0 && position === recordSet.byteLength ? offsetSpan : undefined;
+  }
+
+  private enqueueBatchedAppend(
+    recordSet: Uint8Array,
+    leaderEpoch: number | undefined,
+    offsetSpan: bigint,
+  ): Promise<bigint> {
+    let group = this.pendingAppendGroup;
+    if (!group || group.sealed || group.leaderEpoch !== leaderEpoch ||
+      group.requests.length >= maxBatchedAppendRequests ||
+      group.byteLength + recordSet.byteLength > maxBatchedAppendBytes) {
+      this.sealPendingAppendGroup();
+      group = {
+        leaderEpoch,
+        requests: [],
+        byteLength: 0,
+        sealed: false,
+      };
+      const createdGroup = group;
+      this.pendingAppendGroup = createdGroup;
+      const operation = this.appendTail.then(async () => {
+        const windowMs = this.options.appendBatchWindowMs ?? 0;
+        await new Promise<void>((resolve) => {
+          if (windowMs === 0) {
+            setImmediate(resolve);
+          } else {
+            setTimeout(resolve, windowMs);
+          }
+        });
+        createdGroup.sealed = true;
+        if (this.pendingAppendGroup === createdGroup) {
+          this.pendingAppendGroup = undefined;
+        }
+        await this.flushBatchedAppends(createdGroup);
+      });
+      this.appendTail = operation.then(() => undefined, () => undefined);
+    }
+
+    const activeGroup = group;
+    if (!activeGroup) {
+      throw new KafkaProtocolError('Kafka append batch could not be queued');
+    }
+    return new Promise<bigint>((resolve, reject) => {
+      activeGroup.requests.push({ recordSet, offsetSpan, resolve, reject });
+      activeGroup.byteLength += recordSet.byteLength;
+    });
+  }
+
+  private sealPendingAppendGroup(): void {
+    const group = this.pendingAppendGroup;
+    if (group) {
+      group.sealed = true;
+      this.pendingAppendGroup = undefined;
+    }
+  }
+
+  private async flushBatchedAppends(group: PendingAppendGroup): Promise<void> {
+    if (group.requests.length === 0) {
+      return;
+    }
+    if (group.requests.length > 1 && group.requests.some(({ recordSet }) =>
+      !this.isValidBatchedAppendRequest(recordSet))) {
+      for (const request of group.requests) {
+        try {
+          request.resolve(await this.appendBatches(request.recordSet, true, group.leaderEpoch,
+            false, true));
+        } catch (cause) {
+          request.reject(cause);
+        }
+      }
+      return;
+    }
+    try {
+      const firstRequest = group.requests[0];
+      const recordSet = group.requests.length === 1 && firstRequest
+        ? firstRequest.recordSet
+        : Buffer.concat(group.requests.map(({ recordSet: bytes }) => Buffer.from(bytes)), group.byteLength);
+      let nextOffset = await this.appendBatches(recordSet, true, group.leaderEpoch, false, true);
+      for (const request of group.requests) {
+        request.resolve(nextOffset);
+        nextOffset += request.offsetSpan;
+      }
+    } catch (cause) {
+      for (const request of group.requests) {
+        request.reject(cause);
+      }
+    }
+  }
+
+  private isValidBatchedAppendRequest(recordSet: Uint8Array): boolean {
+    try {
+      const decoded = decodeRecordSetWithPosition(recordSet, { includeControlRecords: true });
+      return decoded.batches.length > 0 && decoded.nextOffset !== null && decoded.batches.every((batch) =>
+        batch.producerId === -1n && !batch.isTransactional && !batch.isControlBatch);
+    } catch {
+      return false;
+    }
   }
 
   appendInternalControlBatch(recordSet: Uint8Array, leaderEpoch?: number): Promise<bigint> {
@@ -1416,6 +1909,7 @@ export class KafkaPartitionLog {
     if (this.isClosed) {
       return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
     }
+    this.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
       const { batches } = decodeRecordSetWithPosition(recordSet, { includeControlRecords: true });
       if (batches.length === 0 || batches.some((batch) =>
@@ -1433,20 +1927,32 @@ export class KafkaPartitionLog {
     producerId: bigint,
     producerEpoch: number,
     leaderEpoch?: number,
+    ensureTransactionPartition?: (producerId: bigint, producerEpoch: number) => Promise<void>,
   ): Promise<bigint> {
     const redirect = this.redirectTargetOrWait();
     if (redirect) {
-      return redirect.then((log) => log.appendTransactional(recordSet, producerId, producerEpoch, leaderEpoch));
+      return redirect.then((log) => log.appendTransactional(
+        recordSet,
+        producerId,
+        producerEpoch,
+        leaderEpoch,
+        ensureTransactionPartition,
+      ));
     }
     if (this.isClosed) {
       return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
     }
+    this.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
       const decoded = decodeRecordSetWithPosition(recordSet);
       if (decoded.batches.length === 0 || decoded.batches.some((batch) =>
         !batch.isTransactional || batch.isControlBatch || batch.producerId !== producerId ||
         batch.producerEpoch !== producerEpoch)) {
         throw new KafkaProduceError(invalidTransactionState, 'Kafka transactional Produce batch metadata is invalid');
+      }
+      const ongoingTransaction = this.ongoingTransactions.get(producerId);
+      if (ensureTransactionPartition && ongoingTransaction?.producerEpoch !== producerEpoch) {
+        await ensureTransactionPartition(producerId, producerEpoch);
       }
       return this.appendBatches(recordSet, false, leaderEpoch);
     });
@@ -1472,6 +1978,7 @@ export class KafkaPartitionLog {
     if (this.isClosed) {
       return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
     }
+    this.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
       const decoded = decodeRecordSetWithPosition(recordSet);
       if (decoded.batches.length === 0 || decoded.batches.some((batch) =>
@@ -1508,6 +2015,7 @@ export class KafkaPartitionLog {
     if (this.isClosed) {
       return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
     }
+    this.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
       const decoded = decodeRecordSetWithPosition(recordSet, { includeControlRecords: true });
       const marker = decoded.batches[0];
@@ -1557,6 +2065,7 @@ export class KafkaPartitionLog {
     if (!Number.isSafeInteger(leaderEpoch) || leaderEpoch < 0 || leaderEpoch > 0x7fff_ffff) {
       return Promise.reject(new KafkaProtocolError('Kafka leader epoch must be a non-negative INT32'));
     }
+    this.sealPendingAppendGroup();
     const operation = this.appendTail.then(() => this.appendFollowerBatches(recordSet, leaderEpoch));
     this.appendTail = operation.then(() => undefined, () => undefined);
     return operation;
@@ -1567,6 +2076,8 @@ export class KafkaPartitionLog {
     if (redirect) {
       return redirect.then((log) => log.copyRetainedStateTo(target));
     }
+    this.sealPendingAppendGroup();
+    target.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
       await target.appendTail;
       if (target.isClosed || target.batches.length > 0 ||
@@ -1594,6 +2105,8 @@ export class KafkaPartitionLog {
   }
 
   synchronizeOngoingTransactionsTo(target: KafkaPartitionLog): Promise<boolean> {
+    this.sealPendingAppendGroup();
+    target.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
       await target.appendTail;
       if (target.isClosed || target.nextOffsetValue !== this.nextOffsetValue ||
@@ -1621,16 +2134,36 @@ export class KafkaPartitionLog {
     if (offset < 0n) {
       return Promise.reject(new KafkaProtocolError('Kafka log truncation offset must be non-negative'));
     }
+    this.sealPendingAppendGroup();
     const priorReads = [...this.readOperations];
     const operation = Promise.allSettled([this.appendTail, this.highWatermarkTail, ...priorReads])
       .then(async () => {
-        if (offset < this.highWatermarkValue) {
-          await this.resetHighWatermark(offset);
+        const plan = this.planTruncation(offset);
+        if (!plan) {
+          return;
         }
-        await this.truncateBatches(offset);
-        if (this.cleanerOffsetValue > offset) {
-          await this.writeCleanerOffset(offset);
-          this.cleanerOffsetValue = offset;
+        const markerPath = logTruncationMarkerPath(this.options.path);
+        try {
+          await writeDurableFile(markerPath, encodeLogTruncationMarker({
+            offset: plan.offset,
+            segmentBaseOffset: plan.targetSegment.baseOffset,
+            truncatePosition: plan.truncatePosition,
+            legacySegment: plan.targetSegment.path === this.options.path,
+          }));
+          if (offset < this.highWatermarkValue) {
+            await this.resetHighWatermark(offset);
+          }
+          await this.truncateBatches(plan);
+          if (this.cleanerOffsetValue > offset) {
+            await this.writeCleanerOffset(offset);
+            this.cleanerOffsetValue = offset;
+          }
+          await unlink(markerPath);
+          await syncDirectory(dirname(this.options.path));
+        } catch (cause) {
+          this.isClosed = true;
+          await this.closeSegments().catch(() => undefined);
+          throw cause;
         }
       });
     this.appendTail = operation.then(() => undefined, () => undefined);
@@ -1725,6 +2258,7 @@ export class KafkaPartitionLog {
     maxOffset: bigint,
     maxFirstBatchBytes: number,
   ): Promise<KafkaFetchedBatches> {
+    this.sealPendingAppendGroup();
     await this.appendTail;
     if (this.isClosed) {
       throw new KafkaProtocolError('Kafka partition log is closed');
@@ -1806,10 +2340,13 @@ export class KafkaPartitionLog {
     if (this.isClosed) {
       return;
     }
+    this.closeRequested = true;
     this.isClosed = true;
+    this.sealPendingAppendGroup();
     await this.appendTail;
     await Promise.allSettled([...this.readOperations]);
     const failures: unknown[] = [];
+    const segments = [...this.segments];
     const activeSegment = this.activeSegment;
     if (activeSegment) {
       try {
@@ -1850,7 +2387,11 @@ export class KafkaPartitionLog {
       }
     }
     if (failures.length > 0) {
-      throw new AggregateError(failures, `Kafka log ${this.options.path} could not close cleanly`);
+      throw new AggregateError(failures, 'Kafka log ' + this.options.path + ' could not close cleanly');
+    }
+    if (segments.every((segment) =>
+      !segment.indexDirty && !segment.indexFailed && segment.batchIndexChecksum !== undefined)) {
+      await this.writeCleanShutdownMarker(segments);
     }
   }
 
@@ -2134,6 +2675,230 @@ export class KafkaPartitionLog {
 
   private partitionStatePath(): string {
     return `${this.options.path}.producer-state`;
+  }
+
+  private batchIndexPath(segment: LogSegment): string {
+    return segment.path + '.batch-index';
+  }
+
+  private findBatchRangeForSegment(segmentBaseOffset: bigint): { readonly start: number; readonly end: number } {
+    let lower = 0;
+    let upper = this.batches.length;
+    while (lower < upper) {
+      const middle = lower + Math.floor((upper - lower) / 2);
+      const batch = this.batches.get(middle);
+      if (batch && batch.segmentBaseOffset < segmentBaseOffset) {
+        lower = middle + 1;
+      } else {
+        upper = middle;
+      }
+    }
+    const start = lower;
+    upper = this.batches.length;
+    while (lower < upper) {
+      const middle = lower + Math.floor((upper - lower) / 2);
+      const batch = this.batches.get(middle);
+      if (batch && batch.segmentBaseOffset <= segmentBaseOffset) {
+        lower = middle + 1;
+      } else {
+        upper = middle;
+      }
+    }
+    return { start, end: lower };
+  }
+
+  private async loadCleanShutdownBatchIndex(): Promise<boolean> {
+    const markerPath = cleanShutdownPath(this.options.path);
+    let markerSegments: CleanShutdownSegment[];
+    try {
+      const markerStat = await stat(markerPath, { bigint: true });
+      const maximumExpectedBytes = cleanShutdownHeaderBytes +
+        this.segments.length * cleanShutdownEntryBytes + indexChecksumBytes;
+      if (markerStat.size > BigInt(cleanShutdownMaximumBytes) ||
+        markerStat.size > BigInt(maximumExpectedBytes)) {
+        return false;
+      }
+      markerSegments = decodeCleanShutdownMarker(await readFile(markerPath));
+    } catch {
+      return false;
+    }
+    if (markerSegments.length !== this.segments.length) {
+      return false;
+    }
+
+    this.batches.clear();
+    let expectedOffset = this.segments[0]?.baseOffset ?? 0n;
+    try {
+      for (let segmentIndex = 0; segmentIndex < this.segments.length; segmentIndex += 1) {
+        const segment = this.segments[segmentIndex];
+        const markerSegment = markerSegments[segmentIndex];
+        if (!segment || !markerSegment || markerSegment.baseOffset !== segment.baseOffset) {
+          throw new KafkaProtocolError('Kafka clean shutdown marker does not match the log segments');
+        }
+        const segmentStat = await stat(segment.path, { bigint: true });
+        if (segmentStat.size !== BigInt(markerSegment.dataSize) ||
+          segmentStat.mtimeNs !== markerSegment.mtimeNs || segmentStat.ctimeNs !== markerSegment.ctimeNs ||
+          segment.size !== markerSegment.dataSize) {
+          throw new KafkaProtocolError('Kafka clean shutdown marker does not match a log segment');
+        }
+        if (segment.baseOffset !== expectedOffset) {
+          if (segment.baseOffset <= expectedOffset || segment.baseOffset > this.stateSnapshotOffset) {
+            throw new KafkaProtocolError('Kafka clean log index has a discontinuous segment sequence');
+          }
+          expectedOffset = segment.baseOffset;
+        }
+        if (segment.size === 0 && this.segments.length !== 1) {
+          throw new KafkaProtocolError('Kafka clean log index contains an unexpected empty segment');
+        }
+        expectedOffset = await this.loadBatchIndexForSegment(segment, markerSegment, expectedOffset);
+      }
+    } catch {
+      this.batches.clear();
+      for (const segment of this.segments) {
+        segment.batchIndexChecksum = undefined;
+      }
+      return false;
+    }
+    this.nextOffsetValue = expectedOffset;
+    this.activeSegment = this.segments[this.segments.length - 1];
+    return true;
+  }
+
+  private async loadBatchIndexForSegment(
+    segment: LogSegment,
+    markerSegment: CleanShutdownSegment,
+    initialOffset: bigint,
+  ): Promise<bigint> {
+    const path = this.batchIndexPath(segment);
+    const file = await open(path, 'r');
+    try {
+      const fileStat = await file.stat({ bigint: true });
+      const expectedFileSize = BigInt(batchIndexHeaderBytes) +
+        BigInt(markerSegment.batchCount) * BigInt(batchIndexEntryBytes) + BigInt(indexChecksumBytes);
+      if (fileStat.size !== expectedFileSize || expectedFileSize > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new KafkaProtocolError('Kafka partition batch index has an invalid length');
+      }
+      const header = Buffer.alloc(batchIndexHeaderBytes);
+      await this.readExactFileRegion(file, header, 0);
+      const dataSize = header.readBigUInt64BE(20);
+      if (!header.subarray(0, batchIndexMagic.byteLength).equals(batchIndexMagic) ||
+        header.readUInt16BE(4) !== 2 || header.readUInt16BE(6) !== 0 ||
+        header.readUInt32BE(8) !== markerSegment.batchCount ||
+        header.readBigInt64BE(12) !== segment.baseOffset ||
+        dataSize !== BigInt(markerSegment.dataSize)) {
+        throw new KafkaProtocolError('Kafka partition batch index has an invalid header');
+      }
+      let checksum = crc32c(header);
+      let expectedPosition = 0;
+      let expectedOffset = initialOffset;
+      const rowsPerChunk = 512;
+      let remainingRows = markerSegment.batchCount;
+      let readPosition = batchIndexHeaderBytes;
+      while (remainingRows > 0) {
+        const rowCount = Math.min(remainingRows, rowsPerChunk);
+        const rowBytes = Buffer.allocUnsafe(rowCount * batchIndexEntryBytes);
+        await this.readExactFileRegion(file, rowBytes, readPosition);
+        checksum = crc32c(rowBytes, checksum);
+        for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
+          const start = rowIndex * batchIndexEntryBytes;
+          const batch = decodeBatchIndexEntry(
+            rowBytes.subarray(start, start + batchIndexEntryBytes),
+            segment.baseOffset,
+            expectedPosition,
+          );
+          if (batch.baseOffset !== expectedOffset ||
+            batch.byteLength > (this.options.maxBatchBytes ?? 0x7fff_ffff) ||
+            batch.byteLength > segment.size - expectedPosition ||
+            (expectedPosition === 0 && batch.baseOffset !== segment.baseOffset)) {
+            throw new KafkaProtocolError('Kafka partition batch index has invalid batch boundaries');
+          }
+          this.batches.push(batch);
+          expectedPosition += batch.byteLength;
+          expectedOffset = batch.endOffset;
+        }
+        remainingRows -= rowCount;
+        readPosition += rowBytes.byteLength;
+      }
+      if (expectedPosition !== segment.size || (segment.size > 0 && markerSegment.batchCount === 0)) {
+        throw new KafkaProtocolError('Kafka partition batch index does not cover its log segment');
+      }
+      const trailer = Buffer.alloc(indexChecksumBytes);
+      await this.readExactFileRegion(file, trailer, readPosition);
+      const storedChecksum = trailer.readUInt32BE(0);
+      if (storedChecksum !== checksum || storedChecksum !== markerSegment.batchIndexChecksum) {
+        throw new KafkaProtocolError('Kafka partition batch index has an invalid checksum');
+      }
+      segment.batchIndexChecksum = storedChecksum;
+      return expectedOffset;
+    } finally {
+      await file.close();
+    }
+  }
+
+  private async readExactFileRegion(file: FileHandle, target: Buffer, position: number): Promise<void> {
+    let bytesRead = 0;
+    while (bytesRead < target.byteLength) {
+      const result = await file.read(target, bytesRead, target.byteLength - bytesRead, position + bytesRead);
+      if (result.bytesRead === 0) {
+        throw new KafkaProtocolError('Kafka partition batch index ended unexpectedly');
+      }
+      bytesRead += result.bytesRead;
+    }
+  }
+
+  private async invalidateCleanShutdownMarker(): Promise<void> {
+    const markerPath = cleanShutdownPath(this.options.path);
+    try {
+      await unlink(markerPath);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+        return;
+      }
+      throw new KafkaProtocolError('Kafka clean shutdown marker could not be invalidated', { cause });
+    }
+    await syncDirectory(dirname(markerPath));
+  }
+
+  private async writeCleanShutdownMarker(segments: readonly LogSegment[]): Promise<boolean> {
+    const checkpoint: CleanShutdownSegment[] = [];
+    if (segments.length === 0 || (segments.some((segment) => segment.size === 0) && segments.length > 1)) {
+      return false;
+    }
+    for (const segment of segments) {
+      const checksum = segment.batchIndexChecksum;
+      if (checksum === undefined) {
+        return false;
+      }
+      let segmentStat;
+      try {
+        segmentStat = await stat(segment.path, { bigint: true });
+      } catch {
+        return false;
+      }
+      if (segmentStat.size !== BigInt(segment.size) ||
+        segmentStat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+        return false;
+      }
+      const batchRange = this.findBatchRangeForSegment(segment.baseOffset);
+      checkpoint.push({
+        baseOffset: segment.baseOffset,
+        dataSize: Number(segmentStat.size),
+        mtimeNs: segmentStat.mtimeNs,
+        ctimeNs: segmentStat.ctimeNs,
+        batchCount: batchRange.end - batchRange.start,
+        batchIndexChecksum: checksum,
+      });
+    }
+    const marker = encodeCleanShutdownMarker(checkpoint);
+    if (marker.byteLength > cleanShutdownMaximumBytes) {
+      return false;
+    }
+    try {
+      await writeDurableFile(cleanShutdownPath(this.options.path), marker);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private async loadPartitionStateSnapshot(): Promise<void> {
@@ -2594,6 +3359,52 @@ export class KafkaPartitionLog {
     }
   }
 
+  private async persistBatchIndex(segment: LogSegment): Promise<void> {
+    const range = this.findBatchRangeForSegment(segment.baseOffset);
+    const batchCount = range.end - range.start;
+    const header = Buffer.alloc(batchIndexHeaderBytes);
+    batchIndexMagic.copy(header);
+    header.writeUInt16BE(2, 4);
+    header.writeUInt32BE(batchCount, 8);
+    header.writeBigInt64BE(segment.baseOffset, 12);
+    header.writeBigUInt64BE(BigInt(segment.size), 20);
+
+    const path = this.batchIndexPath(segment);
+    const temporaryPath = path + '.tmp.' + randomBytes(8).toString('hex');
+    let file: FileHandle | undefined;
+    let checksum = crc32c(header);
+    try {
+      file = await open(temporaryPath, 'wx', 0o600);
+      await file.writeFile(header);
+      const rowsPerChunk = 512;
+      for (let first = range.start; first < range.end; first += rowsPerChunk) {
+        const rowCount = Math.min(rowsPerChunk, range.end - first);
+        const rows = Buffer.allocUnsafe(rowCount * batchIndexEntryBytes);
+        for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
+          const batch = this.batches.get(first + rowIndex);
+          if (!batch || batch.segmentBaseOffset !== segment.baseOffset) {
+            throw new KafkaProtocolError('Kafka partition batch index contains an invalid batch range');
+          }
+          encodeBatchIndexEntry(batch).copy(rows, rowIndex * batchIndexEntryBytes);
+        }
+        checksum = crc32c(rows, checksum);
+        await file.writeFile(rows);
+      }
+      const trailer = Buffer.alloc(indexChecksumBytes);
+      trailer.writeUInt32BE(checksum, 0);
+      await file.writeFile(trailer);
+      await file.sync();
+      await file.close();
+      file = undefined;
+      await rename(temporaryPath, path);
+      segment.batchIndexChecksum = checksum;
+    } catch (cause) {
+      await file?.close().catch(() => undefined);
+      await unlink(temporaryPath).catch(() => undefined);
+      throw new KafkaProtocolError('Kafka partition batch index could not be persisted', { cause });
+    }
+  }
+
   private async persistSegmentIndexes(segment: LogSegment): Promise<void> {
     await this.replaceAtomicFile(this.offsetIndexPath(segment), encodeOffsetIndex(segment), 'Kafka segment index');
     await this.replaceAtomicFile(this.timeIndexPath(segment), encodeTimeIndex(segment), 'Kafka segment index');
@@ -2602,6 +3413,7 @@ export class KafkaPartitionLog {
       encodeTransactionIndex(segment),
       'Kafka segment index',
     );
+    await this.persistBatchIndex(segment);
     const directory = await open(dirname(this.options.path), 'r');
     try {
       await directory.sync();
@@ -2615,6 +3427,7 @@ export class KafkaPartitionLog {
       this.offsetIndexPath(segment),
       this.timeIndexPath(segment),
       this.transactionIndexPath(segment),
+      this.batchIndexPath(segment),
     ]) {
       try {
         await unlink(path);
@@ -2634,7 +3447,7 @@ export class KafkaPartitionLog {
     for (const entry of await readdir(directory)) {
       let segmentName: string | undefined;
       let isTemporary = false;
-      for (const suffix of ['.offset-index', '.time-index', '.transaction-index']) {
+      for (const suffix of ['.offset-index', '.time-index', '.transaction-index', '.batch-index']) {
         const temporaryStart = entry.indexOf(`${suffix}.tmp.`);
         if (temporaryStart >= 0) {
           segmentName = entry.slice(0, temporaryStart);
@@ -2991,12 +3804,13 @@ export class KafkaPartitionLog {
     rejectTransactions = false,
     leaderEpoch?: number,
     allowSequenceLessProducerBatches = false,
+    appendWindowElapsed = false,
   ): Promise<bigint> {
     if (recordSet.byteLength === 0) {
       throw new KafkaProtocolError('Kafka Produce request contains an empty record set');
     }
     const activeSegment = this.activeSegment;
-    if (!activeSegment || this.isClosed) {
+    if (!activeSegment || (this.isClosed && !this.closeRequested)) {
       throw new KafkaProtocolError('Kafka partition log is closed');
     }
     if (leaderEpoch !== undefined &&
@@ -3150,6 +3964,7 @@ export class KafkaPartitionLog {
 
     const createdSegments: LogSegment[] = [];
     const initialSegmentSizes = new Map<LogSegment, number>();
+    const writtenBytesBySegment = new Map<LogSegment, number>();
     const outputBySegment = new Map<bigint, Buffer[]>();
     for (const batch of prepared) {
       const output = outputBySegment.get(batch.segmentBaseOffset) ?? [];
@@ -3175,7 +3990,10 @@ export class KafkaPartitionLog {
         const segment = this.segmentFor(baseOffset);
         initialSegmentSizes.set(segment, segment.size);
         const outputBytes = await writeBufferVectors(segment.file, batches);
-        await segment.file.datasync();
+        writtenBytesBySegment.set(segment, outputBytes);
+      }
+      await this.syncAppendFiles([...writtenBytesBySegment.keys()].map((segment) => segment.file), appendWindowElapsed);
+      for (const [segment, outputBytes] of writtenBytesBySegment) {
         segment.size += outputBytes;
       }
       if (createdSegments.length > 0) {
@@ -3331,7 +4149,7 @@ export class KafkaPartitionLog {
     return this.appendBatches(recordSet.subarray(0, appendLength), false, undefined, true);
   }
 
-  private async truncateBatches(offset: bigint): Promise<void> {
+  private planTruncation(offset: bigint): LogTruncationPlan | undefined {
     if (this.isClosed) {
       throw new KafkaProtocolError('Kafka partition log is closed');
     }
@@ -3339,7 +4157,7 @@ export class KafkaPartitionLog {
       throw new KafkaProtocolError('Kafka log truncation offset is outside the local log range');
     }
     if (offset === this.nextOffsetValue) {
-      return;
+      return undefined;
     }
 
     let keepBatchCount = 0;
@@ -3363,11 +4181,25 @@ export class KafkaPartitionLog {
       }
       targetSegment = this.segmentFor(lastKeptBatch.segmentBaseOffset);
       keepSegmentCount = this.segments.indexOf(targetSegment) + 1;
+      if (keepSegmentCount < 1) {
+        throw new KafkaProtocolError('Kafka log truncation target segment is missing');
+      }
       truncatePosition = lastKeptBatch.position + lastKeptBatch.byteLength;
     }
     if (!targetSegment || (offset === 0n && targetSegment.baseOffset !== 0n)) {
       throw new KafkaProtocolError('Kafka partition log is closed');
     }
+    return {
+      offset,
+      targetSegment,
+      keepBatchCount,
+      keepSegmentCount,
+      truncatePosition,
+    };
+  }
+
+  private async truncateBatches(plan: LogTruncationPlan): Promise<void> {
+    const { offset, targetSegment, keepBatchCount, keepSegmentCount, truncatePosition } = plan;
     try {
       await targetSegment.file.truncate(truncatePosition);
       await targetSegment.file.sync();
@@ -3502,6 +4334,7 @@ export class KafkaPartitionLog {
     if (timestamp < 0n) {
       throw new KafkaProtocolError('Kafka timestamp lookup requires a non-negative timestamp');
     }
+    this.sealPendingAppendGroup();
     await this.appendTail;
     if (this.isClosed) {
       throw new KafkaProtocolError('Kafka partition log is closed');
@@ -3558,6 +4391,7 @@ export class KafkaPartitionLog {
   private async searchOffsetByMaxTimestamp(
     maxOffset: bigint,
   ): Promise<{ readonly timestamp: bigint; readonly offset: bigint; readonly leaderEpoch?: number } | null> {
+    this.sealPendingAppendGroup();
     await this.appendTail;
     if (this.isClosed) {
       throw new KafkaProtocolError('Kafka partition log is closed');

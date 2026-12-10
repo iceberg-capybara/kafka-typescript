@@ -1,3 +1,4 @@
+import { coordinatorNotAvailable, fencedLeaderEpoch, fencedStateEpoch, invalidRequest, notCoordinator, requestTimedOut, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { debuglog } from 'node:util';
 import { KafkaMetadataCommitTimeoutError, KafkaProduceError, KafkaProtocolError } from '../errors.js';
 import {
@@ -26,13 +27,11 @@ export const defaultShareStateTopicPruneIntervalMs = 300_000;
 export const defaultShareStateColdPartitionSnapshotIntervalMs = 300_000;
 export const defaultShareStateWriteTimeoutMs = 5_000;
 
-const coordinatorNotAvailable = 15;
-const notCoordinator = 16;
-const unknownTopicOrPartition = 3;
-const invalidRequest = 42;
-const fencedLeaderEpoch = 74;
-const fencedStateEpoch = 124;
-const requestTimedOut = 7;
+
+
+
+
+
 const shareStateDebug = debuglog('kafka:share-state');
 
 export interface KafkaShareStateManagerOptions {

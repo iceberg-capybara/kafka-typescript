@@ -61,6 +61,7 @@ function makeConsumer({
   requireMemberId = false,
   coordinatorErrors = 0,
   groupInstanceId,
+  autoCommitIntervalMs,
 } = {}) {
   const requests = [];
   const metadataValue = metadata(partitionCount);
@@ -198,6 +199,7 @@ function makeConsumer({
   const consumer = new KafkaConsumer(client, {
     groupId: 'group-a',
     ...(groupInstanceId === undefined ? {} : { groupInstanceId }),
+    ...(autoCommitIntervalMs === undefined ? {} : { autoCommitIntervalMs }),
     autoOffsetReset: 'earliest',
     fetchMaxWaitMs: 0,
   });
@@ -298,6 +300,7 @@ test('consumer validates options, subscription changes, poll state, and closure'
   for (const [option, value] of [
     ['sessionTimeoutMs', 0], ['rebalanceTimeoutMs', -1], ['heartbeatIntervalMs', 30_000],
     ['fetchMaxWaitMs', -1], ['fetchMinBytes', -1], ['fetchMaxBytes', -1], ['partitionFetchMaxBytes', -1],
+    ['autoCommitIntervalMs', 0],
   ]) {
     assert.throws(() => new KafkaConsumer(client, { groupId: 'g', [option]: value }));
   }
@@ -324,6 +327,92 @@ test('consumer validates options, subscription changes, poll state, and closure'
   const unconfigured = new KafkaConsumer(client, { groupId: 'g' });
   await assert.rejects(unconfigured.poll(), /Subscribe to Kafka topics/);
   await unconfigured.close();
+});
+
+test('consumer records iterator yields records and respects abort without dropping a received batch', async () => {
+  const { consumer } = makeConsumer({ assignedPartitions: [0], partitionCount: 1 });
+  consumer.subscribe(['orders']);
+  const iterator = consumer[Symbol.asyncIterator]();
+  try {
+    const next = await iterator.next();
+    assert.equal(next.done, false);
+    assert.equal(next.value.topic, 'orders');
+    assert.equal(next.value.partition, 0);
+    assert.equal(Buffer.from(next.value.key ?? []).toString('utf8'), 'key-0');
+    await iterator.return();
+  } finally {
+    await consumer.close();
+  }
+
+  const assigned = makeAssignedConsumer();
+  assigned.client.connect = async () => {};
+  assigned.consumer.subscribe(['orders']);
+  assigned.consumer.needsRejoin = false;
+  let resolveFetchStarted;
+  const fetchStarted = new Promise((resolve) => { resolveFetchStarted = resolve; });
+  assigned.client.requestBrokerWithVersion = async (_broker, apiKey, _versions, _bodyForVersion, options) => {
+    assert.equal(apiKey, 1);
+    assert.ok(options.signal instanceof AbortSignal);
+    resolveFetchStarted();
+    return new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+    });
+  };
+  const controller = new AbortController();
+  const abortedIterator = assigned.consumer.records({ signal: controller.signal });
+  const pendingRecord = abortedIterator.next();
+  await fetchStarted;
+  controller.abort();
+  await assert.rejects(pendingRecord, (cause) => cause?.name === 'AbortError');
+  await abortedIterator.return();
+
+  const delivered = makeAssignedConsumer();
+  delivered.client.connect = async () => {};
+  delivered.consumer.subscribe(['orders']);
+  delivered.consumer.needsRejoin = false;
+  const lateController = new AbortController();
+  const fetchBody = encodeFetchResponse(16, [{ topicId, partitions: [{
+    partitionIndex: 0,
+    errorCode: 0,
+    highWatermark: 1n,
+    lastStableOffset: 1n,
+    abortedTransactions: null,
+    records: encodeRecordBatch([{ key: 'kept', value: 'delivered' }], 1024, {
+      partitionLeaderEpoch: 5,
+      baseOffset: 0n,
+      baseTimestamp: 1,
+    }),
+  }] }]);
+  delivered.client.requestBrokerWithVersion = async (_broker, apiKey) => {
+    assert.equal(apiKey, 1);
+    return new Promise((resolve) => {
+      queueMicrotask(() => {
+        resolve({ apiVersion: 16, response: { body: fetchBody } });
+        queueMicrotask(() => lateController.abort());
+      });
+    });
+  };
+  const deliveredIterator = delivered.consumer.records({ signal: lateController.signal });
+  const deliveredRecord = await deliveredIterator.next();
+  assert.equal(deliveredRecord.done, false);
+  assert.equal(Buffer.from(deliveredRecord.value.key ?? []).toString('utf8'), 'kept');
+  assert.equal(delivered.consumer.positions.get('orders\u00000'), 1n);
+  await assert.rejects(deliveredIterator.next(), (cause) => cause?.name === 'AbortError');
+});
+
+test('consumer auto-commit is opt-in and commits on a later poll after its interval', async () => {
+  const { consumer, requests } = makeConsumer({
+    assignedPartitions: [0, 1],
+    autoCommitIntervalMs: 60_000,
+  });
+  consumer.subscribe(['orders']);
+  await consumer.poll();
+  assert.equal(requests.some(({ apiKey }) => apiKey === 8), false);
+
+  consumer.lastSuccessfulCommitMs = Date.now() - 60_001;
+  await consumer.poll();
+  assert.equal(requests.some(({ apiKey }) => apiKey === 8), true);
+  await consumer.close();
 });
 
 test('classic rebalance listener can commit the previous assignment before it is revoked', async () => {
@@ -405,6 +494,106 @@ test('consumer protocol listener reports incremental assignment changes and lost
     { topic: 'orders', partition: 2 },
   ]]);
   assert.deepEqual(consumer.assignment, []);
+  await consumer.close();
+});
+
+test('consumer protocol heartbeat timer defers rebalance callbacks until poll', async () => {
+  const events = [];
+  let polling = false;
+  let heartbeatCount = 0;
+  let consumer;
+  const client = {
+    metadataSnapshot: metadata(1),
+    async connect() { polling = true; },
+    async fetchMetadata() { return metadata(1); },
+  };
+  consumer = new KafkaConsumer(client, {
+    groupId: 'poll-owned-rebalance',
+    groupProtocol: 'consumer',
+    rebalanceListener: {
+      onPartitionsAssigned(partitions) {
+        events.push({ type: 'assigned', partitions, polling });
+      },
+    },
+  });
+  consumer.subscribe(['orders']);
+  consumer.requestConsumerGroupHeartbeat = async () => {
+    heartbeatCount += 1;
+    return {
+      errorCode: 0,
+      errorMessage: null,
+      memberId: 'member-a',
+      memberEpoch: heartbeatCount,
+      heartbeatIntervalMs: 60_000,
+      assignment: heartbeatCount === 1
+        ? { topicPartitions: [{ topicId, partitions: [0] }] }
+        : null,
+    };
+  };
+  consumer.loadPositions = async () => {
+    for (const partition of consumer.assignment) {
+      const key = `${partition.topic}\u0000${partition.partition}`;
+      if (!consumer.positions.has(key)) {
+        consumer.positions.set(key, 0n);
+      }
+    }
+  };
+  consumer.fetchAssignedPartitions = async () => [];
+
+  await consumer.runHeartbeatNow(false);
+  assert.deepEqual(events, []);
+  assert.deepEqual(consumer.assignment, []);
+
+  assert.deepEqual(await consumer.poll(), []);
+  assert.deepEqual(consumer.assignment, [{ topic: 'orders', partition: 0 }]);
+  assert.deepEqual(events, [{
+    type: 'assigned',
+    partitions: [{ topic: 'orders', partition: 0 }],
+    polling: true,
+  }]);
+  assert.equal(heartbeatCount, 2);
+
+  consumer.stopHeartbeats();
+  consumer.consumerGroupJoined = false;
+  await consumer.close();
+});
+
+test('classic heartbeat timer defers lost callbacks until poll', async () => {
+  const events = [];
+  let polling = false;
+  const client = {
+    async connect() { polling = true; },
+    async fetchMetadata() { return metadata(1); },
+  };
+  const consumer = new KafkaConsumer(client, {
+    groupId: 'poll-owned-loss',
+    groupInstanceId: 'member-instance',
+    rebalanceListener: {
+      onPartitionsLost(partitions) {
+        events.push({ partitions, polling });
+      },
+    },
+  });
+  consumer.subscribe(['orders']);
+  consumer.currentCoordinator = broker;
+  consumer.memberId = 'member-a';
+  consumer.generationId = 3;
+  consumer.currentAssignment = [{ topic: 'orders', partition: 0 }];
+  consumer.requestBrokerWithVersion = async () => ({
+    apiVersion: 4,
+    response: { body: encodeHeartbeatResponse(4, { throttleTimeMs: 0, errorCode: 82, errorMessage: null }) },
+  });
+  consumer.fetchAssignedPartitions = async () => [];
+
+  await consumer.sendHeartbeat(false);
+  assert.deepEqual(events, []);
+  assert.deepEqual(consumer.assignment, []);
+
+  await assert.rejects(consumer.poll(), (cause) => cause instanceof KafkaBrokerError && cause.errorCode === 82);
+  assert.deepEqual(events, [{
+    partitions: [{ topic: 'orders', partition: 0 }],
+    polling: true,
+  }]);
   await consumer.close();
 });
 
@@ -508,6 +697,26 @@ test('consumer retries JoinGroup after the group coordinator moves', async () =>
 
   assert.equal(records.length, 2);
   assert.equal(requests.filter(({ apiKey }) => apiKey === 11).length, 2);
+  await consumer.close();
+});
+
+test('consumer backs off and rediscovers the coordinator after a JoinGroup transport failure', async () => {
+  const { consumer, requests } = makeConsumer();
+  consumer.subscribe(['orders']);
+  const requestBrokerWithVersion = consumer.requestBrokerWithVersion.bind(consumer);
+  let joinFailures = 0;
+  consumer.requestBrokerWithVersion = async (...args) => {
+    if (args[1] === 11 && joinFailures === 0) {
+      joinFailures += 1;
+      throw new KafkaTransportError('coordinator connection reset');
+    }
+    return requestBrokerWithVersion(...args);
+  };
+
+  assert.equal((await consumer.poll()).length, 2);
+  assert.equal(joinFailures, 1);
+  assert.equal(requests.filter(({ apiKey }) => apiKey === 10).length, 2);
+  assert.equal(requests.filter(({ apiKey }) => apiKey === 11).length, 1);
   await consumer.close();
 });
 
@@ -1513,7 +1722,7 @@ test('consumer skips missing partition positions and ignores reset results after
   assert.equal(resetDuringFetch.consumer.positions.get('orders\u00000'), 0n);
 });
 
-test('consumer retries transient coordinator lookup errors within the session timeout', async () => {
+test('consumer retries transient coordinator lookup errors within the session timeout', async (t) => {
   let attempts = 0;
   const consumer = new KafkaConsumer({
     async requestBootstrapBroker() {
@@ -1534,10 +1743,32 @@ test('consumer retries transient coordinator lookup errors within the session ti
     },
   }, { groupId: 'missing-coordinator', sessionTimeoutMs: 30, heartbeatIntervalMs: 10 });
 
-  await assert.rejects(unavailable.findCoordinator(),
+  let clockMs = 0;
+  t.mock.method(Date, 'now', () => clockMs);
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+    clockMs += Number(delay ?? 0);
+    queueMicrotask(() => callback(...args));
+    return {};
+  });
+  const unavailableLookup = unavailable.findCoordinator();
+  await assert.rejects(unavailableLookup,
     (error) => error instanceof KafkaBrokerError && error.errorCode === 15);
   assert.equal(unavailableAttempts, 2);
   await unavailable.close();
+
+  let transportAttempts = 0;
+  const transportReset = new KafkaConsumer({
+    async requestBootstrapBroker() {
+      transportAttempts += 1;
+      if (transportAttempts < 3) {
+        throw new KafkaTransportError('bootstrap connection reset');
+      }
+      return { body: encodeFindCoordinatorResponseV0(broker, 0) };
+    },
+  }, { groupId: 'coordinator-transport-retry', sessionTimeoutMs: 500, heartbeatIntervalMs: 50 });
+  assert.deepEqual(await transportReset.findCoordinator(), broker);
+  assert.equal(transportAttempts, 3);
+  await transportReset.close();
 });
 
 test('consumer heartbeat and coordinator helpers handle edge paths', async () => {
@@ -1601,6 +1832,41 @@ test('consumer heartbeat and coordinator helpers handle edge paths', async () =>
   assert.equal(timerConsumer.runHeartbeatNow(), pendingHeartbeat);
   timerConsumer.heartbeatTask = undefined;
   await timerConsumer.close();
+
+  const closingConsumer = new KafkaConsumer({ async connect() {} }, { groupId: 'close-heartbeat-race' });
+  let heartbeatCallback;
+  const originalSetInterval = globalThis.setInterval;
+  globalThis.setInterval = (callback, delay, ...args) => {
+    heartbeatCallback = callback;
+    return Reflect.apply(originalSetInterval, globalThis, [callback, delay, ...args]);
+  };
+  try {
+    closingConsumer.startHeartbeats(60_000);
+  } finally {
+    globalThis.setInterval = originalSetInterval;
+  }
+  let releasePollQueue;
+  closingConsumer.pollQueue = new Promise((resolve) => {
+    releasePollQueue = resolve;
+  });
+  let closingHeartbeatAttempts = 0;
+  closingConsumer.runHeartbeatNow = () => {
+    closingHeartbeatAttempts += 1;
+    return Promise.resolve();
+  };
+  const closing = closingConsumer.close();
+  try {
+    heartbeatCallback?.();
+    closingConsumer.startHeartbeats(2);
+    assert.equal(closingHeartbeatAttempts, 0);
+    assert.equal(closingConsumer.heartbeatTimer, undefined);
+    assert.equal(closingConsumer.closed, false);
+  } finally {
+    releasePollQueue();
+    await closing;
+    closingConsumer.stopHeartbeats();
+  }
+  assert.equal(closingConsumer.closed, true);
 
   const leavingConsumer = new KafkaConsumer({ async connect() {} }, {
     groupId: 'leave-error',

@@ -25,6 +25,13 @@ function listen(server) {
   });
 }
 
+function closeServer(server) {
+  if (!server.listening) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
+
 function apiVersionsResponse(correlationId, apiVersion, errorCode = 0, versionRanges = [
     { apiKey: 3, minVersion: 0, maxVersion: 0 },
     { apiKey: 18, minVersion: 0, maxVersion: 5 },
@@ -85,23 +92,29 @@ function apiVersionsServer(versionRanges) {
   return { server, get connections() { return connections; } };
 }
 
-function metadataResponse(correlationId, port) {
+function metadataResponse(
+  correlationId,
+  port,
+  topicNames = ['events'],
+  brokers = [{ nodeId: 1, host: '127.0.0.1', port }],
+) {
+  const leaderId = brokers[0]?.nodeId ?? 1;
   return new KafkaEncoder()
     .writeInt32(correlationId)
-    .writeArray([{ nodeId: 1, host: '127.0.0.1', port }], (broker, output) => {
+    .writeArray(brokers, (broker, output) => {
       output.writeInt32(broker.nodeId).writeString(broker.host).writeInt32(broker.port);
     })
-    .writeArray([{
+    .writeArray(topicNames.map((name) => ({
       errorCode: 0,
-      name: 'events',
+      name,
       partitions: [{
         errorCode: 0,
         partitionIndex: 0,
-        leaderId: 1,
-        replicas: [1],
-        inSyncReplicas: [1],
+        leaderId,
+        replicas: [leaderId],
+        inSyncReplicas: [leaderId],
       }],
-    }], (topic, output) => {
+    })), (topic, output) => {
       output.writeInt16(topic.errorCode).writeString(topic.name)
         .writeArray(topic.partitions, (partition, partitionOutput) => {
           partitionOutput.writeInt16(partition.errorCode)
@@ -114,8 +127,58 @@ function metadataResponse(correlationId, port) {
     .toUint8Array();
 }
 
+function metadataApiServer(metadataResponseForRequest) {
+  const sockets = new Set();
+  let port = 0;
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    const frames = new KafkaFrameDecoder();
+    socket.on('data', (chunk) => {
+      for (const frame of frames.push(chunk)) {
+        const request = new KafkaDecoder(frame);
+        const apiKey = request.readInt16();
+        const apiVersion = request.readInt16();
+        const correlationId = request.readInt32();
+        const headerVersion = requestHeaderVersionForApi(apiKey, apiVersion);
+        if (headerVersion === 1) {
+          request.readNullableString();
+        } else {
+          request.readNullableString();
+          request.readTaggedFields();
+        }
+        if (apiKey === 18) {
+          if (apiVersion === 0) {
+            request.expectEnd('ApiVersions request');
+          } else {
+            assert.equal(apiVersion, 3);
+            request.readCompactString();
+            request.readCompactString();
+            request.readTaggedFields();
+            request.expectEnd('ApiVersions v3 request');
+          }
+          socket.write(encodeFrame(apiVersionsResponse(correlationId, apiVersion)));
+        } else if (apiKey === 3) {
+          assert.equal(apiVersion, 0);
+          const topics = request.readArray((input) => input.readString());
+          request.expectEnd('Metadata request');
+          socket.write(encodeFrame(metadataResponseForRequest(correlationId, port, topics)));
+        } else {
+          throw new Error(`Unexpected Kafka API key: ${apiKey}`);
+        }
+      }
+    });
+  });
+  return {
+    server,
+    sockets,
+    setPort(value) { port = value; },
+  };
+}
+
 test('bootstrap negotiates API versions and loads broker and topic metadata', async (t) => {
   const requestedTopics = [];
+  const allTopics = ['events', 'orders'];
   let port = 0;
   const server = createServer((socket) => {
     const frames = new KafkaFrameDecoder();
@@ -148,7 +211,11 @@ test('bootstrap negotiates API versions and loads broker and topic metadata', as
           const topics = request.readArray((input) => input.readString());
           request.expectEnd('Metadata request');
           requestedTopics.push(topics);
-          socket.write(encodeFrame(metadataResponse(correlationId, port)));
+          socket.write(encodeFrame(metadataResponse(
+            correlationId,
+            port,
+            topics.length === 0 ? allTopics : topics,
+          )));
         } else {
           throw new Error(`Unexpected Kafka API key: ${apiKey}`);
         }
@@ -159,6 +226,7 @@ test('bootstrap negotiates API versions and loads broker and topic metadata', as
   const client = new KafkaClient({
     brokers: [`127.0.0.1:${port}`],
     requestTimeoutMs: 2_000,
+    metadataRefreshIntervalMs: 0,
   });
   t.after(() => {
     client.disconnect();
@@ -173,6 +241,7 @@ test('bootstrap negotiates API versions and loads broker and topic metadata', as
 
   const metadata = await client.fetchMetadata(['events']);
   assert.deepEqual(requestedTopics, [[], ['events']]);
+  assert.deepEqual(metadata.topics.map(({ name }) => name), ['events', 'orders']);
   assert.deepEqual(metadata.topics[0]?.partitions[0], {
     errorCode: 0,
     partitionIndex: 0,
@@ -180,6 +249,80 @@ test('bootstrap negotiates API versions and loads broker and topic metadata', as
     replicas: [1],
     inSyncReplicas: [1],
   });
+});
+
+test('client periodically refreshes full metadata and discovers new topics', async (t) => {
+  const allTopics = ['events'];
+  const fixture = metadataApiServer((correlationId, port, requestedTopics) => metadataResponse(
+    correlationId,
+    port,
+    requestedTopics.length === 0 ? allTopics : requestedTopics,
+  ));
+  const port = await listen(fixture.server);
+  fixture.setPort(port);
+  const client = new KafkaClient({
+    brokers: [`127.0.0.1:${port}`],
+    requestTimeoutMs: 1_000,
+    metadataRefreshIntervalMs: 20,
+  });
+  t.after(async () => {
+    client.disconnect();
+    await new Promise((resolve, reject) => fixture.server.close((error) => error ? reject(error) : resolve()));
+  });
+
+  await client.connect();
+  allTopics.push('orders');
+  const deadline = Date.now() + 1_000;
+  while (!client.metadataSnapshot?.topics.some(({ name }) => name === 'orders')) {
+    if (Date.now() >= deadline) {
+      assert.fail('Periodic metadata refresh did not discover the new topic');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.deepEqual(client.metadataSnapshot?.topics.map(({ name }) => name), ['events', 'orders']);
+});
+
+test('client refreshes metadata from a known broker after bootstrap becomes unavailable', async (t) => {
+  let knownBrokerPort = 0;
+  const knownBroker = metadataApiServer((correlationId, port, requestedTopics) => metadataResponse(
+    correlationId,
+    port,
+    requestedTopics.length === 0 ? ['events', 'orders'] : requestedTopics,
+    [{ nodeId: 2, host: '127.0.0.1', port: knownBrokerPort }],
+  ));
+  knownBrokerPort = await listen(knownBroker.server);
+  knownBroker.setPort(knownBrokerPort);
+
+  const bootstrap = metadataApiServer((correlationId, port, requestedTopics) => metadataResponse(
+    correlationId,
+    port,
+    requestedTopics.length === 0 ? ['events'] : requestedTopics,
+    [{ nodeId: 2, host: '127.0.0.1', port: knownBrokerPort }],
+  ));
+  const bootstrapPort = await listen(bootstrap.server);
+  bootstrap.setPort(bootstrapPort);
+  const client = new KafkaClient({
+    brokers: [`127.0.0.1:${bootstrapPort}`],
+    requestTimeoutMs: 1_000,
+    connectionTimeoutMs: 100,
+    metadataRefreshIntervalMs: 0,
+  });
+  t.after(async () => {
+    client.disconnect();
+    await Promise.all([closeServer(bootstrap.server), closeServer(knownBroker.server)]);
+  });
+
+  await client.connect();
+  assert.equal(client.metadataSnapshot?.brokers[0]?.nodeId, 2);
+  for (const socket of bootstrap.sockets) {
+    socket.destroy();
+  }
+  await closeServer(bootstrap.server);
+
+  const metadata = await client.fetchMetadata();
+
+  assert.deepEqual(metadata.topics.map(({ name }) => name), ['events', 'orders']);
+  assert.equal(client.connected, true);
 });
 
 test('metadata requests fail when connection setup completes without a bootstrap socket', async (t) => {

@@ -3,6 +3,7 @@ import { createHash, createHmac, pbkdf2Sync } from 'node:crypto';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { createConnection, createServer } from 'node:net';
+import { connect as createTlsConnection } from 'node:tls';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -67,6 +68,7 @@ import {
   describeClusterControllerEndpoint,
 } from '../dist/protocol/describe-cluster.js';
 import { decodeProduceResponse, encodeProduceRequest } from '../dist/protocol/produce.js';
+import { controllerTestTls } from './fixtures/controller-tls.mjs';
 import {
   decodeHeartbeatResponse,
   decodeJoinGroupResponse,
@@ -287,34 +289,55 @@ async function waitForSocketClose(closed, timeoutMs = 3_000) {
 
 async function startBroker(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'kafka-server-integration-'));
-  const logDirectory = join(root, 'store');
-  await formatKafkaStorage({
-    logDirectory,
-    clusterId,
-    nodeId: 1,
-    controllerEndpoint: {
-      name: 'CONTROLLER',
-      host: '127.0.0.1',
-      port: await reservePort(),
-    },
-  });
-  const broker = new KafkaBrokerServer({
-    host: '127.0.0.1',
-    controllerBindHost: '127.0.0.1',
-    port: 0,
-    logDirectory,
-    groupConsumerHeartbeatIntervalMs: 25,
-    groupConsumerSessionTimeoutMs: 60_000,
-    groupShareHeartbeatIntervalMs: 25,
-    groupShareSessionTimeoutMs: 60_000,
-    groupStreamsHeartbeatIntervalMs: 25,
-    groupStreamsSessionTimeoutMs: 60_000,
-    ...options,
-  });
+  const controllerTls = options.controllerTls ?? controllerTestTls;
+  let logDirectory;
+  let broker;
+  let address;
+  try {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      logDirectory = join(root, `store-${attempt}`);
+      await formatKafkaStorage({
+        logDirectory,
+        clusterId,
+        nodeId: 1,
+        controllerEndpoint: {
+          name: 'CONTROLLER',
+          host: '127.0.0.1',
+          port: await reservePort(),
+        },
+      });
+      broker = new KafkaBrokerServer({
+        host: '127.0.0.1',
+        controllerBindHost: '127.0.0.1',
+        port: 0,
+        logDirectory,
+        groupConsumerHeartbeatIntervalMs: 25,
+        groupConsumerSessionTimeoutMs: 60_000,
+        groupShareHeartbeatIntervalMs: 25,
+        groupShareSessionTimeoutMs: 60_000,
+        groupStreamsHeartbeatIntervalMs: 25,
+        groupStreamsSessionTimeoutMs: 60_000,
+        ...options,
+        ...(controllerTls === undefined ? {} : { controllerTls }),
+      });
+      try {
+        address = await broker.start();
+        break;
+      } catch (error) {
+        await broker.close().catch(() => undefined);
+        if (error?.code !== 'EADDRINUSE' || attempt === 4) {
+          throw error;
+        }
+      }
+    }
+  } catch (error) {
+    await rm(root, { recursive: true, force: true });
+    throw error;
+  }
+  assert.ok(broker && address);
   let client;
   let consumer;
   const clients = [];
-  const address = await broker.start();
   t.after(async () => {
     try {
       await consumer?.close();
@@ -357,6 +380,88 @@ test('broker rejects duplicate startup and restarts after repeated shutdown', as
   await broker.close();
 });
 
+test('broker reports request traffic and failure details through its request observer', async (t) => {
+  const events = [];
+  const { address, client } = await startBroker(t, {
+    onRequest: (event) => events.push(event),
+  });
+  await client.fetchMetadata();
+
+  const metadataEvent = events.find((event) => event.apiKey === 3 && event.listener === 'broker');
+  assert.ok(metadataEvent);
+  assert.ok(metadataEvent.requestBytes > 0);
+  assert.ok(metadataEvent.responseBytes > 0);
+  assert.ok(metadataEvent.durationMs >= 0);
+  assert.equal(metadataEvent.succeeded, true);
+  assert.equal(metadataEvent.failure, undefined);
+
+  const connection = new KafkaConnection({
+    host: address.host,
+    port: address.port,
+    clientId: 'request-observer-test',
+    connectionTimeoutMs: 5_000,
+    requestTimeoutMs: 5_000,
+  });
+  t.after(() => connection.close());
+  await connection.connect();
+  await assert.rejects(connection.request({
+    apiKey: 99,
+    apiVersion: 0,
+    body: new Uint8Array(),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+  }));
+
+  const failedEvent = events.find((event) => event.apiKey === 99);
+  assert.ok(failedEvent);
+  assert.equal(failedEvent.requestBytes, 0);
+  assert.equal(failedEvent.responseBytes, 0);
+  assert.equal(failedEvent.succeeded, false);
+  assert.ok(failedEvent.failure instanceof Error);
+});
+
+test('controller listener requires a trusted client certificate on loopback', async (t) => {
+  const { broker } = await startBroker(t);
+  const controllerAddress = broker.controllerAddress;
+  assert.ok(controllerAddress);
+
+  const noCertificate = createTlsConnection({
+    host: '127.0.0.1',
+    port: controllerAddress.port,
+    ca: controllerTestTls.ca,
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('controller accepted a connection without a client certificate')),
+        2_000);
+      const finish = () => {
+        clearTimeout(timeout);
+        resolve();
+      };
+      noCertificate.once('close', finish);
+      noCertificate.once('error', finish);
+    });
+  } finally {
+    noCertificate.destroy();
+  }
+
+  const trustedCertificate = createTlsConnection({
+    host: '127.0.0.1',
+    port: controllerAddress.port,
+    ca: controllerTestTls.ca,
+    cert: controllerTestTls.cert,
+    key: controllerTestTls.key,
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      trustedCertificate.once('secureConnect', resolve);
+      trustedCertificate.once('error', reject);
+    });
+  } finally {
+    trustedCertificate.destroy();
+  }
+});
+
 test('broker startup failure closes partially initialized services and permits shutdown', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-server-startup-failure-'));
   const logDirectory = join(root, 'store');
@@ -371,6 +476,7 @@ test('broker startup failure closes partially initialized services and permits s
     controllerBindHost: '127.0.0.1',
     port: 0,
     logDirectory,
+    controllerTls: controllerTestTls,
     groupConsumerAssignors: [],
   });
   t.after(async () => {
@@ -429,13 +535,17 @@ test('broker validates listener, storage, membership, security, and size options
     [{ delegationTokenExpiryCheckIntervalMs: 0x8000_0000 }, /delegation token settings contain invalid/u],
     [{ saslMechanisms: ['SCRAM-SHA-256', 'SCRAM-SHA-256'] }, /mechanisms must be unique/u],
     [{ saslMechanisms: ['PLAIN'] }, /requires a plainSaslAuthenticator/u],
-    [{ saslMechanisms: ['SCRAM-SHA-256'], interBrokerSasl: { mechanism: 'PLAIN' } },
+    [{ saslMechanisms: ['SCRAM-SHA-256'], interBrokerSasl: { mechanism: 'PLAIN' },
+      controllerTls: { key: 'private-key', cert: 'certificate', ca: 'ca', requestCert: true } },
       /inter-broker SASL must use a mechanism enabled/u],
-    [{ saslMechanisms: ['SCRAM-SHA-256'], interBrokerSasl: { mechanism: 'scram-sha-512' } },
+    [{ saslMechanisms: ['SCRAM-SHA-256'], interBrokerSasl: { mechanism: 'scram-sha-512' },
+      controllerTls: { key: 'private-key', cert: 'certificate', ca: 'ca', requestCert: true } },
       /inter-broker SASL must use a mechanism enabled/u],
     [{ saslMechanisms: ['SCRAM-SHA-256'], brokers: [
       { nodeId: 1, host: '127.0.0.1', port: 0 }, { nodeId: 2, host: '127.0.0.2', port: 1 },
-    ] }, /credentials are required/u],
+    ], controllerTls: {
+      key: 'private-key', cert: 'certificate', ca: 'ca', requestCert: true,
+    } }, /credentials are required/u],
     [{ maxRequestBytes: 0 }, /request size limit must be a positive/u],
     [{ maxRequestBytes: 0x8000_0000 }, /request size limit must be a positive/u],
     [{ maxResponseBytes: 0 }, /response size limit must be a positive/u],
@@ -460,6 +570,7 @@ test('broker validates listener, storage, membership, security, and size options
     brokers: [{ nodeId: 1, host: 'broker.example', port: 9092, rack: null }],
     saslMechanisms: ['SCRAM-SHA-256'],
     interBrokerSasl: { mechanism: 'scram-sha-256', username: 'inter-broker', password: 'secret' },
+    controllerTls: controllerTestTls,
     tls: {
       key: 'private-key', cert: 'certificate', ca: 'ca', pfx: 'pfx', passphrase: 'passphrase', crl: 'crl',
       ciphers: 'ciphers', dhparam: 'dhparam', ecdhCurve: 'curve', secureOptions: 1, secureProtocol: 'protocol',
@@ -635,7 +746,7 @@ test('broker registration retries controller endpoints and reports terminal fail
       return { errorCode: 8, brokerEpoch: -1n };
     }
     if (this.options.endpoint.port === 4) {
-      return { errorCode: 121, brokerEpoch: -1n };
+      return { errorCode: 101, brokerEpoch: -1n };
     }
     return { errorCode: 0, brokerEpoch: 17n };
   };
@@ -852,7 +963,7 @@ test('broker connection acceptance rechecks readiness after quota and destroys m
     let resolveQuota;
     broker.clientQuotaManager.recordConnectionCreation = () => new Promise((resolve) => { resolveQuota = resolve; });
     const setup = fakeSocket();
-    const pendingAcceptance = broker.acceptWithQuota(setup, 'controller');
+    const pendingAcceptance = broker.acceptWithQuota(setup, 'broker');
     broker.closing = true;
     resolveQuota(true);
     await pendingAcceptance;
@@ -866,11 +977,13 @@ test('broker connection acceptance rechecks readiness after quota and destroys m
       remoteAddress: '127.0.0.1',
       remotePort: 50_000,
       setNoDelay() {},
+      pause() {},
       resume() {},
       destroy() { this.destroyed = true; },
     });
-    await broker.acceptWithQuota(accepted, 'controller');
+    await broker.acceptWithQuota(accepted, 'broker');
     accepted.emit('data', Buffer.from([255, 255, 255, 255]));
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(accepted.destroyed, true);
     accepted.emit('error', new Error('accepted socket failed'));
     accepted.emit('close');
@@ -881,10 +994,11 @@ test('broker connection acceptance rechecks readiness after quota and destroys m
       remoteAddress: '127.0.0.1',
       remotePort: 50_001,
       setNoDelay() {},
+      pause() {},
       resume() {},
       destroy() { this.destroyed = true; },
     });
-    await broker.acceptWithQuota(closingData, 'controller');
+    await broker.acceptWithQuota(closingData, 'broker');
     broker.closing = true;
     closingData.emit('data', Buffer.from([0, 0, 0, 0]));
     assert.equal(closingData.destroyed, true);
@@ -898,7 +1012,7 @@ test('broker connection acceptance rechecks readiness after quota and destroys m
     });
     let rejectAcceptance;
     broker.acceptWithQuota = () => new Promise((_resolve, reject) => { rejectAcceptance = reject; });
-    broker.accept(pendingError, 'controller');
+    broker.accept(pendingError, 'broker');
     pendingError.emit('error', new Error('pending socket failed'));
     assert.equal(pendingError.destroyed, true);
     rejectAcceptance(new Error('connection setup failed'));
@@ -930,7 +1044,7 @@ test('broker pauses socket reads until the connection request queue drains', asy
   });
   try {
     broker.dispatch = () => new Promise((resolve) => { resolveDispatch = resolve; });
-    await broker.acceptWithQuota(socket, 'controller');
+    await broker.acceptWithQuota(socket, 'broker');
     assert.equal(paused, false);
 
     socket.emit('data', Buffer.from([0, 0, 0, 10, 0, 18, 0, 0, 0, 0, 0, 7, 255, 255]));
@@ -1065,7 +1179,7 @@ test('broker quota throttle wait handles an abort during listener registration',
   const signal = {
     get aborted() {
       abortReads += 1;
-      return abortReads >= 3;
+      return abortReads >= 6;
     },
     addEventListener(_type, listener) {
       abortListener = listener;
@@ -1101,7 +1215,7 @@ test('broker quota throttle wait handles an abort during listener registration',
     },
   });
   try {
-    await broker.acceptWithQuota(socket, 'controller');
+    await broker.acceptWithQuota(socket, 'broker');
     const requestBody = new KafkaEncoder()
       .writeInt16(18)
       .writeInt16(0)
@@ -1112,9 +1226,13 @@ test('broker quota throttle wait handles an abort during listener registration',
       .writeInt32(requestBody.byteLength)
       .writeRawBytes(requestBody)
       .toUint8Array());
-    await Promise.all([...broker.requestTasks]);
-    assert.ok(abortReads >= 3);
+    const writeDeadline = Date.now() + 3_000;
+    while (socket.writes === 0 && Date.now() < writeDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
     assert.equal(socket.writes, 1);
+    await Promise.all([...broker.requestTasks]);
+    assert.ok(abortReads >= 6);
   } finally {
     socket.emit('close');
     broker.clientQuotaManager.recordRequestTime = originalRecordRequestTime;
@@ -1615,6 +1733,50 @@ test('broker records follower progress, advances the high watermark, and removes
     assert.deepEqual(isrUpdates, [[broker.nodeId]]);
   } finally {
     broker.submitInSyncReplicaChange = originalSubmit;
+  }
+});
+
+test('broker lets an out-of-sync follower rejoin ISR while writes continue', async (t) => {
+  const { broker, client } = await startBroker(t);
+  await client.connect();
+  await client.createTopics({ topics: [{ name: 'replica-rejoin', numPartitions: 1, replicationFactor: 1 }] });
+  const logManager = broker.logManager;
+  assert.ok(logManager);
+  const metadata = {
+    leaderId: broker.nodeId,
+    leaderEpoch: 1,
+    replicas: [broker.nodeId, 2],
+    isr: [broker.nodeId],
+  };
+  const log = {
+    logEndOffset: 10n,
+    highWatermark: 9n,
+    endOffsetForLeaderEpoch: () => ({ epoch: 0, endOffset: 0n }),
+    advanceHighWatermark: async function advanceHighWatermark(offset) {
+      this.highWatermark = offset;
+    },
+  };
+  const isrUpdates = [];
+  const originalSubmit = broker.submitInSyncReplicaChange;
+  const originalRegistration = logManager.getBrokerRegistration.bind(logManager);
+  broker.submitInSyncReplicaChange = async (_topic, _topicId, _partition, _metadata, newIsr) => {
+    isrUpdates.push([...newIsr]);
+  };
+  logManager.getBrokerRegistration = (brokerId) => brokerId === 2
+    ? { fenced: false, inControlledShutdown: false }
+    : originalRegistration(brokerId);
+  try {
+    await broker.recordFollowerFetch('replica-rejoin', 0, 2, 9n, 0n, metadata, log, logManager);
+    assert.equal(log.highWatermark, 10n);
+    assert.deepEqual(isrUpdates, []);
+
+    log.logEndOffset = 11n;
+    await broker.recordFollowerFetch('replica-rejoin', 0, 2, 10n, 0n, metadata, log, logManager);
+    assert.equal(log.highWatermark, 10n);
+    assert.deepEqual(isrUpdates, [[broker.nodeId, 2]]);
+  } finally {
+    broker.submitInSyncReplicaChange = originalSubmit;
+    logManager.getBrokerRegistration = originalRegistration;
   }
 });
 
@@ -2417,6 +2579,43 @@ test('single-node broker serves metadata, produce, and consumer group polling ov
   assert.equal((await client.deleteGroups({ groupIds: ['orders-reader'] }))[0]?.errorCode, 0);
 });
 
+test('classic consumers sharing one KafkaClient join over isolated broker connections', async (t) => {
+  const { client, createClient } = await startBroker(t);
+  const groupClient = createClient({ requestTimeoutMs: 500 });
+  await client.createTopics({ topics: [{ name: 'shared-client-orders', numPartitions: 2, replicationFactor: 1 }] });
+  await client.send({
+    topic: 'shared-client-orders',
+    messages: [
+      { value: 'partition-zero', partition: 0 },
+      { value: 'partition-one', partition: 1 },
+    ],
+  });
+
+  const options = {
+    groupId: 'shared-client-readers',
+    sessionTimeoutMs: 2_000,
+    rebalanceTimeoutMs: 3_000,
+    heartbeatIntervalMs: 200,
+    autoOffsetReset: 'earliest',
+  };
+  const first = groupClient.consumer(options);
+  const second = groupClient.consumer(options);
+  first.subscribe(['shared-client-orders']);
+  second.subscribe(['shared-client-orders']);
+  try {
+    const [firstRecords, secondRecords] = await Promise.all([first.poll(), second.poll()]);
+    const assignments = [first.assignment, second.assignment];
+    assert.deepEqual(assignments.map((assignment) => assignment.length), [1, 1]);
+    assert.notEqual(assignments[0]?.[0]?.partition, assignments[1]?.[0]?.partition);
+    assert.deepEqual([
+      ...firstRecords.map(({ value }) => Buffer.from(value ?? []).toString()),
+      ...secondRecords.map(({ value }) => Buffer.from(value ?? []).toString()),
+    ].sort(), ['partition-one', 'partition-zero']);
+  } finally {
+    await Promise.all([first.close(), second.close()]);
+  }
+});
+
 test('Produce handler reports authorization, topic, leader, and storage outcomes', async (t) => {
   const { broker } = await startBroker(t);
   const logManager = broker.logManager;
@@ -2578,6 +2777,96 @@ test('Produce handler reports authorization, topic, leader, and storage outcomes
   ), true);
   assert.equal(highWatermarkReads, 3);
   assert.equal(await invoke(9, { acks: 0 }), null);
+});
+
+test('Produce appends independent partitions concurrently and preserves response order', async (t) => {
+  const { broker } = await startBroker(t);
+  const logManager = broker.logManager;
+  assert.ok(logManager);
+  const topicName = 'produce-parallel-partitions';
+  const partitionCount = 20;
+  await logManager.createTopicIfAbsent(topicName, partitionCount, 1);
+  const topicLogs = logManager.getTopic(topicName);
+  assert.equal(topicLogs?.length, partitionCount);
+  const partitionLogs = topicLogs;
+  const originalAppends = partitionLogs.map((partitionLog) => partitionLog.append);
+  let resolveFirstBatchStarted;
+  let releaseAppends;
+  const firstBatchStarted = new Promise((resolve) => { resolveFirstBatchStarted = resolve; });
+  const appendGate = new Promise((resolve) => { releaseAppends = resolve; });
+  let startedCount = 0;
+  let activeCount = 0;
+  let maximumActiveCount = 0;
+  partitionLogs.forEach((partitionLog, index) => {
+    const originalAppend = originalAppends[index];
+    assert.ok(originalAppend);
+    partitionLog.append = async (...args) => {
+      startedCount += 1;
+      activeCount += 1;
+      maximumActiveCount = Math.max(maximumActiveCount, activeCount);
+      if (startedCount === 16) resolveFirstBatchStarted();
+      try {
+        await appendGate;
+        return await originalAppend.apply(partitionLog, args);
+      } finally {
+        activeCount -= 1;
+      }
+    };
+  });
+
+  const request = encodeProduceRequest(9, {
+    transactionalId: null,
+    acks: 1,
+    timeoutMs: 5_000,
+    topics: [{
+      name: topicName,
+      partitions: Array.from({ length: partitionCount }, (_, index) => {
+        const partitionIndex = partitionCount - index - 1;
+        return { partitionIndex, records: [{ key: `p${partitionIndex}`, value: `value-${partitionIndex}` }] };
+      }),
+    }],
+  });
+  const pendingResponse = broker.produceResponse(
+    9,
+    request,
+    new AbortController().signal,
+    'User:produce-parallel',
+    '127.0.0.1',
+    'produce-parallel-client',
+    { throttleTimeMs: 0, awaitedWaitMs: 0 },
+  );
+  void pendingResponse.catch(() => {});
+  const observeWithin = async (promise, timeoutMs = 1_000) => {
+    let timer;
+    try {
+      return await Promise.race([
+        promise.then(() => true),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    assert.equal(await observeWithin(firstBatchStarted), true,
+      'distinct partitions should begin appending without waiting for each other');
+    assert.equal(startedCount, 16, 'Produce should bound concurrent partition work');
+    assert.equal(maximumActiveCount, 16);
+  } finally {
+    releaseAppends();
+    partitionLogs.forEach((partitionLog, index) => {
+      const originalAppend = originalAppends[index];
+      if (originalAppend) partitionLog.append = originalAppend;
+    });
+  }
+
+  const response = await pendingResponse;
+  assert.ok(response);
+  const decoded = decodeProduceResponse(9, response);
+  assert.deepEqual(decoded.topics[0]?.partitions.map(({ partitionIndex }) => partitionIndex),
+    Array.from({ length: partitionCount }, (_, index) => partitionCount - index - 1));
+  assert.ok(decoded.topics[0]?.partitions.every(({ errorCode }) => errorCode === 0));
 });
 
 test('Produce enforces min.insync.replicas for all acknowledgements', async (t) => {
@@ -3710,6 +3999,10 @@ test('single-node broker serves topic administration, descriptions, and configur
   }
   const topicPartitions = await client.describeTopicPartitions({ topics: ['admin-orders'] });
   assert.equal(topicPartitions.topics[0]?.partitions.length, 3);
+  for (const partition of topicPartitions.topics[0]?.partitions ?? []) {
+    assert.deepEqual(partition.eligibleLeaderReplicas, []);
+    assert.deepEqual(partition.lastKnownElr, []);
+  }
   assert.equal(topicPartitions.topics[0]?.topicAuthorizedOperations, -0x8000_0000);
   await client.createTopics({ topics: [{ name: 'admin-payments', numPartitions: 1, replicationFactor: 1 }] });
   const firstTopicPage = await client.describeTopicPartitions({
@@ -4022,7 +4315,7 @@ test('single-node broker serves topic administration, descriptions, and configur
 });
 
 test('broker validates raw topic creation and partition expansion requests', async (t) => {
-  const { broker } = await startBroker(t);
+  const { broker, client } = await startBroker(t);
   const encodeCreateTopics = (topics, validateOnly = false) => new KafkaEncoder()
     .writeArray(topics, (topic, output) => {
       output.writeString(topic.name)
@@ -4095,6 +4388,33 @@ test('broker validates raw topic creation and partition expansion requests', asy
   ], true)));
   assert.equal(validated.topics[0]?.errorCode, 0);
   assert.equal(broker.logManager?.getTopic('validate-only-orders'), undefined);
+
+  const oversized = decodeCreateTopicsResponseV2(await dispatch(19, 2, encodeCreateTopics([
+    { name: 'oversized-topic-create', numPartitions: 2_000_000_000, replicationFactor: 1 },
+  ])));
+  assert.equal(oversized.topics[0]?.errorCode, 44);
+  assert.equal(broker.logManager?.getTopic('oversized-topic-create'), undefined);
+
+  const oversizedOverNetwork = await client.createTopics({ topics: [{
+    name: 'oversized-topic-create',
+    numPartitions: 2_000_000_000,
+    replicationFactor: 1,
+  }] });
+  assert.equal(oversizedOverNetwork.topics[0]?.errorCode, 44);
+  const createdAfterOversizedRequest = await client.createTopics({ topics: [{
+    name: 'topic-after-oversized-create',
+    numPartitions: 1,
+    replicationFactor: 1,
+  }] });
+  assert.equal(createdAfterOversizedRequest.topics[0]?.errorCode, 0);
+
+  const aggregateLimit = decodeCreateTopicsResponseV2(await dispatch(19, 2, encodeCreateTopics([
+    { name: 'first-large-topic', numPartitions: 6_000, replicationFactor: 1 },
+    { name: 'second-large-topic', numPartitions: 5_000, replicationFactor: 1 },
+  ])));
+  assert.deepEqual(aggregateLimit.topics.map(({ errorCode }) => errorCode), [44, 44]);
+  assert.equal(broker.logManager?.getTopic('first-large-topic'), undefined);
+  assert.equal(broker.logManager?.getTopic('second-large-topic'), undefined);
 
   const controller = broker.controller;
   const logManager = broker.logManager;
@@ -5368,7 +5688,12 @@ test('broker dispatch authenticates SCRAM clients through handshake and proof re
     defaultPartitions: 1,
     logRetentionCheckIntervalMs: 60_000,
   });
-  const server = new KafkaBrokerServer({ logDirectory, saslMechanisms: ['SCRAM-SHA-256'] });
+  const server = new KafkaBrokerServer({
+    logDirectory,
+    saslMechanisms: ['SCRAM-SHA-256'],
+    connectionsMaxReauthMs: 1_000,
+    controllerTls: { key: 'private-key', cert: 'certificate', ca: 'ca', requestCert: true },
+  });
   server.logManager = logManager;
   t.after(async () => {
     await server.close();
@@ -5391,8 +5716,12 @@ test('broker dispatch authenticates SCRAM clients through handshake and proof re
 
   const authenticate = async (password) => {
     const session = createKafkaSaslSession(['SCRAM-SHA-256']);
+    const requests = [];
+    let reauthenticationHandler;
+    let sessionLifetimeMs = 0;
     const connection = {
       async request(request) {
+        requests.push(request.apiKey);
         const body = await server.dispatch({
           ...request,
           correlationId: 1,
@@ -5404,18 +5733,28 @@ test('broker dispatch authenticates SCRAM clients through handshake and proof re
         assert.ok(body instanceof Uint8Array);
         return { body };
       },
+      setSaslReauthenticationHandler(handler, lifetimeMs) {
+        reauthenticationHandler = handler;
+        sessionLifetimeMs = lifetimeMs;
+      },
+      close() {},
     };
     await authenticateKafkaConnection(connection, server.apiVersionsForListener('broker'), {
       mechanism: 'scram-sha-256',
       username: 'broker-scram-user',
       password,
     });
-    return session;
+    return { session, requests, reauthenticationHandler, sessionLifetimeMs };
   };
 
   const authenticated = await authenticate('broker-scram-secret');
-  assert.equal(authenticated.authenticated, true);
-  assert.equal(authenticated.principal, 'User:broker-scram-user');
+  assert.equal(authenticated.session.authenticated, true);
+  assert.equal(authenticated.session.principal, 'User:broker-scram-user');
+  assert.equal(authenticated.sessionLifetimeMs, 1_000);
+  assert.ok(authenticated.reauthenticationHandler);
+  assert.equal(await authenticated.reauthenticationHandler(), 1_000);
+  assert.equal(authenticated.session.authenticated, true);
+  assert.deepEqual(authenticated.requests, [17, 36, 36, 17, 36, 36]);
   await assert.rejects(authenticate('incorrect-password'), /authentication failed with error code 58/u);
 });
 

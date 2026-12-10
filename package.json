@@ -33,6 +33,10 @@
       "types": "./dist/client/index.d.ts",
       "default": "./dist/client/index.js"
     },
+    "./storage": {
+      "types": "./dist/storage/index.d.ts",
+      "default": "./dist/storage/index.js"
+    },
     "./protocol": {
       "types": "./dist/protocol/index.d.ts",
       "default": "./dist/protocol/index.js"
@@ -49,14 +53,19 @@
   "scripts": {
     "prebuild": "node scripts/clean-dist.mjs",
     "build": "tsc -p tsconfig.json",
+    "build:package": "node scripts/clean-dist.mjs && tsc -p tsconfig.json --sourceMap false --inlineSources false",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "start": "node dist/bin/kafka-server.js",
     "coverage": "npm run build && node --test --experimental-test-coverage \"test/**/*.test.mjs\"",
     "test": "npm run build && node --test \"test/**/*.test.mjs\"",
+    "test:chaos": "npm run build && node --test test/compat/crash-recovery.integration.mjs",
     "test:kafka4": "npm run build && node --test test/compat/kafka4.integration.mjs test/compat/kafka4-broker.integration.mjs",
     "test:multi-broker": "npm run build && node --test test/compat/multi-broker.integration.mjs",
-    "prepack": "npm run build"
+    "benchmark:throughput": "npm run build && node scripts/benchmark-throughput.mjs",
+    "protocol:reference:update": "node scripts/update-kafka-api-reference.mjs",
+    "protocol:wire-reference:update": "node scripts/update-kafka-wire-reference.mjs",
+    "prepack": "npm run build:package"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

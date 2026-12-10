@@ -86,6 +86,53 @@ test('connection request, send, and close enforce the connection lifecycle', asy
   await assert.rejects(connection.connect(), /cannot be reopened/u);
 });
 
+test('concurrent requests wait for one shared SASL re-authentication', async (t) => {
+  const received = [];
+  const server = createServer((socket) => readRequests(socket, (request) => {
+    received.push(request.apiKey);
+    if (request.apiKey === 3) {
+      socket.write(encodeFrame(new KafkaEncoder()
+        .writeInt32(request.correlationId)
+        .writeInt16(0)
+        .toUint8Array()));
+    }
+  }));
+  const port = await listen(server);
+  const connection = makeConnection(port);
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+
+  let reauthenticationCalls = 0;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  let releaseReauthentication;
+  const reauthenticationGate = new Promise((resolve) => { releaseReauthentication = resolve; });
+  connection.setSaslReauthenticationHandler(async () => {
+    reauthenticationCalls += 1;
+    markStarted();
+    await reauthenticationGate;
+    return 10_000;
+  }, 1);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const request = connection.request({
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  });
+  const send = connection.send({
+    apiKey: 4, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  });
+  await started;
+  assert.deepEqual(received, []);
+  releaseReauthentication();
+  await Promise.all([request, send]);
+
+  assert.equal(reauthenticationCalls, 1);
+  assert.deepEqual(received, [3, 4]);
+});
+
 test('connection matches out-of-order classic and flexible responses', async (t) => {
   const responses = [];
   const server = createServer((socket) => readRequests(socket, (request) => {
@@ -122,6 +169,55 @@ test('connection matches out-of-order classic and flexible responses', async (t)
   assert.equal(new KafkaDecoder(classicResponse.body).readInt16(), 111);
   assert.equal(flexibleResponse.correlationId, 2);
   assert.equal(new KafkaDecoder(flexibleResponse.body).readInt16(), 222);
+});
+
+test('an aborted request discards its late response without closing the shared connection', async (t) => {
+  let firstCorrelationId;
+  let resolveFirstRequest;
+  const firstRequest = new Promise((resolve) => { resolveFirstRequest = resolve; });
+  let requestCount = 0;
+  const server = createServer((socket) => readRequests(socket, (request) => {
+    requestCount += 1;
+    if (requestCount === 1) {
+      firstCorrelationId = request.correlationId;
+      resolveFirstRequest();
+      return;
+    }
+    socket.write(Buffer.concat([
+      encodeFrame(new KafkaEncoder().writeInt32(request.correlationId).writeInt16(222).toUint8Array()),
+      encodeFrame(new KafkaEncoder().writeInt32(firstCorrelationId).writeInt16(111).toUint8Array()),
+    ]));
+  }));
+  const port = await listen(server);
+  const connection = makeConnection(port);
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+
+  const controller = new AbortController();
+  const aborted = connection.request({
+    apiKey: 3,
+    apiVersion: 0,
+    body: new Uint8Array(),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+    signal: controller.signal,
+  });
+  await firstRequest;
+  controller.abort();
+  await assert.rejects(aborted, (cause) => cause?.name === 'AbortError');
+
+  const response = await connection.request({
+    apiKey: 3,
+    apiVersion: 0,
+    body: new Uint8Array(),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+  });
+  assert.equal(new KafkaDecoder(response.body).readInt16(), 222);
+  assert.equal(connection.connected, true);
 });
 
 test('connection rejects pending requests when the peer closes or sends an unknown correlation ID', async (t) => {
@@ -173,6 +269,55 @@ test('connection times out pending requests and rejects failed connections', asy
   assert.equal(failedConnection.connected, false);
   failedConnection.close();
   await assert.rejects(failedConnection.connect(), /cannot be reopened/u);
+});
+
+test('connection requests can extend their minimum response timeout', async (t) => {
+  const server = createServer((socket) => readRequests(socket, ({ correlationId }) => {
+    setTimeout(() => {
+      socket.write(encodeFrame(new KafkaEncoder().writeInt32(correlationId).toUint8Array()));
+    }, 40);
+  }));
+  const port = await listen(server);
+  const connection = makeConnection(port, { requestTimeoutMs: 20 });
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+
+  const response = await connection.request({
+    apiKey: 11,
+    apiVersion: 5,
+    body: new Uint8Array(),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+    minimumTimeoutMs: 100,
+  });
+  assert.equal(response.correlationId, 1);
+  await assert.rejects(connection.request({
+    apiKey: 11,
+    apiVersion: 5,
+    body: new Uint8Array(),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+    minimumTimeoutMs: 0x8000_0000,
+  }), /minimum timeout must be a non-negative INT32/u);
+  await assert.rejects(connection.request({
+    apiKey: 11,
+    apiVersion: 5,
+    body: new Uint8Array(),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+    timeoutMs: 0,
+  }), /request timeout must be a positive INT32/u);
+  await assert.rejects(connection.request({
+    apiKey: 11,
+    apiVersion: 5,
+    body: new Uint8Array(),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+    timeoutMs: 10,
+  }), /request timed out/u);
 });
 
 test('connection timeout closes an in-flight socket and ignores its late connect event', async (t) => {

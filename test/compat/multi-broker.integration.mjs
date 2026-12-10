@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { KafkaBrokerServer } from '../../dist/broker/server.js';
 import { KafkaClient } from '../../dist/client/kafka-client.js';
+import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
 import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
+import { controllerTestTls } from '../fixtures/controller-tls.mjs';
 
 async function reservePorts(count) {
   const listeners = Array.from({ length: count }, () => createServer());
@@ -78,10 +80,19 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
     requestTimeoutMs: 30_000,
     transactionalId: `multi-broker-${randomUUID().replaceAll('-', '')}`,
   });
+  const chaosProducers = Array.from({ length: 3 }, () => new KafkaClient({
+    brokers: nodes.map(({ brokerPort }) => `127.0.0.1:${brokerPort}`),
+    requestTimeoutMs: 10_000,
+    deliveryTimeoutMs: 30_000,
+    idempotent: true,
+  }));
 
   t.after(async () => {
     client.disconnect();
     transactionalClient.disconnect();
+    for (const producer of chaosProducers) {
+      producer.disconnect();
+    }
     await Promise.all(servers.map((server) => server.close().catch(() => undefined)));
     await rm(root, { recursive: true, force: true });
   });
@@ -102,6 +113,7 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
       logDirectory: node.directory,
       brokers: brokerAddresses,
       minInSyncReplicas: 2,
+      controllerTls: controllerTestTls,
     }));
   }
 
@@ -260,7 +272,46 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
   const stoppedServerIndex = nodes.findIndex(({ nodeId }) => nodeId === partitionLeaderId);
   const stoppedServer = servers[stoppedServerIndex];
   assert.ok(stoppedServer);
+
+  const acknowledgedChaosRecords = [];
+  const recordChaosAcknowledgement = (value) => {
+    acknowledgedChaosRecords.push({ value, acknowledgedAt: Date.now() });
+  };
+  await Promise.all(chaosProducers.map(async (producer, producerIndex) => {
+    const value = `leader-shutdown-${producerIndex}-baseline`;
+    await producer.send({
+      topic,
+      messages: [{ key: value, value }],
+      acks: -1,
+      timeoutMs: 10_000,
+    });
+    recordChaosAcknowledgement(value);
+  }));
+
+  let produceChaosTraffic = true;
+  const chaosProducerTasks = chaosProducers.map(async (producer, producerIndex) => {
+    let sequence = 0;
+    while (produceChaosTraffic) {
+      const value = `leader-shutdown-${producerIndex}-${sequence}`;
+      sequence += 1;
+      try {
+        await producer.send({
+          topic,
+          messages: [{ key: value, value }],
+          acks: -1,
+          timeoutMs: 10_000,
+        });
+        recordChaosAcknowledgement(value);
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        continue;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  });
+
   await stoppedServer.close();
+  const stoppedAt = Date.now();
 
   const activeNodes = nodes.filter(({ nodeId }) => nodeId !== partitionLeaderId);
   const activeServers = servers.filter((_server, index) => index !== stoppedServerIndex);
@@ -301,8 +352,25 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
       };
     });
     throw new Error(`${cause.message}; diagnostic=${JSON.stringify(diagnostic)}`, { cause });
+  }).finally(async () => {
+    produceChaosTraffic = false;
+    await Promise.allSettled(chaosProducerTasks);
   });
   assert.ok(activeNodes.some(({ nodeId }) => nodeId === movedMetadata.leaderId));
+
+  const recoveredChaosRecords = await Promise.all(chaosProducers.map(async (producer, producerIndex) => {
+    const value = `leader-shutdown-${producerIndex}-recovered`;
+    await producer.send({
+      topic,
+      messages: [{ key: value, value }],
+      acks: -1,
+      timeoutMs: 10_000,
+    });
+    recordChaosAcknowledgement(value);
+    return value;
+  }));
+  assert.ok(acknowledgedChaosRecords.some(({ acknowledgedAt }) => acknowledgedAt >= stoppedAt),
+    'at least one write should be acknowledged after the original leader shuts down');
 
   const failedOverProduce = await client.send({
     topic,
@@ -310,7 +378,10 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
     acks: -1,
     timeoutMs: 30_000,
   });
-  assert.deepEqual(failedOverProduce.map(({ partition, baseOffset }) => [partition, baseOffset]), [[0, 1n]]);
+  assert.equal(failedOverProduce.length, 1);
+  assert.equal(failedOverProduce[0]?.partition, 0);
+  assert.equal(typeof failedOverProduce[0]?.baseOffset, 'bigint');
+  const expectedEndOffset = failedOverProduce[0].baseOffset + 1n;
 
   const recoveredReplicas = await waitForValue(() => {
     const current = activeServers.map((server, index) => {
@@ -320,12 +391,36 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
       return { nodeId, logEndOffset: log?.logEndOffset, highWatermark: log?.highWatermark, partition };
     });
     return current.every(({ logEndOffset, highWatermark, partition }) =>
-      logEndOffset === 2n && highWatermark === 2n && partition?.leaderId === movedMetadata.leaderId &&
+      logEndOffset === expectedEndOffset && highWatermark === expectedEndOffset &&
+      partition?.leaderId === movedMetadata.leaderId &&
       partition.isr.length === 2 && !partition.isr.includes(partitionLeaderId))
       ? current
       : undefined;
   }, 'the failover write to reach both surviving replicas');
   assert.deepEqual(recoveredReplicas.map(({ nodeId, logEndOffset, highWatermark }) => [
     nodeId, logEndOffset, highWatermark,
-  ]), activeNodes.map(({ nodeId }) => [nodeId, 2n, 2n]));
+  ]), activeNodes.map(({ nodeId }) => [nodeId, expectedEndOffset, expectedEndOffset]));
+
+  const acknowledgedValues = acknowledgedChaosRecords.map(({ value }) => value);
+  assert.equal(new Set(acknowledgedValues).size, acknowledgedValues.length);
+  for (const server of activeServers) {
+    const log = server.logManager?.getTopic(topic)?.[0];
+    assert.ok(log);
+    const fetched = await log.fetch(0n, 10_000_000);
+    const valueCounts = new Map();
+    for (const { value } of decodeRecordSetWithPosition(fetched.records ?? Buffer.alloc(0)).records) {
+      const text = Buffer.from(value ?? []).toString('utf8');
+      if (text.startsWith('leader-shutdown-')) {
+        valueCounts.set(text, (valueCounts.get(text) ?? 0) + 1);
+      }
+    }
+    for (const value of acknowledgedValues) {
+      assert.equal(valueCounts.get(value), 1,
+        `acknowledged record ${value} should appear exactly once on broker ${server.nodeId}`);
+    }
+    for (const value of recoveredChaosRecords) {
+      assert.equal(valueCounts.get(value), 1,
+        `post-failover record ${value} should appear exactly once on broker ${server.nodeId}`);
+    }
+  }
 });

@@ -1,8 +1,11 @@
+import { illegalSaslState, invalidRequest, saslAuthenticationFailed, unsupportedSaslMechanism } from '../protocol/error-codes.js';
 import { createHash, createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { KafkaProtocolError } from '../errors.js';
 import {
-  decodeSaslAuthenticateRequestV0,
+  decodeSaslAuthenticateRequest,
+  decodeSaslAuthenticateResponseV0,
   decodeSaslHandshakeRequest,
+  encodeSaslAuthenticateResponse,
   encodeSaslAuthenticateResponseV0,
   encodeSaslHandshakeResponse,
 } from '../protocol/sasl.js';
@@ -24,6 +27,11 @@ export type KafkaPlainSaslAuthenticator = (
   credentials: KafkaPlainSaslCredentials,
 ) => string | null | undefined | Promise<string | null | undefined>;
 
+export interface KafkaOAuthBearerAuthenticationResult {
+  readonly principal: string;
+  readonly sessionLifetimeMs?: number;
+}
+
 export interface KafkaOAuthBearerCredentials {
   readonly token: string;
   readonly authorizationId: string;
@@ -33,7 +41,8 @@ export interface KafkaOAuthBearerCredentials {
 
 export type KafkaOAuthBearerAuthenticator = (
   credentials: KafkaOAuthBearerCredentials,
-) => string | null | undefined | Promise<string | null | undefined>;
+) => string | KafkaOAuthBearerAuthenticationResult | null | undefined |
+  Promise<string | KafkaOAuthBearerAuthenticationResult | null | undefined>;
 
 interface ScramMechanism {
   readonly id: 1 | 2;
@@ -65,12 +74,12 @@ export interface KafkaSaslSession {
   oauthBearerError: string | undefined;
   clientSoftwareName: string | null;
   clientSoftwareVersion: string | null;
+  reauthenticating: boolean;
+  sessionLifetimeMs: number;
+  credentialSessionLifetimeMs: number | undefined;
+  reauthenticationDeadlineMs: number | undefined;
 }
 
-const unsupportedSaslMechanism = 33;
-const illegalSaslState = 34;
-const invalidRequest = 42;
-const saslAuthenticationFailed = 58;
 const minimumScramIterations = 4_096;
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 const utf8Encoder = new TextEncoder();
@@ -88,6 +97,10 @@ export function createKafkaSaslSession(mechanisms: readonly KafkaSaslMechanismNa
     oauthBearerError: undefined,
     clientSoftwareName: null,
     clientSoftwareVersion: null,
+    reauthenticating: false,
+    sessionLifetimeMs: 0,
+    credentialSessionLifetimeMs: undefined,
+    reauthenticationDeadlineMs: undefined,
   };
 }
 
@@ -105,6 +118,17 @@ export function handleSaslHandshake(
       errorCode: invalidRequest,
       mechanisms: session.mechanisms,
     });
+  }
+  if (session.authenticated && session.required) {
+    session.authenticated = false;
+    session.reauthenticating = true;
+    session.selectedMechanism = undefined;
+    session.failed = false;
+    session.scramExchange = undefined;
+    session.oauthBearerError = undefined;
+    session.sessionLifetimeMs = 0;
+    session.credentialSessionLifetimeMs = undefined;
+    session.reauthenticationDeadlineMs = undefined;
   }
   if (session.selectedMechanism !== undefined) {
     session.failed = true;
@@ -133,54 +157,86 @@ export function handleSaslAuthenticate(
   plainAuthenticator?: KafkaPlainSaslAuthenticator,
   clientHost = '',
   oauthBearerAuthenticator?: KafkaOAuthBearerAuthenticator,
+  maxReauthenticationMs = 0,
 ): Uint8Array | Promise<Uint8Array> {
-  if (apiVersion !== 0) {
+  if (apiVersion < 0 || apiVersion > 2) {
     return encodeSaslAuthenticateResponseV0({
       errorCode: invalidRequest,
       errorMessage: `SaslAuthenticate API version ${apiVersion} is not supported`,
       authBytes: new Uint8Array(0),
     });
   }
+  if (!Number.isSafeInteger(maxReauthenticationMs) || maxReauthenticationMs < 0) {
+    return encodeSaslAuthenticateResponseV0({
+      errorCode: invalidRequest,
+      errorMessage: 'SASL re-authentication lifetime must be a non-negative safe integer.',
+      authBytes: new Uint8Array(0),
+    });
+  }
+  const formatResponse = (body: Uint8Array): Uint8Array => {
+    const response = decodeSaslAuthenticateResponseV0(body);
+    const sessionLifetimeMs = response.errorCode === 0 && session.authenticated
+      ? Math.min(maxReauthenticationMs, session.credentialSessionLifetimeMs ?? maxReauthenticationMs)
+      : 0;
+    session.sessionLifetimeMs = sessionLifetimeMs;
+    if (response.errorCode === 0 && session.authenticated) {
+      session.reauthenticating = false;
+    }
+    return encodeSaslAuthenticateResponse(apiVersion, {
+      ...response,
+      sessionLifetimeMs: BigInt(sessionLifetimeMs),
+    });
+  };
   if (session.selectedMechanism === undefined || session.failed || session.authenticated) {
     session.failed = true;
-    return encodeSaslAuthenticateResponseV0({
+    return formatResponse(encodeSaslAuthenticateResponseV0({
       errorCode: illegalSaslState,
       errorMessage: 'SaslAuthenticate requires one successful SaslHandshake on this connection.',
       authBytes: new Uint8Array(0),
-    });
+    }));
   }
 
   let authBytes: Uint8Array;
   try {
-    authBytes = decodeSaslAuthenticateRequestV0(body);
+    authBytes = decodeSaslAuthenticateRequest(apiVersion, body);
   } catch {
     session.failed = true;
-    return encodeSaslAuthenticateResponseV0({
+    return formatResponse(encodeSaslAuthenticateResponseV0({
       errorCode: invalidRequest,
       errorMessage: 'SaslAuthenticate request is malformed.',
       authBytes: new Uint8Array(0),
-    });
+    }));
   }
 
   if (session.selectedMechanism === 'PLAIN') {
     if (!plainAuthenticator) {
       authBytes.fill(0);
-      return authenticationFailure(session, 'PLAIN authentication failed.');
+      return formatResponse(authenticationFailure(session, 'PLAIN authentication failed.'));
     }
-    return finishPlainExchange(session, authBytes, plainAuthenticator, clientHost);
+    return mapSaslResponse(finishPlainExchange(session, authBytes, plainAuthenticator, clientHost), formatResponse);
   }
   if (session.selectedMechanism === 'OAUTHBEARER') {
     if (!oauthBearerAuthenticator) {
       authBytes.fill(0);
-      return authenticationFailure(session, 'OAUTHBEARER authentication failed.');
+      return formatResponse(authenticationFailure(session, 'OAUTHBEARER authentication failed.'));
     }
-    return finishOAuthBearerExchange(session, authBytes, oauthBearerAuthenticator, clientHost);
+    return mapSaslResponse(finishOAuthBearerExchange(session, authBytes, oauthBearerAuthenticator, clientHost), formatResponse);
   }
   const mechanism = scramMechanism(session.selectedMechanism);
   if (!session.scramExchange) {
-    return beginScramExchange(session, mechanism, authBytes, logManager, delegationTokenSecretKey);
+    return mapSaslResponse(
+      beginScramExchange(session, mechanism, authBytes, logManager, delegationTokenSecretKey),
+      formatResponse,
+    );
   }
-  return finishScramExchange(session, session.scramExchange, authBytes);
+  return mapSaslResponse(finishScramExchange(session, session.scramExchange, authBytes), formatResponse);
+}
+
+function mapSaslResponse(
+  response: Uint8Array | Promise<Uint8Array>,
+  transform: (body: Uint8Array) => Uint8Array,
+): Uint8Array | Promise<Uint8Array> {
+  return response instanceof Promise ? response.then(transform) : transform(response);
 }
 
 async function finishPlainExchange(
@@ -260,12 +316,17 @@ async function finishOAuthBearerExchange(
       return authenticationFailure(session, 'OAUTHBEARER client response is malformed.');
     }
 
-    let principal: string | null | undefined;
+    let authentication: string | KafkaOAuthBearerAuthenticationResult | null | undefined;
     try {
-      principal = await authenticator({ ...parsed, clientHost });
+      authentication = await authenticator({ ...parsed, clientHost });
     } catch {
       return authenticationFailure(session, 'OAUTHBEARER authentication failed.');
     }
+    const principal = typeof authentication === 'string'
+      ? authentication
+      : typeof authentication === 'object' && authentication !== null
+        ? authentication.principal
+        : undefined;
     if (typeof principal !== 'string' || principal.length === 0) {
       const challenge = '{"status":"invalid_token"}';
       session.oauthBearerError = challenge;
@@ -278,10 +339,18 @@ async function finishOAuthBearerExchange(
     if (parsed.authorizationId.length > 0 && parsed.authorizationId !== principal) {
       return authenticationFailure(session, 'OAUTHBEARER authorization ID does not match the token principal.');
     }
+    const sessionLifetimeMs = typeof authentication === 'object' && authentication !== null
+      ? authentication.sessionLifetimeMs
+      : undefined;
+    if (sessionLifetimeMs !== undefined &&
+      (!Number.isSafeInteger(sessionLifetimeMs) || sessionLifetimeMs < 1)) {
+      return authenticationFailure(session, 'OAUTHBEARER authenticator returned an invalid session lifetime.');
+    }
     session.authenticated = true;
     session.principal = principal;
     session.tokenAuthenticated = false;
     session.scramExchange = undefined;
+    session.credentialSessionLifetimeMs = sessionLifetimeMs;
     return encodeSaslAuthenticateResponseV0({
       errorCode: 0,
       errorMessage: null,

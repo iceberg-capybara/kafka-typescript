@@ -16,12 +16,29 @@ CLUSTER_ID=$(node dist/bin/kafka-storage.js random-uuid)
 node dist/bin/kafka-storage.js format --cluster-id "$CLUSTER_ID" --log-dir ./data/kafka
 ```
 
+Create a localhost controller certificate for this single-node setup. For
+deployed clusters, issue a certificate for each controller from your cluster
+CA and provide that CA on every node.
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 365 \
+  -keyout ./data/kafka/controller.key -out ./data/kafka/controller.crt \
+  -subj '/CN=localhost' \
+  -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' \
+  -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign' \
+  -addext 'extendedKeyUsage=serverAuth,clientAuth'
+```
+
 Start the broker in the same terminal. The broker and controller listen on
-loopback ports 9092 and 9093.
+loopback ports 9092 and 9093; the controller uses mutual TLS.
 
 ```sh
 npm start -- --log-dir ./data/kafka \
-  --host 127.0.0.1 --controller-bind-host 127.0.0.1
+  --host 127.0.0.1 --controller-bind-host 127.0.0.1 \
+  --controller-tls-cert-file ./data/kafka/controller.crt \
+  --controller-tls-key-file ./data/kafka/controller.key \
+  --controller-tls-ca-file ./data/kafka/controller.crt
 ```
 
 In a second terminal, save this as `example.mjs` at the repository root. It
@@ -84,6 +101,11 @@ Run `npm test` to build the package and run the tests. Run `npm run lint` and
 `KAFKA_JAVA_CLIENT_BIN_DIR` to a local Kafka `bin` directory to run the
 broker-side check without Docker. Run `npm run test:multi-broker` to verify an
 `acks=-1` write across a three-broker cluster.
+
+Run `npm run benchmark:throughput` for three independent single-broker runs
+with 100-byte records. It prints the per-run results and median produce and
+consume rates as JSON. Use `-- --records=200000 --batch-size=200` to adjust
+the workload.
 
 ## License
 

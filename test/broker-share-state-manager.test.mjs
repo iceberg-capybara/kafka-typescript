@@ -95,6 +95,16 @@ test('share state manager initializes, routes, fences epochs, merges ranges, del
   assert.equal(await stateManager.readState(identity), undefined);
 
   const updateOnlyIdentity = { ...identity, groupId: 'share-group-from-update' };
+  await stateManager.writeSnapshot(updateOnlyIdentity, {
+    snapshotEpoch: 4,
+    stateEpoch: 0,
+    leaderEpoch: -1,
+    startOffset: -1n,
+    deliveryCompleteCount: 0,
+    createTimestamp: 0n,
+    writeTimestamp: 0n,
+    stateBatches: [],
+  });
   await stateManager.writeUpdate(updateOnlyIdentity, {
     snapshotEpoch: 4,
     leaderEpoch: -1,
@@ -247,7 +257,7 @@ test('share state manager reports missing topics and rejects work after close', 
   assert.throws(() => manager.writeSnapshot(identity, snapshot()), /closed/u);
 });
 
-test('share state manager rejects stale recovery cursors and drains queued work on close', async (t) => {
+test('share state manager recovers stale cursors and drains queued work on close', async (t) => {
   const fixture = await createFixture(t);
   const { logManager, stateManager } = fixture;
   const topicId = logManager.getTopicId('orders');
@@ -260,7 +270,8 @@ test('share state manager rejects stale recovery cursors and drains queued work 
     logManager.getTopicPartitionMetadata('__share_group_state').length,
   );
   stateManager.cursors.set(statePartition, -1n);
-  await assert.rejects(stateManager.readState(identity), /start offset advanced/u);
+  assert.equal(await stateManager.readState(identity), undefined);
+  assert.equal(stateManager.cursors.get(statePartition), 0n);
   stateManager.cursors.set(statePartition, 0n);
 
   let releaseQueue;

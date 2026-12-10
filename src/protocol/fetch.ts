@@ -229,12 +229,16 @@ export function encodeFetchRequest(apiVersion: number, options: KafkaFetchReques
       tags.set(0, new KafkaEncoder().writeCompactNullableString(options.clusterId).toUint8Array());
     }
     if (apiVersion >= 15) {
-      const replicaState = new KafkaEncoder()
-        .writeInt32(options.replicaId ?? -1)
-        .writeInt64(options.replicaEpoch ?? -1n)
-        .writeTaggedFields()
-        .toUint8Array();
-      tags.set(1, replicaState);
+      const replicaId = options.replicaId ?? -1;
+      const replicaEpoch = options.replicaEpoch ?? -1n;
+      if (replicaId !== -1 || replicaEpoch !== -1n) {
+        const replicaState = new KafkaEncoder()
+          .writeInt32(replicaId)
+          .writeInt64(replicaEpoch)
+          .writeTaggedFields()
+          .toUint8Array();
+        tags.set(1, replicaState);
+      }
     }
     encoder.writeTaggedFields(tags);
   }

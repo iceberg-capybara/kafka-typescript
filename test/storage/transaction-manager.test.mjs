@@ -96,7 +96,7 @@ test('transaction manager runs produce, commit, abort, fencing, and administrati
     expectedProducerId: 11n,
     expectedProducerEpoch: 0,
   })).errorCode, 90);
-  assert.equal(await manager.addPartitions('unknown', 99n, 0, []), 58);
+  assert.equal(await manager.addPartitions('unknown', 99n, 0, []), 49);
   assert.equal(await manager.validateTransactionalOffsetCommit('txn-commit', identity.producerId, 0), 48);
   assert.equal(await manager.addPartitions('txn-commit', identity.producerId, 1, []), 90);
   assert.equal(await manager.addPartitions('txn-commit', identity.producerId, identity.producerEpoch, []), 0);
@@ -163,7 +163,7 @@ test('transaction manager runs produce, commit, abort, fencing, and administrati
   ), 1n);
 
   assert.deepEqual(await manager.endTransaction('txn-commit', 99n, 0, true), {
-    errorCode: 58, producerId: -1n, producerEpoch: -1,
+    errorCode: 49, producerId: -1n, producerEpoch: -1,
   });
   assert.deepEqual(await manager.endTransaction(
     'txn-commit', identity.producerId, identity.producerEpoch, true,
@@ -189,7 +189,7 @@ test('transaction manager runs produce, commit, abort, fencing, and administrati
   assert.deepEqual(manager.listTransactions({ producerIdFilters: [999n] }).transactionStates, []);
   assert.deepEqual(manager.listTransactions({ transactionalIdPattern: '^unmatched$' }).transactionStates, []);
   assert.equal((await manager.endTransaction('missing-transaction', identity.producerId,
-    identity.producerEpoch, true)).errorCode, 58);
+    identity.producerEpoch, true)).errorCode, 49);
 
   const abortIdentity = await manager.initProducerId('txn-abort', 10_000);
   assert.equal(await manager.addPartitions('txn-abort', abortIdentity.producerId, 0, [ordersPartition]), 0);
@@ -367,6 +367,7 @@ test('transaction manager retries prepared outcomes and expires timed-out transa
   await fixture.logManager.createTopicIfAbsent('orders', 1, 100);
   let failNextMarker = false;
   const manager = await fixture.openTransactionManager({
+    brokerId: 1,
     maxTransactionTimeoutMs: 1_000,
     writeTransactionMarkers: async () => {
       if (failNextMarker) {
@@ -425,6 +426,7 @@ test('transaction manager handles completion retries across API versions and pro
   await fixture.logManager.createTopicIfAbsent('orders', 1, 100);
   let failNextMarker = false;
   const manager = await fixture.openTransactionManager({
+    brokerId: 1,
     writeTransactionMarkers: async () => {
       if (failNextMarker) {
         failNextMarker = false;
@@ -461,17 +463,12 @@ test('transaction manager handles completion retries across API versions and pro
   const expiredIdentity = await manager.initProducerId('txn-expiry-storage-error', 1);
   assert.equal(await manager.addPartitions('txn-expiry-storage-error', expiredIdentity.producerId,
     expiredIdentity.producerEpoch, [{ topic: 'orders', partition: 0 }]), 0);
-  const expiredState = manager.transactions.get('txn-expiry-storage-error');
-  assert.ok(expiredState);
-  manager.transactions.set('txn-expiry-storage-error', {
-    ...expiredState,
-    transactionStartTimeMs: Date.now() - 10,
-  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
   const getTopicPartitionMetadata = fixture.logManager.getTopicPartitionMetadata;
   fixture.logManager.getTopicPartitionMetadata = () => { throw new Error('transaction metadata unavailable'); };
   try {
     await assert.rejects(manager.abortExpiredTransactions(), /transaction metadata unavailable/u);
-    assert.equal(manager.describeTransaction('txn-expiry-storage-error').transactionState, 'Ongoing');
+    assert.equal(manager.transactions.get('txn-expiry-storage-error')?.status, 'ongoing');
   } finally {
     fixture.logManager.getTopicPartitionMetadata = getTopicPartitionMetadata;
   }

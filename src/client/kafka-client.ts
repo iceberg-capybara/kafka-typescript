@@ -1,5 +1,7 @@
+import { concurrentTransactions, duplicateSequenceNumber, fencedLeaderEpoch, kafkaStorageError, leaderNotAvailable, networkException, notEnoughReplicas, notEnoughReplicasAfterAppend, notLeaderOrFollower, replicaNotAvailable, requestTimedOut, unknownLeaderEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { pbkdf2, randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { debuglog } from 'node:util';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import {
   requestHeaderVersionForApi as requestHeaderVersion,
@@ -427,24 +429,26 @@ import { KafkaConsumer, type KafkaConsumerOptions } from './kafka-consumer.js';
 import { authenticateKafkaConnection, type KafkaSASLOptions } from './sasl.js';
 
 const metadataApiKey = 3;
-const duplicateSequenceNumber = 46;
-const unknownTopicOrPartition = 3;
-const leaderNotAvailable = 5;
-const notLeaderOrFollower = 6;
-const requestTimedOut = 7;
-const replicaNotAvailable = 9;
-const networkException = 13;
-const unknownTopicId = 100;
-const notEnoughReplicas = 19;
-const notEnoughReplicasAfterAppend = 20;
-const kafkaStorageError = 56;
-const fencedLeaderEpoch = 74;
-const unknownLeaderEpoch = 75;
+
+
+
+
+
+
+
+
+
+
+
+
 const defaultConnectionTimeoutMs = 10_000;
 const defaultRequestTimeoutMs = 30_000;
+const defaultDeliveryTimeoutMs = 120_000;
+const defaultMetadataRefreshIntervalMs = 30_000;
 const defaultMaxFrameBytes = 100 * 1024 * 1024;
 const defaultProducerLingerMs = 5;
-const maxTransactionCoordinatorAttempts = 5;
+const initialCoordinatorRetryBackoffMs = 25;
+const maxCoordinatorRetryBackoffMs = 1_000;
 const topicMetadataRetryIntervalMs = 50;
 const retryableProduceErrors: ReadonlySet<number> = new Set([
   unknownTopicOrPartition,
@@ -453,6 +457,7 @@ const retryableProduceErrors: ReadonlySet<number> = new Set([
   replicaNotAvailable,
   networkException,
   notEnoughReplicas,
+  concurrentTransactions,
   kafkaStorageError,
   fencedLeaderEpoch,
   unknownLeaderEpoch,
@@ -462,8 +467,10 @@ const retryableIdempotentProduceErrors: ReadonlySet<number> = new Set([
   ...retryableProduceErrors,
   requestTimedOut,
   notEnoughReplicasAfterAppend,
+  concurrentTransactions,
 ]);
 const producerLingerTextEncoder = new TextEncoder();
+const kafkaClientDebug = debuglog('kafka:client');
 
 class KafkaBrokerConnectionError extends KafkaTransportError {
   constructor(readonly brokerId: number, cause: unknown) {
@@ -472,6 +479,30 @@ class KafkaBrokerConnectionError extends KafkaTransportError {
     });
     this.name = 'KafkaBrokerConnectionError';
   }
+}
+
+function waitForAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return operation;
+  }
+  if (signal.aborted) {
+    void operation.catch(() => undefined);
+    return Promise.reject(signal.reason ?? new KafkaTransportError('Kafka operation aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      reject(signal.reason ?? new KafkaTransportError('Kafka operation aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    operation.then((value) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }, (cause: unknown) => {
+      signal.removeEventListener('abort', onAbort);
+      reject(cause);
+    });
+  });
 }
 
 export interface KafkaBrokerAddress {
@@ -485,6 +516,8 @@ export interface KafkaClientOptions {
   readonly clientId?: string;
   readonly connectionTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
+  readonly deliveryTimeoutMs?: number;
+  readonly metadataRefreshIntervalMs?: number;
   readonly maxFrameBytes?: number;
   readonly compression?: KafkaCompressionCodec;
   readonly lingerMs?: number;
@@ -493,6 +526,15 @@ export interface KafkaClientOptions {
   readonly enable2Pc?: boolean;
   readonly tls?: boolean | KafkaTLSOptions;
   readonly sasl?: KafkaSASLOptions;
+}
+
+/** @internal */
+export interface KafkaBrokerRequestOptions {
+  readonly connectionScope?: object;
+  readonly connectionTimeoutMs?: number;
+  readonly minimumTimeoutMs?: number;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface KafkaSendOptions {
@@ -671,6 +713,7 @@ interface PendingIdempotentBatch {
   readonly baseSequence: number;
   readonly recordCount: number;
   readonly timeoutMs: number;
+  readonly deliveryDeadlineMs: number;
   readonly transactionalId: string | null;
 }
 
@@ -684,6 +727,7 @@ interface PendingBufferedProduceBatch {
   readonly topic: string;
   readonly acks: 0 | 1 | -1;
   readonly timeoutMs: number;
+  deliveryDeadlineMs: number;
   readonly calls: BufferedProduceCall[];
   readonly ready: Promise<void>;
   readonly release: () => void;
@@ -854,6 +898,46 @@ function assertMetadataSuccess(metadata: KafkaMetadata): void {
   }
 }
 
+function mergeKafkaMetadata(
+  previous: KafkaMetadata | undefined,
+  next: KafkaMetadata,
+  requestedTopics: readonly KafkaMetadataTopicInput[] | undefined,
+): KafkaMetadata {
+  let topics = next.topics;
+  if (previous !== undefined && requestedTopics !== undefined) {
+    const mergedTopics = [...previous.topics];
+    for (const replacement of next.topics) {
+      const index = mergedTopics.findIndex((current) =>
+        (replacement.topicId !== undefined && current.topicId === replacement.topicId) ||
+        (replacement.name !== null && current.name === replacement.name));
+      if (index < 0) {
+        mergedTopics.push(replacement);
+      } else {
+        mergedTopics[index] = replacement;
+      }
+    }
+    topics = mergedTopics;
+  }
+  return {
+    ...next,
+    brokers: next.brokers.length > 0 ? next.brokers : previous?.brokers ?? [],
+    topics,
+    ...(next.clusterId === undefined && previous?.clusterId !== undefined
+      ? { clusterId: previous.clusterId }
+      : {}),
+    ...(next.controllerId === undefined && previous?.controllerId !== undefined
+      ? { controllerId: previous.controllerId }
+      : {}),
+    ...(next.clusterAuthorizedOperations === undefined && previous?.clusterAuthorizedOperations !== undefined
+      ? { clusterAuthorizedOperations: previous.clusterAuthorizedOperations }
+      : {}),
+  };
+}
+
+function canRefreshMetadataFromAnotherBroker(cause: unknown): boolean {
+  return cause instanceof KafkaTransportError || cause instanceof AggregateError;
+}
+
 async function requestApiVersions(connection: KafkaConnection): Promise<readonly KafkaApiVersion[]> {
   const legacyResponse = await connection.request({
     apiKey: apiVersionsKey,
@@ -904,6 +988,85 @@ function emptyTransactionDescription(
 }
 
 export class KafkaClient {
+  readonly admin = Object.freeze({
+    topics: Object.freeze({
+      describeTopicPartitions: (request?: KafkaDescribeTopicPartitionsRequest) =>
+        this.describeTopicPartitions(request),
+      describeProducers: (request: KafkaDescribeProducersRequest) => this.describeProducers(request),
+      describeLogDirs: (request?: KafkaDescribeLogDirsOptions) => this.describeLogDirs(request),
+      alterReplicaLogDirs: (request: KafkaAlterReplicaLogDirsOptions) => this.alterReplicaLogDirs(request),
+      electLeaders: (request?: KafkaElectLeadersOptions) => this.electLeaders(request),
+      alterPartitionReassignments: (request: KafkaAlterPartitionReassignmentsOptions) =>
+        this.alterPartitionReassignments(request),
+      listPartitionReassignments: (request?: KafkaListPartitionReassignmentsOptions) =>
+        this.listPartitionReassignments(request),
+      deleteRecords: (options: KafkaDeleteRecordsOptions) => this.deleteRecords(options),
+      createTopics: (options: KafkaCreateTopicsOptions) => this.createTopics(options),
+      createPartitions: (options: KafkaCreatePartitionsOptions) => this.createPartitions(options),
+      deleteTopics: (options: KafkaDeleteTopicsOptions) => this.deleteTopics(options),
+    }),
+    transactions: Object.freeze({
+      describeTransactions: (request: KafkaDescribeTransactionsOptions) => this.describeTransactions(request),
+      listTransactions: (request?: KafkaListTransactionsOptions) => this.listTransactions(request),
+    }),
+    cluster: Object.freeze({
+      describeMetadataQuorum: () => this.describeMetadataQuorum(),
+      addRaftVoter: (request: KafkaAddRaftVoterRequest) => this.addRaftVoter(request),
+      removeRaftVoter: (request: KafkaRemoveRaftVoterRequest) => this.removeRaftVoter(request),
+      unregisterBroker: (brokerId: number) => this.unregisterBroker(brokerId),
+      registerController: (request: KafkaControllerRegistrationRequest) => this.registerController(request),
+      unregisterController: (controllerId: number) => this.unregisterController(controllerId),
+      describeCluster: (request?: KafkaDescribeClusterRequest) => this.describeCluster(request),
+      updateFeatures: (options: KafkaUpdateFeaturesOptions) => this.updateFeatures(options),
+    }),
+    security: Object.freeze({
+      describeAcls: (filter: KafkaAclFilter) => this.describeAcls(filter),
+      createAcls: (options: KafkaCreateAclsOptions) => this.createAcls(options),
+      deleteAcls: (options: KafkaDeleteAclsOptions) => this.deleteAcls(options),
+      describeUserScramCredentials: (users?: readonly string[]) => this.describeUserScramCredentials(users),
+      alterUserScramCredentials: (options: KafkaAlterUserScramCredentialsOptions) =>
+        this.alterUserScramCredentials(options),
+      createDelegationToken: (request: KafkaCreateDelegationTokenRequest) => this.createDelegationToken(request),
+      renewDelegationToken: (request: KafkaRenewDelegationTokenRequest) => this.renewDelegationToken(request),
+      expireDelegationToken: (request: KafkaExpireDelegationTokenRequest) => this.expireDelegationToken(request),
+      describeDelegationTokens: (request?: KafkaDescribeDelegationTokenRequest) =>
+        this.describeDelegationTokens(request),
+    }),
+    quotas: Object.freeze({
+      describeClientQuotas: (request: KafkaDescribeClientQuotasRequest) => this.describeClientQuotas(request),
+      alterClientQuotas: (request: KafkaAlterClientQuotasRequest) => this.alterClientQuotas(request),
+    }),
+    groups: Object.freeze({
+      listGroups: (options: KafkaListGroupsOptions = {}) => this.listGroups(options),
+      consumerGroupHeartbeat: (request: KafkaConsumerGroupHeartbeatRequest) =>
+        this.consumerGroupHeartbeat(request),
+      shareGroupHeartbeat: (request: KafkaShareGroupHeartbeatRequest) => this.shareGroupHeartbeat(request),
+      streamsGroupHeartbeat: (request: KafkaStreamsGroupHeartbeatRequest) => this.streamsGroupHeartbeat(request),
+      streamsGroupTopologyDescriptionUpdate: (request: KafkaStreamsGroupTopologyDescriptionUpdateRequest) =>
+        this.streamsGroupTopologyDescriptionUpdate(request),
+      describeShareGroups: (options: KafkaShareGroupDescribeRequest) => this.describeShareGroups(options),
+      alterShareGroupOffsets: (request: KafkaAlterShareGroupOffsetsRequest) => this.alterShareGroupOffsets(request),
+      deleteShareGroupOffsets: (request: KafkaDeleteShareGroupOffsetsRequest) =>
+        this.deleteShareGroupOffsets(request),
+      describeGroups: (options: KafkaDescribeGroupsOptions) => this.describeGroups(options),
+      describeConsumerGroups: (options: KafkaDescribeConsumerGroupsOptions) => this.describeConsumerGroups(options),
+      describeStreamsGroups: (options: KafkaDescribeStreamsGroupsOptions) => this.describeStreamsGroups(options),
+      deleteGroups: (options: KafkaDeleteGroupsOptions) => this.deleteGroups(options),
+      deleteOffsets: (options: KafkaDeleteOffsetsOptions) => this.deleteOffsets(options),
+    }),
+    configs: Object.freeze({
+      listConfigResources: (request?: KafkaListConfigResourcesRequest) => this.listConfigResources(request),
+      describeConfigs: (options: KafkaDescribeConfigsOptions) => this.describeConfigs(options),
+      incrementalAlterConfigs: (options: KafkaIncrementalAlterConfigsOptions) =>
+        this.incrementalAlterConfigs(options),
+      alterConfigs: (options: KafkaAlterConfigsOptions) => this.alterConfigs(options),
+    }),
+    telemetry: Object.freeze({
+      getSubscriptions: (request: KafkaGetTelemetrySubscriptionsRequest) => this.getTelemetrySubscriptions(request),
+      push: (request: KafkaPushTelemetryRequest) => this.pushTelemetry(request),
+    }),
+  });
+
   private state: 'new' | 'connecting' | 'connected' | 'closed' = 'new';
   private connection: KafkaConnection | undefined;
   private connectionTask: Promise<void> | undefined;
@@ -916,6 +1079,8 @@ export class KafkaClient {
   private readonly clientId: string;
   private readonly connectionTimeoutMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly deliveryTimeoutMs: number;
+  private readonly metadataRefreshIntervalMs: number;
   private readonly maxFrameBytes: number;
   private readonly compression: KafkaCompressionCodec;
   private readonly lingerMs: number;
@@ -926,7 +1091,12 @@ export class KafkaClient {
   private readonly saslOptions: KafkaSASLOptions | undefined;
   private readonly nodeConnections = new Map<number, KafkaBrokerConnection>();
   private readonly pendingNodeConnections = new Map<number, Promise<KafkaBrokerConnection>>();
+  private readonly scopedNodeConnections = new Map<object, Map<number, KafkaBrokerConnection>>();
+  private readonly pendingScopedNodeConnections = new Map<object, Map<number, Promise<KafkaBrokerConnection>>>();
   private readonly openingNodeConnections = new Set<KafkaConnection>();
+  private metadataRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  private metadataRefreshTask: Promise<void> | undefined;
+  private metadataRequestsInFlight = 0;
   private readonly producerSequences = new Map<string, number>();
   private readonly pendingIdempotentBatches = new Map<string, PendingIdempotentBatch>();
   private readonly bufferedSendPreparations = new Set<Promise<void>>();
@@ -961,6 +1131,15 @@ export class KafkaClient {
       options.requestTimeoutMs ?? defaultRequestTimeoutMs,
       'requestTimeoutMs',
     );
+    this.deliveryTimeoutMs = positiveInteger(
+      options.deliveryTimeoutMs ?? defaultDeliveryTimeoutMs,
+      'deliveryTimeoutMs',
+    );
+    this.metadataRefreshIntervalMs = options.metadataRefreshIntervalMs ?? defaultMetadataRefreshIntervalMs;
+    if (!Number.isSafeInteger(this.metadataRefreshIntervalMs) || this.metadataRefreshIntervalMs < 0 ||
+      this.metadataRefreshIntervalMs > 0x7fff_ffff) {
+      throw new KafkaProtocolError('metadataRefreshIntervalMs must be a non-negative INT32');
+    }
     this.maxFrameBytes = positiveInteger(
       options.maxFrameBytes ?? defaultMaxFrameBytes,
       'maxFrameBytes',
@@ -993,13 +1172,15 @@ export class KafkaClient {
 
   get connected(): boolean {
     return (this.state === 'connected' && this.connection?.connected === true) ||
-      this.controllerBootstrapConnection?.connection.connected === true;
+      this.controllerBootstrapConnection?.connection.connected === true ||
+      [...this.nodeConnections.values()].some(({ connection }) => connection.connected);
   }
 
   get apiVersions(): readonly KafkaApiVersion[] {
     return this.apiVersionList.length > 0
       ? this.apiVersionList
-      : this.controllerBootstrapConnection?.apiVersions ?? [];
+      : this.controllerBootstrapConnection?.apiVersions ??
+        [...this.nodeConnections.values()][0]?.apiVersions ?? [];
   }
 
   get metadataSnapshot(): KafkaMetadata | undefined {
@@ -1012,6 +1193,26 @@ export class KafkaClient {
 
   private isClosed(): boolean {
     return this.state === 'closed';
+  }
+
+  private startMetadataRefreshTimer(): void {
+    if (this.metadataRefreshIntervalMs === 0 || this.metadataRefreshTimer !== undefined || this.isClosed()) {
+      return;
+    }
+    this.metadataRefreshTimer = setInterval(() => {
+      if (this.metadataRequestsInFlight > 0 || this.metadataRefreshTask !== undefined || this.isClosed()) {
+        return;
+      }
+      const task = this.fetchMetadata().then(() => undefined).catch((cause: unknown) => {
+        kafkaClientDebug('periodic metadata refresh failed: %O', cause);
+      }).finally(() => {
+        if (this.metadataRefreshTask === task) {
+          this.metadataRefreshTask = undefined;
+        }
+      });
+      this.metadataRefreshTask = task;
+    }, this.metadataRefreshIntervalMs);
+    this.metadataRefreshTimer.unref?.();
   }
 
   async connect(): Promise<void> {
@@ -1077,9 +1278,10 @@ export class KafkaClient {
         }
         this.connection = connection;
         this.apiVersionList = apiVersions;
-        this.metadataValue = metadata;
-        this.cacheMatchingBrokerConnections(connection, apiVersions, metadata, broker);
+        this.metadataValue = mergeKafkaMetadata(this.metadataValue, metadata, undefined);
+        this.cacheMatchingBrokerConnections(connection, apiVersions, this.metadataValue, broker);
         this.state = 'connected';
+        this.startMetadataRefreshTimer();
         return;
       } catch (cause) {
         connection.close();
@@ -1096,35 +1298,93 @@ export class KafkaClient {
     throw new AggregateError(failures, 'Unable to connect to any Kafka bootstrap broker');
   }
 
-  async fetchMetadata(topics?: readonly KafkaMetadataTopicInput[]): Promise<KafkaMetadata> {
-    await this.connect();
-    const connection = this.connection;
-    if (!connection) {
-      throw new KafkaTransportError('Kafka bootstrap connection is unavailable');
+  async fetchMetadata(
+    topics?: readonly KafkaMetadataTopicInput[],
+    requestTimeoutMs?: number,
+  ): Promise<KafkaMetadata> {
+    const timeoutMs = requestTimeoutMs === undefined
+      ? undefined
+      : positiveInteger(requestTimeoutMs, 'requestTimeoutMs');
+    this.metadataRequestsInFlight += 1;
+    try {
+      let bootstrapError: unknown;
+      try {
+        await this.connect();
+        const connection = this.connection;
+        if (!connection) {
+          throw new KafkaTransportError('Kafka bootstrap connection is unavailable');
+        }
+        const version = negotiateApiVersion(
+          this.apiVersionList,
+          metadataApiKey,
+          { minimum: 0, maximum: 13 },
+        );
+        const response = await connection.request({
+          apiKey: metadataApiKey,
+          apiVersion: version,
+          body: metadataRequestBody(topics, version),
+          requestHeaderVersion: requestHeaderVersion(metadataApiKey, version),
+          responseHeaderVersion: responseHeaderVersion(metadataApiKey, version),
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        });
+        const metadata = decodeMetadataResponse(version, response.body);
+        assertMetadataSuccess(metadata);
+        const merged = mergeKafkaMetadata(this.metadataValue, metadata, topics);
+        this.metadataValue = merged;
+        this.cacheMatchingBrokerConnections(connection, this.apiVersionList, merged);
+        return merged;
+      } catch (cause) {
+        if (this.isClosed() || !canRefreshMetadataFromAnotherBroker(cause)) {
+          throw cause;
+        }
+        bootstrapError = cause;
+      }
+
+      const knownBrokers = this.metadataValue?.brokers ?? [];
+      if (knownBrokers.length === 0) {
+        throw bootstrapError;
+      }
+      const failures: unknown[] = [bootstrapError];
+      for (const broker of knownBrokers) {
+        try {
+          const { response, apiVersion } = await this.requestToBrokerWithVersion(
+            broker,
+            metadataApiKey,
+            { minimum: 0, maximum: 13 },
+            (version) => metadataRequestBody(topics, version),
+            true,
+            timeoutMs === undefined ? {} : { timeoutMs },
+          );
+          if (!response) {
+            throw new KafkaProtocolError('Kafka broker returned no Metadata response');
+          }
+          const metadata = decodeMetadataResponse(apiVersion, response.body);
+          assertMetadataSuccess(metadata);
+          const merged = mergeKafkaMetadata(this.metadataValue, metadata, topics);
+          this.metadataValue = merged;
+          const brokerConnection = this.nodeConnections.get(broker.nodeId);
+          if (brokerConnection) {
+            this.cacheMatchingBrokerConnections(
+              brokerConnection.connection,
+              brokerConnection.apiVersions,
+              merged,
+            );
+          }
+          return merged;
+        } catch (cause) {
+          if (!canRefreshMetadataFromAnotherBroker(cause)) {
+            throw cause;
+          }
+          failures.push(cause);
+        }
+      }
+      throw new AggregateError(failures, 'Kafka Metadata failed on the bootstrap and known brokers');
+    } finally {
+      this.metadataRequestsInFlight -= 1;
     }
-    const version = negotiateApiVersion(
-      this.apiVersionList,
-      metadataApiKey,
-      { minimum: 0, maximum: 13 },
-    );
-    const response = await connection.request({
-      apiKey: metadataApiKey,
-      apiVersion: version,
-      body: metadataRequestBody(topics, version),
-      requestHeaderVersion: requestHeaderVersion(metadataApiKey, version),
-      responseHeaderVersion: responseHeaderVersion(metadataApiKey, version),
-    });
-    const metadata = decodeMetadataResponse(version, response.body);
-    assertMetadataSuccess(metadata);
-    this.metadataValue = metadata;
-    this.cacheMatchingBrokerConnections(
-      connection,
-      this.apiVersionList,
-      metadata,
-    );
-    return metadata;
   }
 
+  /** @internal */
   async describeTopicPartitions(
     request: KafkaDescribeTopicPartitionsRequest = {},
   ): Promise<KafkaDescribeTopicPartitionsResponse> {
@@ -1136,6 +1396,7 @@ export class KafkaClient {
     return decodeDescribeTopicPartitionsResponse(response.body);
   }
 
+  /** @internal */
   async describeProducers(
     request: KafkaDescribeProducersRequest,
   ): Promise<KafkaDescribeProducersResponse> {
@@ -1226,6 +1487,7 @@ export class KafkaClient {
     return { throttleTimeMs, topics };
   }
 
+  /** @internal */
   async describeLogDirs(
     request: KafkaDescribeLogDirsOptions = {},
   ): Promise<readonly KafkaDescribeLogDirsBrokerResponse[]> {
@@ -1264,6 +1526,7 @@ export class KafkaClient {
     return results.sort((left, right) => left.brokerId - right.brokerId);
   }
 
+  /** @internal */
   async alterReplicaLogDirs(
     request: KafkaAlterReplicaLogDirsOptions,
   ): Promise<readonly KafkaAlterReplicaLogDirsBrokerResponse[]> {
@@ -1324,6 +1587,7 @@ export class KafkaClient {
     return results.sort((left, right) => left.brokerId - right.brokerId);
   }
 
+  /** @internal */
   async electLeaders(request: KafkaElectLeadersOptions = {}): Promise<KafkaElectLeadersResponse> {
     const electionType = request.electionType === 'unclean' ? uncleanLeaderElection : preferredLeaderElection;
     const timeoutMs = request.timeoutMs ?? 60_000;
@@ -1358,6 +1622,7 @@ export class KafkaClient {
     return decoded;
   }
 
+  /** @internal */
   async alterPartitionReassignments(
     request: KafkaAlterPartitionReassignmentsOptions,
   ): Promise<KafkaAlterPartitionReassignmentsResponse> {
@@ -1377,6 +1642,7 @@ export class KafkaClient {
     return decoded;
   }
 
+  /** @internal */
   async listPartitionReassignments(
     request: KafkaListPartitionReassignmentsOptions = {},
   ): Promise<KafkaListPartitionReassignmentsResponse> {
@@ -1396,6 +1662,7 @@ export class KafkaClient {
     return decoded;
   }
 
+  /** @internal */
   async describeTransactions(
     request: KafkaDescribeTransactionsOptions,
   ): Promise<KafkaDescribeTransactionsResponse> {
@@ -1436,6 +1703,7 @@ export class KafkaClient {
     };
   }
 
+  /** @internal */
   async listTransactions(
     request: KafkaListTransactionsOptions = {},
   ): Promise<KafkaListTransactionsResponse> {
@@ -1480,6 +1748,7 @@ export class KafkaClient {
     };
   }
 
+  /** @internal */
   async describeMetadataQuorum(): Promise<KafkaDescribeQuorumResponse> {
     const { response, apiVersion } = await this.requestAdminBrokerWithVersion(
       describeQuorumApiKey,
@@ -1497,6 +1766,7 @@ export class KafkaClient {
     return decoded;
   }
 
+  /** @internal */
   async addRaftVoter(request: KafkaAddRaftVoterRequest): Promise<KafkaAddRaftVoterResponse> {
     const { response, apiVersion } = await this.requestAdminBrokerWithVersion(
       addRaftVoterApiKey,
@@ -1512,6 +1782,7 @@ export class KafkaClient {
     return decoded;
   }
 
+  /** @internal */
   async removeRaftVoter(request: KafkaRemoveRaftVoterRequest): Promise<KafkaRemoveRaftVoterResponse> {
     const { response } = await this.requestAdminBrokerWithVersion(
       removeRaftVoterApiKey,
@@ -1527,6 +1798,7 @@ export class KafkaClient {
     return decoded;
   }
 
+  /** @internal */
   async unregisterBroker(brokerId: number): Promise<void> {
     const { response } = await this.requestAdminBrokerWithVersion(
       unregisterBrokerApiKey,
@@ -1541,6 +1813,7 @@ export class KafkaClient {
     }
   }
 
+  /** @internal */
   async registerController(request: KafkaControllerRegistrationRequest): Promise<void> {
     const controllerConnection = await this.connectionForControllerBootstrap();
     const apiVersion = negotiateApiVersion(controllerConnection.apiVersions, controllerRegistrationApiKey, {
@@ -1562,6 +1835,7 @@ export class KafkaClient {
     }
   }
 
+  /** @internal */
   async unregisterController(controllerId: number): Promise<void> {
     const { response } = await this.requestAdminBrokerWithVersion(
       unregisterControllerApiKey,
@@ -1576,6 +1850,7 @@ export class KafkaClient {
     }
   }
 
+  /** @internal */
   async describeCluster(
     request: KafkaDescribeClusterRequest = {},
   ): Promise<KafkaDescribeClusterResponse> {
@@ -1616,12 +1891,14 @@ export class KafkaClient {
     return result;
   }
 
+  /** @internal */
   async requestBootstrapBroker(
     apiKey: number,
     supportedVersions: { readonly minimum: number; readonly maximum: number },
     body: Uint8Array,
+    requestOptions: KafkaBrokerRequestOptions = {},
   ): Promise<KafkaResponse> {
-    await this.connect();
+    await waitForAbort(this.connect(), requestOptions.signal);
     const connection = this.connection;
     if (!connection) {
       throw new KafkaTransportError('Kafka bootstrap connection is unavailable');
@@ -1633,31 +1910,41 @@ export class KafkaClient {
       body,
       requestHeaderVersion: requestHeaderVersion(apiKey, apiVersion),
       responseHeaderVersion: responseHeaderVersion(apiKey, apiVersion),
+      ...(requestOptions.timeoutMs === undefined ? {} : { timeoutMs: requestOptions.timeoutMs }),
+      ...(requestOptions.signal === undefined ? {} : { signal: requestOptions.signal }),
     });
   }
 
+  /** @internal */
   async requestBroker(
     broker: KafkaBroker,
     apiKey: number,
     supportedVersions: { readonly minimum: number; readonly maximum: number },
     body: Uint8Array,
+    requestOptions: KafkaBrokerRequestOptions = {},
   ): Promise<KafkaResponse> {
-    await this.connect();
-    const response = await this.requestToBroker(broker, apiKey, supportedVersions, body);
+    await waitForAbort(this.connect(), requestOptions.signal);
+    const response = await this.requestToBroker(broker, apiKey, supportedVersions, body, true, requestOptions);
     if (!response) {
       throw new KafkaProtocolError('Kafka broker did not return a response');
     }
     return response;
   }
 
+  /** @internal */
   async requestBrokerWithVersion(
     broker: KafkaBroker,
     apiKey: number,
     supportedVersions: { readonly minimum: number; readonly maximum: number },
     bodyForVersion: (apiVersion: number) => Uint8Array,
+    requestOptions: KafkaBrokerRequestOptions = {},
   ): Promise<{ readonly response: KafkaResponse; readonly apiVersion: number }> {
-    await this.connect();
-    const brokerConnection = await this.connectionForBroker(broker);
+    await waitForAbort(this.connect(), requestOptions.signal);
+    const brokerConnection = await waitForAbort(this.connectionForBroker(
+      broker,
+      requestOptions.connectionScope,
+      requestOptions.connectionTimeoutMs,
+    ), requestOptions.signal);
     const apiVersion = negotiateApiVersion(brokerConnection.apiVersions, apiKey, supportedVersions);
     try {
       const response = await brokerConnection.connection.request({
@@ -1666,11 +1953,16 @@ export class KafkaClient {
         body: bodyForVersion(apiVersion),
         requestHeaderVersion: requestHeaderVersion(apiKey, apiVersion),
         responseHeaderVersion: responseHeaderVersion(apiKey, apiVersion),
+        ...(requestOptions.minimumTimeoutMs === undefined
+          ? {}
+          : { minimumTimeoutMs: requestOptions.minimumTimeoutMs }),
+        ...(requestOptions.timeoutMs === undefined ? {} : { timeoutMs: requestOptions.timeoutMs }),
+        ...(requestOptions.signal === undefined ? {} : { signal: requestOptions.signal }),
       });
       return { response, apiVersion };
     } catch (cause) {
       if (!brokerConnection.connection.connected) {
-        this.nodeConnections.delete(broker.nodeId);
+        this.removeBrokerConnection(broker.nodeId, requestOptions.connectionScope);
       }
       throw cause;
     }
@@ -1718,12 +2010,13 @@ export class KafkaClient {
   }
 
   async send(options: KafkaSendOptions): Promise<readonly KafkaRecordMetadata[]> {
+    const deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs;
     if (this.lingerMs > 0) {
-      return this.sendBuffered(options);
+      return this.sendBuffered(options, deliveryDeadlineMs);
     }
     await this.connect();
     const timeoutMs = this.validateSendOptions(options);
-    return this.sendImmediately(options, timeoutMs);
+    return this.sendImmediately(options, timeoutMs, false, deliveryDeadlineMs);
   }
 
   async flush(): Promise<void> {
@@ -1764,6 +2057,7 @@ export class KafkaClient {
     options: KafkaSendOptions,
     timeoutMs: number,
     alreadySerialized = false,
+    deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs,
   ): Promise<readonly KafkaRecordMetadata[]> {
     const acks = options.acks ?? -1;
     if (this.idempotent || this.transactionalId !== undefined) {
@@ -1777,11 +2071,11 @@ export class KafkaClient {
         throw this.transactionFailure;
       }
       if (alreadySerialized) {
-        return this.sendIdempotently(options, timeoutMs);
+        return this.sendIdempotently(options, timeoutMs, deliveryDeadlineMs);
       }
       const operation = this.idempotentSendTail.then(async () => {
         try {
-          return await this.sendIdempotently(options, timeoutMs);
+          return await this.sendIdempotently(options, timeoutMs, deliveryDeadlineMs);
         } catch (cause) {
           if (this.transactionalId !== undefined) {
             this.transactionFailure = cause instanceof Error ? cause : new Error(String(cause));
@@ -1792,7 +2086,7 @@ export class KafkaClient {
       this.idempotentSendTail = operation.then(() => undefined, () => undefined);
       return operation;
     }
-    const metadata = await this.topicMetadata(options.topic);
+    const metadata = await this.topicMetadata(options.topic, deliveryDeadlineMs);
     const partitions = [...metadata.partitions].sort((left, right) =>
       left.partitionIndex - right.partitionIndex);
     if (partitions.length === 0) {
@@ -1816,7 +2110,7 @@ export class KafkaClient {
     let pendingPartitions = new Map<number, KafkaProduceMessage[]>(recordsByPartition);
     const resultsByPartition = new Map<number, KafkaRecordMetadata>();
     let lastRetriableError: Error | undefined;
-    const retryDeadline = Date.now() + this.requestTimeoutMs;
+    const retryDeadline = deliveryDeadlineMs;
     const waitBeforeRetry = async (attempt: number): Promise<boolean> => {
       const remainingMs = retryDeadline - Date.now();
       if (remainingMs <= 0) {
@@ -1826,12 +2120,13 @@ export class KafkaClient {
       return true;
     };
     for (let attempt = 0; pendingPartitions.size > 0; attempt += 1) {
+      const remainingMs = retryDeadline - Date.now();
+      if (remainingMs <= 0) {
+        break;
+      }
       if (attempt > 0) {
-        if (Date.now() >= retryDeadline) {
-          break;
-        }
         try {
-          currentMetadata = await this.fetchMetadata([options.topic]);
+          currentMetadata = await this.fetchMetadata([options.topic], Math.min(this.requestTimeoutMs, remainingMs));
         } catch (cause) {
           lastRetriableError = cause instanceof Error
             ? cause
@@ -1895,6 +2190,18 @@ export class KafkaClient {
 
       const brokerResults = await Promise.all([...requestsByBroker.values()].map(async ({ broker, partitions: data }) => {
         try {
+          const requestRemainingMs = retryDeadline - Date.now();
+          if (requestRemainingMs <= 0) {
+            lastRetriableError = new KafkaTransportError('Kafka Produce delivery deadline expired');
+            for (const { partition, messages } of data) {
+              retryPartitions.set(partition, [...messages]);
+            }
+            return {
+              partitions: data,
+              results: [],
+              retry: undefined as KafkaBrokerConnectionError | undefined,
+            };
+          }
           const { response, apiVersion } = await this.requestToBrokerWithVersion(
             broker,
             produceApiKey,
@@ -1913,6 +2220,10 @@ export class KafkaClient {
               }],
             }, this.maxFrameBytes),
             acks !== 0,
+            {
+              connectionTimeoutMs: Math.min(this.connectionTimeoutMs, requestRemainingMs),
+              timeoutMs: Math.min(this.requestTimeoutMs, requestRemainingMs),
+            },
           );
           if (acks === 0) {
             return {
@@ -1984,7 +2295,7 @@ export class KafkaClient {
       }
     }
     if (pendingPartitions.size > 0) {
-      throw lastRetriableError ?? new KafkaTransportError('Kafka Produce retries were exhausted');
+      throw lastRetriableError ?? new KafkaTransportError('Kafka Produce delivery deadline expired');
     }
     return [...recordsByPartition.keys()].map((partition) => {
       const result = resultsByPartition.get(partition);
@@ -1998,9 +2309,10 @@ export class KafkaClient {
   private async enqueueBufferedSend(
     options: KafkaSendOptions,
     timeoutMs: number,
+    deliveryDeadlineMs: number,
     onEnqueued: () => void,
   ): Promise<readonly KafkaRecordMetadata[]> {
-    const metadata = await this.topicMetadata(options.topic);
+    const metadata = await this.topicMetadata(options.topic, deliveryDeadlineMs);
     const partitions = [...metadata.partitions].sort((left, right) =>
       left.partitionIndex - right.partitionIndex);
     if (partitions.length === 0) {
@@ -2040,6 +2352,7 @@ export class KafkaClient {
         topic: options.topic,
         acks,
         timeoutMs,
+        deliveryDeadlineMs,
         calls: [],
         ready,
         release,
@@ -2061,7 +2374,7 @@ export class KafkaClient {
             topic: scheduledBatch.topic,
             acks: scheduledBatch.acks,
             messages: combinedMessages,
-          }, scheduledBatch.timeoutMs, true);
+          }, scheduledBatch.timeoutMs, true, scheduledBatch.deliveryDeadlineMs);
           const producedByPartition = new Map(produced.map((entry) => [entry.partition, entry]));
           const recordsBeforeCall = new Map<number, number>();
           for (const pendingCall of calls) {
@@ -2121,6 +2434,7 @@ export class KafkaClient {
     }
 
     batch.calls.push(call);
+    batch.deliveryDeadlineMs = Math.min(batch.deliveryDeadlineMs, deliveryDeadlineMs);
     batch.estimatedBytes += estimatedBytes;
     onEnqueued();
     if (batch.estimatedBytes >= this.maxFrameBytes) {
@@ -2129,14 +2443,17 @@ export class KafkaClient {
     return result;
   }
 
-  private async sendBuffered(options: KafkaSendOptions): Promise<readonly KafkaRecordMetadata[]> {
+  private async sendBuffered(
+    options: KafkaSendOptions,
+    deliveryDeadlineMs: number,
+  ): Promise<readonly KafkaRecordMetadata[]> {
     let markPrepared!: () => void;
     const preparation = new Promise<void>((resolve) => { markPrepared = resolve; });
     this.bufferedSendPreparations.add(preparation);
     try {
       await this.connect();
       const timeoutMs = this.validateSendOptions(options);
-      return await this.enqueueBufferedSend(options, timeoutMs, () => {
+      return await this.enqueueBufferedSend(options, timeoutMs, deliveryDeadlineMs, () => {
         markPrepared();
         this.bufferedSendPreparations.delete(preparation);
       });
@@ -2160,6 +2477,7 @@ export class KafkaClient {
     return batch.operation;
   }
 
+  /** @internal */
   async deleteRecords(options: KafkaDeleteRecordsOptions): Promise<readonly KafkaDeleteRecordsResult[]> {
     const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff) {
@@ -2260,6 +2578,7 @@ export class KafkaClient {
     });
   }
 
+  /** @internal */
   async createTopics(options: KafkaCreateTopicsOptions): Promise<KafkaCreateTopicsResponse> {
     const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
     const body = encodeCreateTopicsRequestV2(options.topics, {
@@ -2274,6 +2593,7 @@ export class KafkaClient {
     return decodeCreateTopicsResponseV2(response.body);
   }
 
+  /** @internal */
   async createPartitions(
     options: KafkaCreatePartitionsOptions,
   ): Promise<KafkaCreatePartitionsResponse> {
@@ -2290,6 +2610,7 @@ export class KafkaClient {
     return decodeCreatePartitionsResponseV1(response.body);
   }
 
+  /** @internal */
   async deleteTopics(options: KafkaDeleteTopicsOptions): Promise<KafkaDeleteTopicsResponse> {
     const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
     const body = encodeDeleteTopicsRequestV1(options.topics, timeoutMs);
@@ -2301,6 +2622,7 @@ export class KafkaClient {
     return decodeDeleteTopicsResponseV1(response.body);
   }
 
+  /** @internal */
   async describeAcls(filter: KafkaAclFilter): Promise<KafkaDescribeAclsResponse> {
     const result = await this.requestAdminBrokerWithVersion(describeAclsApiKey, {
       minimum: aclsMinVersion,
@@ -2315,6 +2637,7 @@ export class KafkaClient {
     return response;
   }
 
+  /** @internal */
   async describeClientQuotas(
     request: KafkaDescribeClientQuotasRequest,
   ): Promise<KafkaDescribeClientQuotasResponse> {
@@ -2331,6 +2654,7 @@ export class KafkaClient {
     return response;
   }
 
+  /** @internal */
   async alterClientQuotas(request: KafkaAlterClientQuotasRequest): Promise<KafkaAlterClientQuotasResponse> {
     const result = await this.requestAdminBrokerWithVersion(alterClientQuotasApiKey, {
       minimum: clientQuotasMinVersion,
@@ -2339,6 +2663,7 @@ export class KafkaClient {
     return decodeAlterClientQuotasResponse(result.apiVersion, result.response.body);
   }
 
+  /** @internal */
   async createAcls(options: KafkaCreateAclsOptions): Promise<KafkaCreateAclsResponse> {
     const result = await this.requestAdminBrokerWithVersion(createAclsApiKey, {
       minimum: aclsMinVersion,
@@ -2347,6 +2672,7 @@ export class KafkaClient {
     return decodeCreateAclsResponse(result.apiVersion, result.response.body);
   }
 
+  /** @internal */
   async deleteAcls(options: KafkaDeleteAclsOptions): Promise<KafkaDeleteAclsResponse> {
     const result = await this.requestAdminBrokerWithVersion(deleteAclsApiKey, {
       minimum: aclsMinVersion,
@@ -2355,6 +2681,7 @@ export class KafkaClient {
     return decodeDeleteAclsResponse(result.apiVersion, result.response.body);
   }
 
+  /** @internal */
   async updateFeatures(options: KafkaUpdateFeaturesOptions): Promise<KafkaUpdateFeaturesResponse> {
     const result = await this.requestAdminBrokerWithVersion(updateFeaturesApiKey, {
       minimum: 0,
@@ -2379,6 +2706,7 @@ export class KafkaClient {
     return response;
   }
 
+  /** @internal */
   async describeUserScramCredentials(
     users?: readonly string[],
   ): Promise<KafkaDescribeUserScramCredentialsResponse> {
@@ -2395,6 +2723,7 @@ export class KafkaClient {
     return response;
   }
 
+  /** @internal */
   async alterUserScramCredentials(
     options: KafkaAlterUserScramCredentialsOptions,
   ): Promise<KafkaAlterUserScramCredentialsResponse> {
@@ -2436,6 +2765,7 @@ export class KafkaClient {
     }
   }
 
+  /** @internal */
   async createDelegationToken(
     request: KafkaCreateDelegationTokenRequest,
   ): Promise<KafkaCreateDelegationTokenResponse> {
@@ -2451,6 +2781,7 @@ export class KafkaClient {
     return response;
   }
 
+  /** @internal */
   async renewDelegationToken(
     request: KafkaRenewDelegationTokenRequest,
   ): Promise<KafkaRenewDelegationTokenResponse> {
@@ -2466,6 +2797,7 @@ export class KafkaClient {
     return response;
   }
 
+  /** @internal */
   async expireDelegationToken(
     request: KafkaExpireDelegationTokenRequest,
   ): Promise<KafkaExpireDelegationTokenResponse> {
@@ -2481,6 +2813,7 @@ export class KafkaClient {
     return response;
   }
 
+  /** @internal */
   async describeDelegationTokens(
     request: KafkaDescribeDelegationTokenRequest = { owners: null },
   ): Promise<KafkaDescribeDelegationTokenResponse> {
@@ -2496,6 +2829,7 @@ export class KafkaClient {
     return response;
   }
 
+  /** @internal */
   async listGroups(options: KafkaListGroupsOptions = {}): Promise<readonly KafkaListedGroup[]> {
     const metadata = await this.fetchMetadata();
     const groupsById = new Map<string, KafkaListedGroup>();
@@ -2518,6 +2852,7 @@ export class KafkaClient {
     return [...groupsById.values()].sort((left, right) => left.groupId.localeCompare(right.groupId));
   }
 
+  /** @internal */
   async consumerGroupHeartbeat(
     request: KafkaConsumerGroupHeartbeatRequest,
   ): Promise<KafkaConsumerGroupHeartbeatResponse> {
@@ -2543,6 +2878,7 @@ export class KafkaClient {
     return decodeConsumerGroupHeartbeatResponse(apiVersion, response.body);
   }
 
+  /** @internal */
   async shareGroupHeartbeat(
     request: KafkaShareGroupHeartbeatRequest,
   ): Promise<KafkaShareGroupHeartbeatResponse> {
@@ -2568,6 +2904,7 @@ export class KafkaClient {
     return decodeShareGroupHeartbeatResponse(apiVersion, response.body);
   }
 
+  /** @internal */
   async streamsGroupHeartbeat(
     request: KafkaStreamsGroupHeartbeatRequest,
   ): Promise<KafkaStreamsGroupHeartbeatResponse> {
@@ -2593,6 +2930,7 @@ export class KafkaClient {
     return decodeStreamsGroupHeartbeatResponse(apiVersion, response.body);
   }
 
+  /** @internal */
   async streamsGroupTopologyDescriptionUpdate(
     request: KafkaStreamsGroupTopologyDescriptionUpdateRequest,
   ): Promise<KafkaStreamsGroupTopologyDescriptionUpdateResponse> {
@@ -2618,6 +2956,7 @@ export class KafkaClient {
     return decodeStreamsGroupTopologyDescriptionUpdateResponse(apiVersion, response.body);
   }
 
+  /** @internal */
   async describeShareGroups(
     options: KafkaShareGroupDescribeRequest,
   ): Promise<readonly KafkaDescribedShareGroup[]> {
@@ -2675,6 +3014,7 @@ export class KafkaClient {
     });
   }
 
+  /** @internal */
   async alterShareGroupOffsets(
     request: KafkaAlterShareGroupOffsetsRequest,
   ): Promise<KafkaAlterShareGroupOffsetsResponse> {
@@ -2700,6 +3040,7 @@ export class KafkaClient {
     return decodeAlterShareGroupOffsetsResponse(apiVersion, response.body);
   }
 
+  /** @internal */
   async deleteShareGroupOffsets(
     request: KafkaDeleteShareGroupOffsetsRequest,
   ): Promise<KafkaDeleteShareGroupOffsetsResponse> {
@@ -2725,6 +3066,7 @@ export class KafkaClient {
     return decodeDeleteShareGroupOffsetsResponse(apiVersion, response.body);
   }
 
+  /** @internal */
   async describeGroups(options: KafkaDescribeGroupsOptions): Promise<readonly KafkaDescribedGroup[]> {
     if (options.groupIds.length === 0) {
       return [];
@@ -2779,6 +3121,7 @@ export class KafkaClient {
     });
   }
 
+  /** @internal */
   async describeConsumerGroups(
     options: KafkaDescribeConsumerGroupsOptions,
   ): Promise<readonly KafkaDescribedConsumerGroup[]> {
@@ -2835,6 +3178,7 @@ export class KafkaClient {
     });
   }
 
+  /** @internal */
   async describeStreamsGroups(
     options: KafkaDescribeStreamsGroupsOptions,
   ): Promise<readonly KafkaStreamsGroupDescribedGroup[]> {
@@ -2896,6 +3240,7 @@ export class KafkaClient {
     });
   }
 
+  /** @internal */
   async deleteGroups(options: KafkaDeleteGroupsOptions): Promise<readonly KafkaDeletedGroup[]> {
     const groupIds = [...new Set(options.groupIds)];
     if (groupIds.length === 0) {
@@ -2943,6 +3288,7 @@ export class KafkaClient {
     });
   }
 
+  /** @internal */
   async deleteOffsets(options: KafkaDeleteOffsetsOptions): Promise<KafkaOffsetDeleteResponse> {
     if (options.groupId.length === 0) {
       return { errorCode: 24, throttleTimeMs: 0, topics: [] };
@@ -2965,6 +3311,7 @@ export class KafkaClient {
     return decodeOffsetDeleteResponseV0(response.body);
   }
 
+  /** @internal */
   async listConfigResources(
     request: KafkaListConfigResourcesRequest = {},
   ): Promise<KafkaListConfigResourcesResponse> {
@@ -2980,6 +3327,7 @@ export class KafkaClient {
     return response;
   }
 
+  /** @internal */
   async getTelemetrySubscriptions(
     request: KafkaGetTelemetrySubscriptionsRequest,
   ): Promise<KafkaGetTelemetrySubscriptionsResponse> {
@@ -2991,6 +3339,7 @@ export class KafkaClient {
     return decodeGetTelemetrySubscriptionsResponse(0, response.body);
   }
 
+  /** @internal */
   async pushTelemetry(request: KafkaPushTelemetryRequest): Promise<KafkaPushTelemetryResponse> {
     const response = await this.requestBootstrapBroker(
       pushTelemetryApiKey,
@@ -3000,6 +3349,7 @@ export class KafkaClient {
     return decodePushTelemetryResponse(0, response.body);
   }
 
+  /** @internal */
   async describeConfigs(options: KafkaDescribeConfigsOptions): Promise<KafkaDescribeConfigsResponse> {
     const request: KafkaDescribeConfigsRequest = {
       resources: options.resources.map((resource) => ({
@@ -3124,6 +3474,7 @@ export class KafkaClient {
     };
   }
 
+  /** @internal */
   async incrementalAlterConfigs(
     options: KafkaIncrementalAlterConfigsOptions,
   ): Promise<KafkaIncrementalAlterConfigsResponse> {
@@ -3138,6 +3489,7 @@ export class KafkaClient {
     return decodeIncrementalAlterConfigsResponse(result.apiVersion, result.response.body);
   }
 
+  /** @internal */
   async alterConfigs(options: KafkaAlterConfigsOptions): Promise<KafkaAlterConfigsResponse> {
     const request: KafkaAlterConfigsRequest = {
       resources: options.resources,
@@ -3153,10 +3505,14 @@ export class KafkaClient {
   private async sendIdempotently(
     options: KafkaSendOptions,
     timeoutMs: number,
+    deliveryDeadlineMs: number,
   ): Promise<readonly KafkaRecordMetadata[]> {
-    await this.ensureProducerIdentity();
+    if (Date.now() >= deliveryDeadlineMs) {
+      throw new KafkaTransportError('Idempotent Kafka produce delivery deadline expired');
+    }
+    await this.ensureProducerIdentity(deliveryDeadlineMs);
     await this.flushPendingIdempotentBatches();
-    const metadata = await this.topicMetadata(options.topic);
+    const metadata = await this.topicMetadata(options.topic, deliveryDeadlineMs);
     const partitions = [...metadata.partitions].sort((left, right) =>
       left.partitionIndex - right.partitionIndex);
     if (partitions.length === 0) {
@@ -3174,11 +3530,15 @@ export class KafkaClient {
 
     const results: KafkaRecordMetadata[] = [];
     for (const [partition, messages] of recordsByPartition) {
+      if (Date.now() >= deliveryDeadlineMs) {
+        throw new KafkaTransportError('Idempotent Kafka produce delivery deadline expired');
+      }
       results.push(await this.produceIdempotentPartition(
         options.topic,
         partition,
         messages,
         timeoutMs,
+        deliveryDeadlineMs,
       ));
     }
     return results;
@@ -3458,6 +3818,7 @@ export class KafkaClient {
   private async lookupTransactionCoordinator(
     transactionalId: string | undefined,
     forceRefresh = false,
+    timeoutMs = this.requestTimeoutMs,
   ): Promise<KafkaCoordinator> {
     const canUseCache = transactionalId !== undefined && transactionalId === this.transactionalId;
     if (forceRefresh && canUseCache) {
@@ -3473,6 +3834,7 @@ export class KafkaClient {
       findCoordinatorApiKey,
       { minimum: 1, maximum: 1 },
       encodeFindCoordinatorRequestV1(transactionalId, 1),
+      { timeoutMs },
     );
     const result = decodeFindCoordinatorResponseV1(response.body);
     if (result.errorCode !== 0) {
@@ -3491,22 +3853,26 @@ export class KafkaClient {
     supportedVersions: { readonly minimum: number; readonly maximum: number },
     bodyForVersion: (apiVersion: number) => Uint8Array,
     coordinatorErrorCode: (body: Uint8Array, apiVersion: number) => number,
+    deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs,
+    retryableResponseError?: (errorCode: number) => boolean,
   ): Promise<{ readonly response: KafkaResponse; readonly apiVersion: number }> {
     const apiVersion = negotiateApiVersion(this.apiVersionList, apiKey, supportedVersions);
-    let lastCoordinatorError: KafkaBrokerError | undefined;
-    for (let attempt = 0; attempt < maxTransactionCoordinatorAttempts; attempt += 1) {
+    let lastRetryableError: KafkaBrokerError | undefined;
+    for (let attempt = 0; Date.now() < deliveryDeadlineMs; attempt += 1) {
+      const remainingTimeoutMs = Math.max(1, Math.floor(deliveryDeadlineMs - Date.now()));
       let coordinator: KafkaCoordinator;
       try {
-        coordinator = await this.lookupTransactionCoordinator(transactionalId, attempt > 0);
+        coordinator = await this.lookupTransactionCoordinator(
+          transactionalId,
+          false,
+          Math.min(this.requestTimeoutMs, remainingTimeoutMs),
+        );
       } catch (cause) {
         if (!(cause instanceof KafkaBrokerError) || !this.isTransactionCoordinatorError(cause.errorCode)) {
           throw cause;
         }
-        lastCoordinatorError = cause;
-        if (attempt + 1 === maxTransactionCoordinatorAttempts) {
-          throw cause;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+        lastRetryableError = cause;
+        await this.waitForCoordinatorRetry(attempt, deliveryDeadlineMs);
         continue;
       }
       const response = await this.requestBroker(
@@ -3514,18 +3880,33 @@ export class KafkaClient {
         apiKey,
         { minimum: apiVersion, maximum: apiVersion },
         bodyForVersion(apiVersion),
+        { timeoutMs: Math.min(this.requestTimeoutMs, remainingTimeoutMs) },
       );
       const errorCode = coordinatorErrorCode(response.body, apiVersion);
-      if (!this.isTransactionCoordinatorError(errorCode) ||
-        attempt + 1 === maxTransactionCoordinatorAttempts) {
+      const isCoordinatorError = this.isTransactionCoordinatorError(errorCode);
+      if (!isCoordinatorError && retryableResponseError?.(errorCode) !== true) {
         return { response, apiVersion };
       }
-      lastCoordinatorError = new KafkaBrokerError(errorCode,
+      lastRetryableError = new KafkaBrokerError(errorCode,
         `Kafka transaction coordinator returned ${brokerErrorNames.get(errorCode) ?? `error ${errorCode}`}`);
-      this.refreshTransactionCoordinator(transactionalId);
-      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+      if (isCoordinatorError) {
+        this.refreshTransactionCoordinator(transactionalId);
+      }
+      await this.waitForCoordinatorRetry(attempt, deliveryDeadlineMs);
     }
-    throw lastCoordinatorError ?? new KafkaProtocolError('Kafka transaction coordinator request exhausted retries');
+    throw lastRetryableError ?? new KafkaTransportError('Kafka transaction coordinator delivery deadline expired');
+  }
+
+  private async waitForCoordinatorRetry(attempt: number, deliveryDeadlineMs: number): Promise<void> {
+    const remainingMs = deliveryDeadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return;
+    }
+    const backoffMs = Math.min(
+      maxCoordinatorRetryBackoffMs,
+      initialCoordinatorRetryBackoffMs * 2 ** Math.min(attempt, 6),
+    );
+    await new Promise((resolve) => setTimeout(resolve, Math.min(backoffMs, remainingMs)));
   }
 
   private isTransactionCoordinatorError(errorCode: number): boolean {
@@ -3538,7 +3919,11 @@ export class KafkaClient {
     }
   }
 
-  private async addTransactionalPartition(topic: string, partition: number): Promise<void> {
+  private async addTransactionalPartition(
+    topic: string,
+    partition: number,
+    deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs,
+  ): Promise<void> {
     const key = JSON.stringify([topic, partition]);
     if (this.transactionPartitions.has(key)) {
       return;
@@ -3566,6 +3951,8 @@ export class KafkaClient {
       (body, responseApiVersion) => decodeAddPartitionsToTxnResponse(responseApiVersion, body).topics
         .find((entry) => entry.name === topic)?.partitions
         .find((entry) => entry.partitionIndex === partition)?.errorCode ?? 0,
+      deliveryDeadlineMs,
+      (errorCode) => errorCode === concurrentTransactions,
     );
     const result = decodeAddPartitionsToTxnResponse(apiVersion, response.body);
     const partitionResult = result.topics
@@ -3580,7 +3967,7 @@ export class KafkaClient {
     this.transactionPartitions.add(key);
   }
 
-  private async ensureProducerIdentity(): Promise<void> {
+  private async ensureProducerIdentity(deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs): Promise<void> {
     if (this.producerId !== undefined) {
       if (this.transactionActive && this.transactionProducerIdentity === undefined) {
         this.transactionProducerIdentity = { producerId: this.producerId, producerEpoch: this.producerEpoch };
@@ -3616,6 +4003,7 @@ export class KafkaClient {
         { minimum: apiVersion, maximum: apiVersion },
         requestBody,
         (body, responseApiVersion) => decodeInitProducerIdResponse(responseApiVersion, body).errorCode,
+        deliveryDeadlineMs,
       );
     const result = decodeInitProducerIdResponse(apiVersion, response.body);
     if (result.errorCode !== 0 || result.producerId < 0n || result.producerEpoch < 0) {
@@ -3637,11 +4025,12 @@ export class KafkaClient {
     partition: number,
     messages: readonly KafkaProduceMessage[],
     timeoutMs: number,
+    deliveryDeadlineMs: number,
   ): Promise<KafkaRecordMetadata> {
-    await this.ensureProducerIdentity();
+    await this.ensureProducerIdentity(deliveryDeadlineMs);
     const transactionalId = this.transactionalId ?? null;
     if (transactionalId !== null) {
-      await this.addTransactionalPartition(topic, partition);
+      await this.addTransactionalPartition(topic, partition, deliveryDeadlineMs);
     }
     const key = JSON.stringify([topic, partition]);
     const baseSequence = this.producerSequences.get(key) ?? 0;
@@ -3660,6 +4049,7 @@ export class KafkaClient {
       baseSequence,
       recordCount: messages.length,
       timeoutMs,
+      deliveryDeadlineMs,
       transactionalId,
     };
     this.pendingIdempotentBatches.set(key, pending);
@@ -3674,9 +4064,12 @@ export class KafkaClient {
 
   private async flushIdempotentBatch(pending: PendingIdempotentBatch): Promise<KafkaRecordMetadata> {
     let lastError: Error | undefined;
-    for (let attempt = 0; attempt < 5; attempt += 1) {
+    const deliveryDeadlineMs = Number.isSafeInteger(pending.deliveryDeadlineMs)
+      ? pending.deliveryDeadlineMs
+      : Date.now() + this.deliveryTimeoutMs;
+    for (let attempt = 0; Date.now() < deliveryDeadlineMs; attempt += 1) {
       try {
-        const metadata = await this.topicMetadata(pending.topic);
+        const metadata = await this.topicMetadata(pending.topic, deliveryDeadlineMs);
         const partitionMetadata = metadata.partitions.find((entry) =>
           entry.partitionIndex === pending.partition);
         if (!partitionMetadata) {
@@ -3697,6 +4090,10 @@ export class KafkaClient {
           });
         }
         const maxProduceVersion = pending.transactionalId === null ? produceApiMaxVersion : 11;
+        const remainingMs = deliveryDeadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          break;
+        }
         const { response, apiVersion } = await this.requestToBrokerWithVersion(
           broker,
           produceApiKey,
@@ -3715,6 +4112,11 @@ export class KafkaClient {
               }],
             }],
           }, this.maxFrameBytes),
+          true,
+          {
+            connectionTimeoutMs: Math.min(this.connectionTimeoutMs, remainingMs),
+            timeoutMs: Math.min(this.requestTimeoutMs, remainingMs),
+          },
         );
         if (!response) {
           throw new KafkaProtocolError('Kafka broker returned no Produce response');
@@ -3759,16 +4161,20 @@ export class KafkaClient {
         }
         lastError = error;
       }
-      if (attempt < 4) {
+      const remainingMs = deliveryDeadlineMs - Date.now();
+      if (remainingMs > 0) {
         try {
-          await this.fetchMetadata([pending.topic]);
+          await this.fetchMetadata([pending.topic], Math.min(this.requestTimeoutMs, remainingMs));
         } catch (cause) {
-          lastError = cause instanceof Error ? cause : new Error(String(cause));
+          lastError ??= cause instanceof Error ? cause : new Error(String(cause));
         }
-        await new Promise<void>((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+        const retryDelayMs = Math.min(25 * (2 ** Math.min(attempt, 5)), 800, deliveryDeadlineMs - Date.now());
+        if (retryDelayMs > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+        }
       }
     }
-    const error = lastError ?? new KafkaTransportError('Idempotent Kafka produce could not be delivered');
+    const error = lastError ?? new KafkaTransportError('Idempotent Kafka produce delivery deadline expired');
     this.pendingIdempotentBatches.delete(pending.key);
     this.resetIdempotentProducer();
     throw error;
@@ -3788,6 +4194,10 @@ export class KafkaClient {
       return;
     }
     this.state = 'closed';
+    if (this.metadataRefreshTimer !== undefined) {
+      clearInterval(this.metadataRefreshTimer);
+      this.metadataRefreshTimer = undefined;
+    }
     const pendingBatch = this.pendingBufferedProduceBatch;
     if (pendingBatch) {
       this.pendingBufferedProduceBatch = undefined;
@@ -3815,17 +4225,40 @@ export class KafkaClient {
       connection.close();
     }
     this.nodeConnections.clear();
+    for (const connections of this.scopedNodeConnections.values()) {
+      for (const { connection } of connections.values()) {
+        connection.close();
+      }
+    }
+    this.scopedNodeConnections.clear();
+    this.pendingScopedNodeConnections.clear();
   }
 
-  private async topicMetadata(topic: string) {
+  /** @internal */
+  releaseConsumerConnections(connectionScope: object): void {
+    for (const { connection } of this.scopedNodeConnections.get(connectionScope)?.values() ?? []) {
+      connection.close();
+    }
+    this.scopedNodeConnections.delete(connectionScope);
+    this.pendingScopedNodeConnections.delete(connectionScope);
+  }
+
+  private async topicMetadata(topic: string, deliveryDeadlineMs?: number) {
     let metadata = this.metadataValue?.topics.find((candidate) => candidate.name === topic);
     if (metadata?.errorCode === 0) {
       return metadata;
     }
 
-    const deadline = Date.now() + this.requestTimeoutMs;
+    const deadline = Math.min(
+      Date.now() + this.requestTimeoutMs,
+      deliveryDeadlineMs ?? Number.POSITIVE_INFINITY,
+    );
     while (true) {
-      await this.fetchMetadata([topic]);
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw this.produceError(unknownTopicOrPartition, topic);
+      }
+      await this.fetchMetadata([topic], Math.min(this.requestTimeoutMs, remainingMs));
       metadata = this.metadataValue?.topics.find((candidate) => candidate.name === topic);
       if (metadata?.errorCode === 0) {
         return metadata;
@@ -3833,11 +4266,11 @@ export class KafkaClient {
       if (metadata && metadata.errorCode !== unknownTopicOrPartition) {
         throw this.produceError(metadata.errorCode, topic);
       }
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
+      const retryWaitMs = deadline - Date.now();
+      if (retryWaitMs <= 0) {
         throw this.produceError(unknownTopicOrPartition, topic);
       }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(topicMetadataRetryIntervalMs, remainingMs)));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(topicMetadataRetryIntervalMs, retryWaitMs)));
     }
   }
 
@@ -3895,11 +4328,19 @@ export class KafkaClient {
     supportedVersions: { readonly minimum: number; readonly maximum: number },
     bodyForVersion: (apiVersion: number) => Uint8Array,
     expectResponse = true,
+    requestOptions: KafkaBrokerRequestOptions = {},
   ): Promise<{ readonly response: KafkaResponse | undefined; readonly apiVersion: number }> {
     let brokerConnection: KafkaBrokerConnection;
     try {
-      brokerConnection = await this.connectionForBroker(broker);
+      brokerConnection = await waitForAbort(this.connectionForBroker(
+        broker,
+        requestOptions.connectionScope,
+        requestOptions.connectionTimeoutMs,
+      ), requestOptions.signal);
     } catch (cause) {
+      if (requestOptions.signal?.aborted) {
+        throw requestOptions.signal.reason ?? cause;
+      }
       if (cause instanceof KafkaTransportError) {
         throw new KafkaBrokerConnectionError(broker.nodeId, cause);
       }
@@ -3916,6 +4357,11 @@ export class KafkaClient {
       body: bodyForVersion(apiVersion),
       requestHeaderVersion: requestHeaderVersion(apiKey, apiVersion),
       responseHeaderVersion: responseHeaderVersion(apiKey, apiVersion),
+      ...(requestOptions.minimumTimeoutMs === undefined
+        ? {}
+        : { minimumTimeoutMs: requestOptions.minimumTimeoutMs }),
+      ...(requestOptions.timeoutMs === undefined ? {} : { timeoutMs: requestOptions.timeoutMs }),
+      ...(requestOptions.signal === undefined ? {} : { signal: requestOptions.signal }),
     };
     try {
       if (!expectResponse) {
@@ -3925,7 +4371,7 @@ export class KafkaClient {
       return { response: await brokerConnection.connection.request(request), apiVersion };
     } catch (cause) {
       if (!brokerConnection.connection.connected) {
-        this.nodeConnections.delete(broker.nodeId);
+        this.removeBrokerConnection(broker.nodeId, requestOptions.connectionScope);
       }
       throw cause;
     }
@@ -3937,6 +4383,7 @@ export class KafkaClient {
     supportedVersions: { readonly minimum: number; readonly maximum: number },
     body: Uint8Array,
     expectResponse = true,
+    requestOptions: KafkaBrokerRequestOptions = {},
   ): Promise<KafkaResponse | undefined> {
     return (await this.requestToBrokerWithVersion(
       broker,
@@ -3944,24 +4391,36 @@ export class KafkaClient {
       supportedVersions,
       () => body,
       expectResponse,
+      requestOptions,
     )).response;
   }
 
   private async connectionForBroker(
     broker: KafkaMetadata['brokers'][number],
+    connectionScope?: object,
+    connectionTimeoutMs = this.connectionTimeoutMs,
   ): Promise<KafkaBrokerConnection> {
     if (this.isClosed()) {
       throw new KafkaTransportError('Kafka client is closed');
     }
-    const cached = this.nodeConnections.get(broker.nodeId);
+    let connections = this.nodeConnections;
+    let pendingConnections = this.pendingNodeConnections;
+    if (connectionScope !== undefined) {
+      connections = this.scopedNodeConnections.get(connectionScope) ?? new Map<number, KafkaBrokerConnection>();
+      this.scopedNodeConnections.set(connectionScope, connections);
+      pendingConnections = this.pendingScopedNodeConnections.get(connectionScope) ??
+        new Map<number, Promise<KafkaBrokerConnection>>();
+      this.pendingScopedNodeConnections.set(connectionScope, pendingConnections);
+    }
+    const cached = connections.get(broker.nodeId);
     if (cached?.connection.connected) {
       return cached;
     }
     if (cached) {
       cached.connection.close();
-      this.nodeConnections.delete(broker.nodeId);
+      connections.delete(broker.nodeId);
     }
-    const pending = this.pendingNodeConnections.get(broker.nodeId);
+    const pending = pendingConnections.get(broker.nodeId);
     if (pending) {
       return pending;
     }
@@ -3970,7 +4429,7 @@ export class KafkaClient {
         host: broker.host,
         port: broker.port,
         clientId: this.clientId,
-        connectionTimeoutMs: this.connectionTimeoutMs,
+        connectionTimeoutMs: positiveInteger(connectionTimeoutMs, 'connectionTimeoutMs'),
         requestTimeoutMs: this.requestTimeoutMs,
         maxFrameBytes: this.maxFrameBytes,
         ...(this.tlsOptions ? { tls: this.tlsOptions } : {}),
@@ -3986,7 +4445,10 @@ export class KafkaClient {
         if (this.isClosed()) {
           throw new KafkaTransportError('Kafka client closed while authenticating a broker connection');
         }
-        this.nodeConnections.set(broker.nodeId, { connection, apiVersions });
+        if (connectionScope !== undefined && this.scopedNodeConnections.get(connectionScope) !== connections) {
+          throw new KafkaTransportError('Kafka consumer closed while opening a broker connection');
+        }
+        connections.set(broker.nodeId, { connection, apiVersions });
         return { connection, apiVersions };
       } catch (cause) {
         connection.close();
@@ -3995,11 +4457,25 @@ export class KafkaClient {
         this.openingNodeConnections.delete(connection);
       }
     })();
-    this.pendingNodeConnections.set(broker.nodeId, opening);
+    pendingConnections.set(broker.nodeId, opening);
     try {
       return await opening;
     } finally {
-      this.pendingNodeConnections.delete(broker.nodeId);
+      if (pendingConnections.get(broker.nodeId) === opening) {
+        pendingConnections.delete(broker.nodeId);
+      }
+      if (connectionScope !== undefined && pendingConnections.size === 0 &&
+        this.pendingScopedNodeConnections.get(connectionScope) === pendingConnections) {
+        this.pendingScopedNodeConnections.delete(connectionScope);
+      }
+    }
+  }
+
+  private removeBrokerConnection(brokerId: number, connectionScope?: object): void {
+    if (connectionScope === undefined) {
+      this.nodeConnections.delete(brokerId);
+    } else {
+      this.scopedNodeConnections.get(connectionScope)?.delete(brokerId);
     }
   }
 
@@ -4081,6 +4557,8 @@ export class KafkaClient {
     }
   }
 }
+
+export type KafkaAdminClient = KafkaClient['admin'];
 
 function positiveMurmur2(bytes: Uint8Array): number {
   let hash = 0x9747_b28c ^ bytes.byteLength;

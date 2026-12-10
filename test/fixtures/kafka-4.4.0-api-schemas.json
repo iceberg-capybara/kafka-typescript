@@ -1,0 +1,881 @@
+{
+  "source": "Apache Kafka",
+  "release": "4.4.0",
+  "revision": "1156b2752aaa28eafc0b4c4d387e63356793268d",
+  "schemaPath": "clients/src/main/resources/common/message/*Request.json and *Response.json",
+  "apiSchemas": [
+    {
+      "apiKey": 0,
+      "name": "Produce",
+      "requestValidVersions": "3-13",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "3-13"
+    },
+    {
+      "apiKey": 1,
+      "name": "Fetch",
+      "requestValidVersions": "4-18",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "4-18"
+    },
+    {
+      "apiKey": 2,
+      "name": "ListOffsets",
+      "requestValidVersions": "1-11",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "1-11"
+    },
+    {
+      "apiKey": 3,
+      "name": "Metadata",
+      "requestValidVersions": "0-13",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-13"
+    },
+    {
+      "apiKey": 4,
+      "name": "LeaderAndIsr",
+      "requestValidVersions": "none",
+      "responseValidVersions": "none"
+    },
+    {
+      "apiKey": 5,
+      "name": "StopReplica",
+      "requestValidVersions": "none",
+      "responseValidVersions": "none"
+    },
+    {
+      "apiKey": 6,
+      "name": "UpdateMetadata",
+      "requestValidVersions": "none",
+      "responseValidVersions": "none"
+    },
+    {
+      "apiKey": 7,
+      "name": "ControlledShutdown",
+      "requestValidVersions": "none",
+      "responseValidVersions": "none"
+    },
+    {
+      "apiKey": 8,
+      "name": "OffsetCommit",
+      "requestValidVersions": "2-10",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "2-10"
+    },
+    {
+      "apiKey": 9,
+      "name": "OffsetFetch",
+      "requestValidVersions": "1-10",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "1-10"
+    },
+    {
+      "apiKey": 10,
+      "name": "FindCoordinator",
+      "requestValidVersions": "0-6",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-6"
+    },
+    {
+      "apiKey": 11,
+      "name": "JoinGroup",
+      "requestValidVersions": "0-9",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-9"
+    },
+    {
+      "apiKey": 12,
+      "name": "Heartbeat",
+      "requestValidVersions": "0-4",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-4"
+    },
+    {
+      "apiKey": 13,
+      "name": "LeaveGroup",
+      "requestValidVersions": "0-5",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-5"
+    },
+    {
+      "apiKey": 14,
+      "name": "SyncGroup",
+      "requestValidVersions": "0-5",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-5"
+    },
+    {
+      "apiKey": 15,
+      "name": "DescribeGroups",
+      "requestValidVersions": "0-6",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-6"
+    },
+    {
+      "apiKey": 16,
+      "name": "ListGroups",
+      "requestValidVersions": "0-5",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-5"
+    },
+    {
+      "apiKey": 17,
+      "name": "SaslHandshake",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 18,
+      "name": "ApiVersions",
+      "requestValidVersions": "0-5",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-5"
+    },
+    {
+      "apiKey": 19,
+      "name": "CreateTopics",
+      "requestValidVersions": "2-7",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "2-7"
+    },
+    {
+      "apiKey": 20,
+      "name": "DeleteTopics",
+      "requestValidVersions": "1-6",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "1-6"
+    },
+    {
+      "apiKey": 21,
+      "name": "DeleteRecords",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 22,
+      "name": "InitProducerId",
+      "requestValidVersions": "0-6",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-6"
+    },
+    {
+      "apiKey": 23,
+      "name": "OffsetForLeaderEpoch",
+      "requestValidVersions": "2-4",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "2-4"
+    },
+    {
+      "apiKey": 24,
+      "name": "AddPartitionsToTxn",
+      "requestValidVersions": "0-5",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-5"
+    },
+    {
+      "apiKey": 25,
+      "name": "AddOffsetsToTxn",
+      "requestValidVersions": "0-4",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-4"
+    },
+    {
+      "apiKey": 26,
+      "name": "EndTxn",
+      "requestValidVersions": "0-5",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-5"
+    },
+    {
+      "apiKey": 27,
+      "name": "WriteTxnMarkers",
+      "requestValidVersions": "1-2",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "1-2"
+    },
+    {
+      "apiKey": 28,
+      "name": "TxnOffsetCommit",
+      "requestValidVersions": "0-6",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-6"
+    },
+    {
+      "apiKey": 29,
+      "name": "DescribeAcls",
+      "requestValidVersions": "1-3",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "1-3"
+    },
+    {
+      "apiKey": 30,
+      "name": "CreateAcls",
+      "requestValidVersions": "1-3",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "1-3"
+    },
+    {
+      "apiKey": 31,
+      "name": "DeleteAcls",
+      "requestValidVersions": "1-3",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "1-3"
+    },
+    {
+      "apiKey": 32,
+      "name": "DescribeConfigs",
+      "requestValidVersions": "1-4",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "1-4"
+    },
+    {
+      "apiKey": 33,
+      "name": "AlterConfigs",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 34,
+      "name": "AlterReplicaLogDirs",
+      "requestValidVersions": "1-2",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "1-2"
+    },
+    {
+      "apiKey": 35,
+      "name": "DescribeLogDirs",
+      "requestValidVersions": "1-5",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "1-5"
+    },
+    {
+      "apiKey": 36,
+      "name": "SaslAuthenticate",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 37,
+      "name": "CreatePartitions",
+      "requestValidVersions": "0-3",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-3"
+    },
+    {
+      "apiKey": 38,
+      "name": "CreateDelegationToken",
+      "requestValidVersions": "1-3",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "1-3"
+    },
+    {
+      "apiKey": 39,
+      "name": "RenewDelegationToken",
+      "requestValidVersions": "1-2",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "1-2"
+    },
+    {
+      "apiKey": 40,
+      "name": "ExpireDelegationToken",
+      "requestValidVersions": "1-2",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "1-2"
+    },
+    {
+      "apiKey": 41,
+      "name": "DescribeDelegationToken",
+      "requestValidVersions": "1-3",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "1-3"
+    },
+    {
+      "apiKey": 42,
+      "name": "DeleteGroups",
+      "requestValidVersions": "0-3",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-3"
+    },
+    {
+      "apiKey": 43,
+      "name": "ElectLeaders",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 44,
+      "name": "IncrementalAlterConfigs",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 45,
+      "name": "AlterPartitionReassignments",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 46,
+      "name": "ListPartitionReassignments",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 47,
+      "name": "OffsetDelete",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 48,
+      "name": "DescribeClientQuotas",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 49,
+      "name": "AlterClientQuotas",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 50,
+      "name": "DescribeUserScramCredentials",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 51,
+      "name": "AlterUserScramCredentials",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 52,
+      "name": "Vote",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 53,
+      "name": "BeginQuorumEpoch",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 54,
+      "name": "EndQuorumEpoch",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 55,
+      "name": "DescribeQuorum",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 56,
+      "name": "AlterPartition",
+      "requestValidVersions": "2-3",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "2-3"
+    },
+    {
+      "apiKey": 57,
+      "name": "UpdateFeatures",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 58,
+      "name": "Envelope",
+      "requestValidVersions": "0",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 59,
+      "name": "FetchSnapshot",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 60,
+      "name": "DescribeCluster",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 61,
+      "name": "DescribeProducers",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 62,
+      "name": "BrokerRegistration",
+      "requestValidVersions": "0-4",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0-4"
+    },
+    {
+      "apiKey": 63,
+      "name": "BrokerHeartbeat",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 64,
+      "name": "UnregisterBroker",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 65,
+      "name": "DescribeTransactions",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 66,
+      "name": "ListTransactions",
+      "requestValidVersions": "0-2",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-2"
+    },
+    {
+      "apiKey": 67,
+      "name": "AllocateProducerIds",
+      "requestValidVersions": "0",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 68,
+      "name": "ConsumerGroupHeartbeat",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 69,
+      "name": "ConsumerGroupDescribe",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 70,
+      "name": "ControllerRegistration",
+      "requestValidVersions": "0",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 71,
+      "name": "GetTelemetrySubscriptions",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 72,
+      "name": "PushTelemetry",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 73,
+      "name": "AssignReplicasToDirs",
+      "requestValidVersions": "0",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 74,
+      "name": "ListConfigResources",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 75,
+      "name": "DescribeTopicPartitions",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 76,
+      "name": "ShareGroupHeartbeat",
+      "requestValidVersions": "1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "1"
+    },
+    {
+      "apiKey": 77,
+      "name": "ShareGroupDescribe",
+      "requestValidVersions": "1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "1"
+    },
+    {
+      "apiKey": 78,
+      "name": "ShareFetch",
+      "requestValidVersions": "1-2",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "1-2"
+    },
+    {
+      "apiKey": 79,
+      "name": "ShareAcknowledge",
+      "requestValidVersions": "1-2",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "1-2"
+    },
+    {
+      "apiKey": 80,
+      "name": "AddRaftVoter",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "controller",
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 81,
+      "name": "RemoveRaftVoter",
+      "requestValidVersions": "0",
+      "listeners": [
+        "controller",
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 82,
+      "name": "UpdateRaftVoter",
+      "requestValidVersions": "0",
+      "listeners": [
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 83,
+      "name": "InitializeShareGroupState",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 84,
+      "name": "ReadShareGroupState",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 85,
+      "name": "WriteShareGroupState",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 86,
+      "name": "DeleteShareGroupState",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 87,
+      "name": "ReadShareGroupStateSummary",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 88,
+      "name": "StreamsGroupHeartbeat",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 89,
+      "name": "StreamsGroupDescribe",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 90,
+      "name": "DescribeShareGroupOffsets",
+      "requestValidVersions": "0-1",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0-1"
+    },
+    {
+      "apiKey": 91,
+      "name": "AlterShareGroupOffsets",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 92,
+      "name": "DeleteShareGroupOffsets",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 93,
+      "name": "StreamsGroupTopologyDescriptionUpdate",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker"
+      ],
+      "responseValidVersions": "0"
+    },
+    {
+      "apiKey": 94,
+      "name": "UnregisterController",
+      "requestValidVersions": "0",
+      "listeners": [
+        "broker",
+        "controller"
+      ],
+      "responseValidVersions": "0"
+    }
+  ]
+}

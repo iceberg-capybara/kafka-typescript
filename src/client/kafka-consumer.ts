@@ -1,3 +1,4 @@
+import { memberIdRequired, unknownTopicId } from '../protocol/error-codes.js';
 import {
   KafkaBrokerError,
   KafkaProtocolError,
@@ -64,10 +65,18 @@ const defaultFetchMaxWaitMs = 1_000;
 const defaultFetchMinBytes = 1;
 const defaultFetchMaxBytes = 50 * 1024 * 1024;
 const defaultPartitionFetchMaxBytes = 1024 * 1024;
-const unknownTopicId = 100;
+
 const retriableFetchErrorCodes = new Set([5, 6, 13, 74, 75, unknownTopicId]);
-const memberIdRequired = 79;
+
 const coordinatorErrorCodes = new Set([14, 15, 16]);
+
+function isKafkaTransportFailure(cause: unknown): boolean {
+  if (cause instanceof KafkaTransportError) {
+    return true;
+  }
+  return cause instanceof AggregateError && cause.errors.length > 0 &&
+    cause.errors.every(isKafkaTransportFailure);
+}
 
 export interface KafkaConsumerOptions {
   readonly groupId: string;
@@ -85,6 +94,11 @@ export interface KafkaConsumerOptions {
   readonly partitionFetchMaxBytes?: number;
   readonly autoOffsetReset?: 'earliest' | 'latest';
   readonly isolationLevel?: 'read_uncommitted' | 'read_committed';
+  readonly autoCommitIntervalMs?: number;
+}
+
+export interface KafkaConsumerPollOptions {
+  readonly signal?: AbortSignal;
 }
 
 export type KafkaConsumerRebalanceCallback = (
@@ -132,7 +146,8 @@ interface AssignedFetchPartition {
   readonly lastFetchedEpoch: number;
 }
 
-export class KafkaConsumer {
+export class KafkaConsumer implements AsyncIterable<KafkaConsumerRecord> {
+  private readonly connectionScope: object = {};
   private readonly groupId: string;
   private readonly groupProtocol: 'classic' | 'consumer';
   private readonly rebalanceListener: KafkaConsumerRebalanceListener | undefined;
@@ -141,6 +156,7 @@ export class KafkaConsumer {
   private readonly groupRemoteAssignor: string | null;
   private readonly sessionTimeoutMs: number;
   private readonly rebalanceTimeoutMs: number;
+  private readonly joinGroupMinimumTimeoutMs: number;
   private readonly heartbeatIntervalMs: number;
   private readonly fetchMaxWaitMs: number;
   private readonly fetchMinBytes: number;
@@ -148,6 +164,8 @@ export class KafkaConsumer {
   private readonly partitionFetchMaxBytes: number;
   private readonly autoOffsetReset: 'earliest' | 'latest';
   private readonly isolationLevel: 'read_uncommitted' | 'read_committed';
+  private readonly autoCommitIntervalMs: number | undefined;
+  private lastSuccessfulCommitMs = Date.now();
   private subscribedTopics: readonly string[] = [];
   private subscribedTopicRegex: string | null = null;
   private lastReportedConsumerGroupTopicRegex: string | null | undefined;
@@ -171,6 +189,8 @@ export class KafkaConsumer {
   private closing = false;
   private rebalanceCallbackDepth = 0;
   private lostCallbackDepth = 0;
+  private pendingConsumerGroupAssignment: readonly KafkaConsumerGroupTopicPartitions[] | undefined;
+  private pendingLostPartitions: readonly KafkaConsumerPartition[] = [];
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   private heartbeatTask: Promise<void> | undefined;
   private heartbeatError: Error | undefined;
@@ -225,6 +245,7 @@ export class KafkaConsumer {
         : options.sessionTimeoutMs ?? defaultSessionTimeoutMs),
       'rebalanceTimeoutMs',
     );
+    this.joinGroupMinimumTimeoutMs = Math.min(0x7fff_ffff, this.rebalanceTimeoutMs + 5_000);
     this.heartbeatIntervalMs = positiveOption(
       options.heartbeatIntervalMs ?? defaultHeartbeatIntervalMs,
       'heartbeatIntervalMs',
@@ -256,6 +277,9 @@ export class KafkaConsumer {
     if (this.isolationLevel !== 'read_uncommitted' && this.isolationLevel !== 'read_committed') {
       throw new KafkaProtocolError('isolationLevel must be read_uncommitted or read_committed');
     }
+    this.autoCommitIntervalMs = options.autoCommitIntervalMs === undefined
+      ? undefined
+      : positiveOption(options.autoCommitIntervalMs, 'autoCommitIntervalMs');
   }
 
   get assignment(): readonly KafkaConsumerPartition[] {
@@ -366,18 +390,24 @@ export class KafkaConsumer {
     }
   }
 
-  poll(): Promise<readonly KafkaConsumerRecord[]> {
+  poll(options: KafkaConsumerPollOptions = {}): Promise<readonly KafkaConsumerRecord[]> {
+    const { signal } = options;
     this.assertOpen();
     if (this.rebalanceCallbackDepth > 0) {
       throw new KafkaTransportError('Cannot poll while a rebalance callback is running');
     }
     const operation = this.pollQueue.then(async () => {
+      throwIfAborted(signal);
       this.assertOpen();
-      await this.client.connect();
+      await waitForAbort(this.client.connect(), signal);
+      throwIfAborted(signal);
       if (this.subscribedTopics.length === 0 && this.subscribedTopicRegex === null) {
         throw new KafkaProtocolError('Subscribe to Kafka topics before polling');
       }
-      await this.heartbeatTask;
+      await waitForAbort(this.heartbeatTask ?? Promise.resolve(), signal);
+      throwIfAborted(signal);
+      await this.drainPendingRebalanceCallbacks();
+      throwIfAborted(signal);
       if (this.heartbeatError) {
         const error = this.heartbeatError;
         this.heartbeatError = undefined;
@@ -385,24 +415,46 @@ export class KafkaConsumer {
       }
       if (this.needsRejoin) {
         if (this.groupProtocol === 'consumer') {
-          await this.synchronizeConsumerGroup();
+          await this.synchronizeConsumerGroup(signal);
         } else {
-          await this.joinAndSync();
+          await this.joinAndSync(signal);
         }
       }
       while (this.currentAssignment.some(({ topic, partition }) =>
         !this.positions.has(partitionKey(topic, partition)))) {
         const assignmentRevision = this.assignmentRevision;
-        await this.loadPositions();
+        await this.loadPositions(true, signal);
         if (assignmentRevision === this.assignmentRevision && this.currentAssignment.some(({ topic, partition }) =>
           !this.positions.has(partitionKey(topic, partition)))) {
           throw new KafkaTransportError('Kafka consumer could not load positions for its assigned partitions');
         }
       }
-      return this.fetchAssignedPartitions();
+      await this.maybeAutoCommit(signal);
+      return this.fetchAssignedPartitions(signal);
     });
     this.pollQueue = operation.then(() => undefined, () => undefined);
     return operation;
+  }
+
+  async *records(options: KafkaConsumerPollOptions = {}): AsyncGenerator<KafkaConsumerRecord> {
+    while (!this.closed && !this.closing) {
+      let polled: readonly KafkaConsumerRecord[];
+      try {
+        polled = await this.poll(options);
+      } catch (cause) {
+        if (this.closed || this.closing) {
+          return;
+        }
+        throw cause;
+      }
+      for (const record of polled) {
+        yield record;
+      }
+    }
+  }
+
+  [Symbol.asyncIterator](): AsyncGenerator<KafkaConsumerRecord> {
+    return this.records();
   }
 
   async commit(offsets?: readonly KafkaConsumerOffsetCommit[]): Promise<void> {
@@ -413,7 +465,17 @@ export class KafkaConsumer {
     if (this.rebalanceCallbackDepth === 0) {
       await this.pollQueue;
     }
+    return this.commitOffsets(offsets);
+  }
+
+  private async commitOffsets(
+    offsets?: readonly KafkaConsumerOffsetCommit[],
+    signal?: AbortSignal,
+  ): Promise<void> {
     this.assertOpen();
+    if (this.lostCallbackDepth > 0) {
+      throw new KafkaTransportError('Cannot commit offsets for partitions that have been lost');
+    }
     if ((this.groupProtocol === 'classic' && this.generationId < 0) || this.memberId.length === 0 ||
       (this.groupProtocol === 'consumer' && this.memberEpoch <= 0)) {
       throw new KafkaTransportError('Join a Kafka consumer group before committing offsets');
@@ -478,7 +540,7 @@ export class KafkaConsumer {
       return;
     }
     const topicNames = [...offsetsByTopic.keys()];
-    const topicIds = await this.resolveTopicIds(topicNames);
+    const topicIds = await this.resolveTopicIds(topicNames, signal);
     const canUseTopicIds = topicNames.every((topic) => topicIds.has(topic));
     const topicNamesById = new Map([...topicIds].map(([name, topicId]) => [topicId, name]));
     const { response, apiVersion } = await this.requestCoordinatorWithVersion(
@@ -498,6 +560,7 @@ export class KafkaConsumer {
             partitions,
           })),
         }),
+      signal,
     );
     const commitResult = decodeOffsetCommitResponse(apiVersion, response.body);
     for (const topic of commitResult.topics) {
@@ -512,6 +575,15 @@ export class KafkaConsumer {
         }
       }
     }
+    this.lastSuccessfulCommitMs = Date.now();
+  }
+
+  private async maybeAutoCommit(signal?: AbortSignal): Promise<void> {
+    if (this.autoCommitIntervalMs === undefined || this.positions.size === 0 ||
+      Date.now() - this.lastSuccessfulCommitMs < this.autoCommitIntervalMs) {
+      return;
+    }
+    await this.commitOffsets(undefined, signal);
   }
 
   async close(): Promise<void> {
@@ -538,6 +610,14 @@ export class KafkaConsumer {
         operationFailed = true;
         operationError = error;
       }
+      if (!operationFailed) {
+        try {
+          await this.drainPendingRebalanceCallbacks();
+        } catch (error) {
+          callbackFailed = true;
+          callbackError = error;
+        }
+      }
       if (!operationFailed && !retainsClassicStaticMembership && this.currentAssignment.length > 0) {
         try {
           await this.notifyRebalanceListener('onPartitionsRevoked', this.currentAssignment);
@@ -551,7 +631,7 @@ export class KafkaConsumer {
           await this.leaveConsumerGroup();
         } else if (!retainsClassicStaticMembership && this.currentCoordinator &&
           this.memberId.length > 0 && this.generationId >= 0) {
-          const { response, apiVersion } = await this.client.requestBrokerWithVersion(
+          const { response, apiVersion } = await this.requestBrokerWithVersion(
             this.currentCoordinator,
             leaveGroupApiKey,
             { minimum: 0, maximum: 5 },
@@ -573,9 +653,12 @@ export class KafkaConsumer {
     } finally {
       this.closed = true;
       this.closing = false;
+      this.client.releaseConsumerConnections?.(this.connectionScope);
       this.currentAssignment = [];
       this.consumerGroupAssignment = [];
       this.unresolvedConsumerGroupAssignment = [];
+      this.pendingConsumerGroupAssignment = undefined;
+      this.pendingLostPartitions = [];
       this.positions.clear();
       this.positionLeaderEpochs.clear();
       this.seekRevisions.clear();
@@ -593,9 +676,10 @@ export class KafkaConsumer {
     }
   }
 
-  private async joinAndSync(): Promise<void> {
+  private async joinAndSync(signal?: AbortSignal): Promise<void> {
     this.stopHeartbeats();
-    await this.heartbeatTask;
+    await waitForAbort(this.heartbeatTask ?? Promise.resolve(), signal);
+    throwIfAborted(signal);
     this.heartbeatTask = undefined;
     let callbackFailed = false;
     let callbackError: unknown;
@@ -603,6 +687,7 @@ export class KafkaConsumer {
     if (previouslyAssigned.length > 0) {
       try {
         await this.notifyRebalanceListener('onPartitionsRevoked', previouslyAssigned);
+        throwIfAborted(signal);
       } catch (error) {
         callbackFailed = true;
         callbackError = error;
@@ -622,10 +707,14 @@ export class KafkaConsumer {
     let memberIdRetryUsed = false;
     while (true) {
       if (!this.currentCoordinator) {
-        this.currentCoordinator = await this.findCoordinator(retryDeadline);
+        this.currentCoordinator = await this.findCoordinator(retryDeadline, signal);
       }
-      const { response: joinResponse, apiVersion: joinApiVersion } = await this.client.requestBrokerWithVersion(
-        this.currentCoordinator,
+      const coordinator = this.currentCoordinator;
+      if (!coordinator) {
+        throw new KafkaTransportError('Kafka group coordinator is unavailable');
+      }
+      const requestJoinGroup = () => this.requestBrokerWithVersion(
+        coordinator,
         joinGroupApiKey,
         { minimum: this.groupInstanceId === null ? 1 : 5, maximum: 5 },
         (apiVersion) => encodeJoinGroupRequest(apiVersion, {
@@ -640,7 +729,36 @@ export class KafkaConsumer {
             metadata: encodeConsumerSubscriptionV0(this.subscribedTopics),
           }],
         }),
+        this.joinGroupMinimumTimeoutMs,
+        signal,
       );
+      let joinResult: Awaited<ReturnType<typeof requestJoinGroup>> | undefined;
+      try {
+        joinResult = await requestJoinGroup();
+      } catch (cause) {
+        throwIfAborted(signal);
+        if (!isKafkaTransportFailure(cause)) {
+          throw cause;
+        }
+        this.currentCoordinator = undefined;
+        lastCoordinatorError = cause instanceof Error
+          ? cause
+          : new KafkaTransportError('Kafka JoinGroup request failed', { cause });
+        const remainingMs = retryDeadline - Date.now();
+        if (remainingMs <= 0) {
+          break;
+        }
+        await waitForAbort(
+          new Promise<void>((resolve) => setTimeout(resolve, Math.min(retryBackoffMs, remainingMs))),
+          signal,
+        );
+        retryBackoffMs = Math.min(retryBackoffMs * 2, 1_000);
+        continue;
+      }
+      if (!joinResult) {
+        continue;
+      }
+      const { response: joinResponse, apiVersion: joinApiVersion } = joinResult;
       joined = decodeJoinGroupResponse(joinApiVersion, joinResponse.body);
       if (joined.errorCode === memberIdRequired && !memberIdRetryUsed && joined.memberId.length > 0) {
         memberIdRetryUsed = true;
@@ -655,7 +773,10 @@ export class KafkaConsumer {
         if (remainingMs <= 0) {
           break;
         }
-        await new Promise((resolve) => setTimeout(resolve, Math.min(retryBackoffMs, remainingMs)));
+        await waitForAbort(
+          new Promise<void>((resolve) => setTimeout(resolve, Math.min(retryBackoffMs, remainingMs))),
+          signal,
+        );
         retryBackoffMs = Math.min(retryBackoffMs * 2, 1_000);
         continue;
       }
@@ -676,6 +797,10 @@ export class KafkaConsumer {
     }
     this.memberId = joined.memberId;
     this.generationId = joined.generationId;
+    const coordinator = this.currentCoordinator;
+    if (!coordinator) {
+      throw new KafkaTransportError('Kafka group coordinator is unavailable after JoinGroup');
+    }
 
     let assignments: Array<{ memberId: string; assignment: Uint8Array }> = [];
     if (joined.leader === joined.memberId) {
@@ -684,7 +809,7 @@ export class KafkaConsumer {
         subscriptions.set(member.memberId, decodeConsumerSubscription(member.metadata).topics);
       }
       const topics = [...new Set([...subscriptions.values()].flat())];
-      const metadata = await this.client.fetchMetadata(topics);
+      const metadata = await waitForAbort(this.client.fetchMetadata(topics), signal);
       const planned = assignRangePartitions(metadata, subscriptions);
       assignments = [...planned.entries()].map(([memberId, memberTopics]) => ({
         memberId,
@@ -693,8 +818,8 @@ export class KafkaConsumer {
     }
     let synced: { readonly errorCode: number; readonly assignment: Uint8Array };
     if (this.groupInstanceId === null) {
-      const syncResponse = await this.client.requestBroker(
-        this.currentCoordinator,
+      const syncResponse = await this.requestBroker(
+        coordinator,
         syncGroupApiKey,
         { minimum: 0, maximum: 0 },
         encodeSyncGroupRequestV0({
@@ -703,11 +828,12 @@ export class KafkaConsumer {
           memberId: this.memberId,
           assignments,
         }),
+        signal,
       );
       synced = decodeSyncGroupResponseV0(syncResponse.body);
     } else {
-      const { response: syncResponse, apiVersion } = await this.client.requestBrokerWithVersion(
-        this.currentCoordinator,
+      const { response: syncResponse, apiVersion } = await this.requestBrokerWithVersion(
+        coordinator,
         syncGroupApiKey,
         { minimum: 3, maximum: 3 },
         (version) => encodeSyncGroupRequest(version, {
@@ -717,6 +843,8 @@ export class KafkaConsumer {
           groupInstanceId: this.groupInstanceId,
           assignments,
         }),
+        undefined,
+        signal,
       );
       const decodedSync = decodeSyncGroupResponse(apiVersion, syncResponse.body);
       synced = { errorCode: decodedSync.errorCode, assignment: decodedSync.assignment };
@@ -732,21 +860,25 @@ export class KafkaConsumer {
     this.startHeartbeats();
     try {
       await this.notifyRebalanceListener('onPartitionsAssigned', this.currentAssignment);
+      throwIfAborted(signal);
     } catch (error) {
       if (!callbackFailed) {
         callbackFailed = true;
         callbackError = error;
       }
     }
-    await this.loadPositions();
+    await this.loadPositions(true, signal);
     if (callbackFailed) {
       throw callbackError;
     }
   }
 
-  private async runConsumerGroupHeartbeats(): Promise<void> {
+  private async runConsumerGroupHeartbeats(allowCallbacks = true): Promise<void> {
+    if (!allowCallbacks && this.pendingConsumerGroupAssignment !== undefined) {
+      return;
+    }
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      if (this.unresolvedConsumerGroupAssignment.length > 0) {
+      if (allowCallbacks && this.unresolvedConsumerGroupAssignment.length > 0) {
         await this.refreshConsumerGroupAssignment();
       }
       const previouslyReportedAssignment = this.consumerGroupAssignment;
@@ -780,7 +912,7 @@ export class KafkaConsumer {
           continue;
         }
         if ([25, 69, 110].includes(response.errorCode)) {
-          await this.resetConsumerGroupMembership();
+          await this.resetConsumerGroupMembership(allowCallbacks);
           continue;
         }
         if (response.errorCode === 113) {
@@ -805,6 +937,14 @@ export class KafkaConsumer {
       this.consumerGroupJoined = true;
       this.lastReportedConsumerGroupTopicRegex = subscribedTopicRegex;
       if (response.assignment !== null) {
+        if (!allowCallbacks) {
+          this.pendingConsumerGroupAssignment = response.assignment.topicPartitions.map(({ topicId, partitions }) => ({
+            topicId,
+            partitions: [...partitions],
+          }));
+          this.needsRejoin = true;
+          return;
+        }
         await this.setConsumerGroupAssignment(response.assignment.topicPartitions);
       }
       const assignmentChanged = !consumerGroupAssignmentsEqual(
@@ -831,7 +971,7 @@ export class KafkaConsumer {
       this.currentCoordinator = await this.findCoordinator();
     }
     const minimumVersion = request.subscribedTopicRegex === null ? 0 : 1;
-    const { response, apiVersion } = await this.client.requestBrokerWithVersion(
+    const { response, apiVersion } = await this.requestBrokerWithVersion(
       this.currentCoordinator,
       consumerGroupHeartbeatApiKey,
       { minimum: minimumVersion, maximum: 1 },
@@ -990,6 +1130,20 @@ export class KafkaConsumer {
     }
   }
 
+  private async drainPendingRebalanceCallbacks(): Promise<void> {
+    const lostPartitions = this.pendingLostPartitions;
+    this.pendingLostPartitions = [];
+    if (lostPartitions.length > 0) {
+      await this.notifyRebalanceListener('onPartitionsLost', lostPartitions);
+    }
+    const assignment = this.pendingConsumerGroupAssignment;
+    this.pendingConsumerGroupAssignment = undefined;
+    if (assignment !== undefined) {
+      await this.setConsumerGroupAssignment(assignment);
+      this.needsRejoin = true;
+    }
+  }
+
   private async notifyRebalanceListener(
     event: keyof KafkaConsumerRebalanceListener,
     partitions: readonly KafkaConsumerPartition[],
@@ -1014,17 +1168,22 @@ export class KafkaConsumer {
     }
   }
 
-  private async loseCurrentAssignment(): Promise<void> {
+  private async loseCurrentAssignment(allowCallbacks = true): Promise<void> {
     const previouslyAssigned = this.currentAssignment;
     let callbackFailed = false;
     let callbackError: unknown;
-    if (previouslyAssigned.length > 0) {
+    if (previouslyAssigned.length > 0 && allowCallbacks) {
       try {
         await this.notifyRebalanceListener('onPartitionsLost', previouslyAssigned);
       } catch (error) {
         callbackFailed = true;
         callbackError = error;
       }
+    } else if (previouslyAssigned.length > 0) {
+      this.pendingLostPartitions = deduplicateConsumerAssignments([
+        ...this.pendingLostPartitions,
+        ...previouslyAssigned,
+      ]);
     }
     this.assignmentRevision += 1;
     this.currentAssignment = [];
@@ -1038,17 +1197,22 @@ export class KafkaConsumer {
     }
   }
 
-  private async resetConsumerGroupMembership(): Promise<void> {
+  private async resetConsumerGroupMembership(allowCallbacks = true): Promise<void> {
     const previouslyAssigned = this.currentAssignment;
     let callbackFailed = false;
     let callbackError: unknown;
-    if (previouslyAssigned.length > 0) {
+    if (previouslyAssigned.length > 0 && allowCallbacks) {
       try {
         await this.notifyRebalanceListener('onPartitionsLost', previouslyAssigned);
       } catch (error) {
         callbackFailed = true;
         callbackError = error;
       }
+    } else if (previouslyAssigned.length > 0) {
+      this.pendingLostPartitions = deduplicateConsumerAssignments([
+        ...this.pendingLostPartitions,
+        ...previouslyAssigned,
+      ]);
     }
     this.memberEpoch = 0;
     this.consumerGroupAssignment = [];
@@ -1083,18 +1247,43 @@ export class KafkaConsumer {
     this.consumerGroupJoined = false;
   }
 
-  private async findCoordinator(deadline = Date.now() + this.sessionTimeoutMs): Promise<KafkaCoordinator> {
+  private async findCoordinator(
+    deadline = Date.now() + this.sessionTimeoutMs,
+    signal?: AbortSignal,
+  ): Promise<KafkaCoordinator> {
     let backoffMs = 25;
     let lastCoordinatorError: Error | undefined;
     for (let attempt = 0; ; attempt += 1) {
       if (attempt > 0 && Date.now() >= deadline) {
         break;
       }
-      const response = await this.client.requestBootstrapBroker(
-        findCoordinatorApiKey,
-        { minimum: 0, maximum: 0 },
-        encodeFindCoordinatorRequestV0(this.groupId),
-      );
+      let response: Awaited<ReturnType<KafkaClient['requestBootstrapBroker']>>;
+      try {
+        response = await this.client.requestBootstrapBroker(
+          findCoordinatorApiKey,
+          { minimum: 0, maximum: 0 },
+          encodeFindCoordinatorRequestV0(this.groupId),
+          signal === undefined ? {} : { signal },
+        );
+      } catch (cause) {
+        throwIfAborted(signal);
+        if (!isKafkaTransportFailure(cause)) {
+          throw cause;
+        }
+        lastCoordinatorError = cause instanceof Error
+          ? cause
+          : new KafkaTransportError('Kafka coordinator lookup failed', { cause });
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          break;
+        }
+        await waitForAbort(
+          new Promise<void>((resolve) => setTimeout(resolve, Math.min(backoffMs, remainingMs))),
+          signal,
+        );
+        backoffMs = Math.min(backoffMs * 2, 1_000);
+        continue;
+      }
       const result = decodeFindCoordinatorResponseV0(response.body);
       if (result.errorCode === 0) {
         return result.coordinator;
@@ -1107,13 +1296,19 @@ export class KafkaConsumer {
       if (remainingMs <= 0) {
         break;
       }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(backoffMs, remainingMs)));
+      await waitForAbort(
+        new Promise<void>((resolve) => setTimeout(resolve, Math.min(backoffMs, remainingMs))),
+        signal,
+      );
       backoffMs = Math.min(backoffMs * 2, 1_000);
     }
     throw lastCoordinatorError ?? new KafkaProtocolError('Kafka coordinator lookup timed out');
   }
 
-  private async resolveTopicIds(topicNames: readonly string[]): Promise<ReadonlyMap<string, string>> {
+  private async resolveTopicIds(
+    topicNames: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<ReadonlyMap<string, string>> {
     const uniqueTopicNames = [...new Set(topicNames)];
     if (uniqueTopicNames.length === 0) {
       return new Map();
@@ -1124,24 +1319,24 @@ export class KafkaConsumer {
     if (uniqueTopicNames.every((topicName) => snapshotIds.has(topicName))) {
       return snapshotIds;
     }
-    const metadata = await this.client.fetchMetadata(uniqueTopicNames);
+    const metadata = await waitForAbort(this.client.fetchMetadata(uniqueTopicNames), signal);
     return new Map(metadata.topics.flatMap((topic) =>
       topic.name === null || topic.topicId === undefined ? [] : [[topic.name, topic.topicId] as const]));
   }
 
-  private async loadPositions(retryUnknownTopicId = true): Promise<void> {
+  private async loadPositions(retryUnknownTopicId = true, signal?: AbortSignal): Promise<void> {
     if (!this.currentCoordinator || this.currentAssignment.length === 0) {
       return;
     }
     const assignmentRevision = this.assignmentRevision;
     const assignedByTopic = groupAssignment(this.currentAssignment);
-    const topicIds = await this.resolveTopicIds(assignedByTopic.map(({ topic }) => topic));
+    const topicIds = await this.resolveTopicIds(assignedByTopic.map(({ topic }) => topic), signal);
     if (assignmentRevision !== this.assignmentRevision) {
       return;
     }
     const canUseTopicIds = assignedByTopic.every(({ topic }) => topicIds.has(topic));
     const topicNamesById = new Map([...topicIds].map(([name, topicId]) => [topicId, name]));
-    const { response, apiVersion } = await this.client.requestBrokerWithVersion(
+    const { response, apiVersion } = await this.requestBrokerWithVersion(
       this.currentCoordinator,
       offsetFetchApiKey,
       {
@@ -1166,7 +1361,9 @@ export class KafkaConsumer {
             ...topic,
             ...(version >= 10 ? { topicId: topicIds.get(topic.topic)! } : {}),
           })),
-        }),
+      }),
+      undefined,
+      signal,
     );
     const offsets = decodeOffsetFetchResponse(apiVersion, response.body);
     if (assignmentRevision !== this.assignmentRevision) {
@@ -1195,11 +1392,14 @@ export class KafkaConsumer {
       for (const partition of topic.partitions) {
         if (partition.errorCode !== 0) {
           if (partition.errorCode === unknownTopicId && apiVersion >= 10 && retryUnknownTopicId) {
-            await this.client.fetchMetadata(assignedByTopic.map(({ topic: name }) => name));
+            await waitForAbort(
+              this.client.fetchMetadata(assignedByTopic.map(({ topic: name }) => name)),
+              signal,
+            );
             if (assignmentRevision !== this.assignmentRevision) {
               return;
             }
-            return this.loadPositions(false);
+            return this.loadPositions(false, signal);
           }
           await this.handleCoordinatorError(partition.errorCode);
           throw brokerError(partition.errorCode, `OffsetFetch for ${topicName} partition ${partition.partitionIndex}`);
@@ -1227,7 +1427,7 @@ export class KafkaConsumer {
       }
     }
     if (topicsWithoutCommit.length > 0) {
-      const resetPositions = await this.fetchResetPositions(topicsWithoutCommit);
+      const resetPositions = await this.fetchResetPositions(topicsWithoutCommit, signal);
       if (assignmentRevision !== this.assignmentRevision) {
         return;
       }
@@ -1240,8 +1440,12 @@ export class KafkaConsumer {
 
   private async fetchResetPositions(
     partitions: readonly KafkaConsumerPartition[],
+    signal?: AbortSignal,
   ): Promise<Map<string, bigint>> {
-    const metadata = await this.client.fetchMetadata([...new Set(partitions.map(({ topic }) => topic))]);
+    const metadata = await waitForAbort(
+      this.client.fetchMetadata([...new Set(partitions.map(({ topic }) => topic))]),
+      signal,
+    );
     const topics = new Map(metadata.topics.map((topic) => [topic.name, topic]));
     const brokers = new Map(metadata.brokers.map((broker) => [broker.nodeId, broker]));
     const resetOffsets = await Promise.all(partitions.map(async (partition) => {
@@ -1258,7 +1462,7 @@ export class KafkaConsumer {
       if (!broker) {
         throw new KafkaProtocolError(`Kafka metadata has no address for leader ${partitionMetadata.leaderId}`);
       }
-      const { response, apiVersion } = await this.client.requestBrokerWithVersion(
+      const { response, apiVersion } = await this.requestBrokerWithVersion(
         broker,
         listOffsetsApiKey,
         { minimum: 1, maximum: 11 },
@@ -1275,6 +1479,8 @@ export class KafkaConsumer {
             }],
           }],
         }),
+        undefined,
+        signal,
       );
       const topicsResponse = decodeListOffsetsResponse(apiVersion, response.body).topics;
       const offsetResponse = topicsResponse.find(({ name }) => name === partition.topic)
@@ -1298,20 +1504,24 @@ export class KafkaConsumer {
     return new Map(resetOffsets);
   }
 
-  private async fetchAssignedPartitions(): Promise<readonly KafkaConsumerRecord[]> {
+  private async fetchAssignedPartitions(signal?: AbortSignal): Promise<readonly KafkaConsumerRecord[]> {
     try {
-      return await this.fetchAssignedPartitionsWithCurrentMetadata();
+      return await this.fetchAssignedPartitionsWithCurrentMetadata(signal);
     } catch (cause) {
+      throwIfAborted(signal);
       if (!(cause instanceof KafkaTransportError) &&
         (!(cause instanceof KafkaBrokerError) || !retriableFetchErrorCodes.has(cause.errorCode))) {
         throw cause;
       }
-      await this.client.fetchMetadata([...new Set(this.currentAssignment.map(({ topic }) => topic))]);
-      return this.fetchAssignedPartitionsWithCurrentMetadata();
+      await waitForAbort(
+        this.client.fetchMetadata([...new Set(this.currentAssignment.map(({ topic }) => topic))]),
+        signal,
+      );
+      return this.fetchAssignedPartitionsWithCurrentMetadata(signal);
     }
   }
 
-  private async fetchAssignedPartitionsWithCurrentMetadata(): Promise<readonly KafkaConsumerRecord[]> {
+  private async fetchAssignedPartitionsWithCurrentMetadata(signal?: AbortSignal): Promise<readonly KafkaConsumerRecord[]> {
     const activeAssignment = this.currentAssignment.filter(({ topic, partition }) =>
       !this.pausedPartitions.has(partitionKey(topic, partition)));
     if (activeAssignment.length === 0) {
@@ -1364,7 +1574,7 @@ export class KafkaConsumer {
 
     const results = await Promise.all([...partitionsByBroker.values()].map(async ({ broker, partitions }) => {
       const topics = groupAssignedFetchPartitions(partitions);
-      const { response, apiVersion } = await this.client.requestBrokerWithVersion(
+      const { response, apiVersion } = await this.requestBrokerWithVersion(
         broker,
         fetchApiKey,
         { minimum: 4, maximum: 18 },
@@ -1389,6 +1599,8 @@ export class KafkaConsumer {
             };
           }),
         }),
+        undefined,
+        signal,
       );
       const decoded = decodeFetchResponse(apiVersion, response.body);
       if (decoded.errorCode !== 0) {
@@ -1542,7 +1754,7 @@ export class KafkaConsumer {
 
     const resetPartitions = results.flatMap(({ resetPartitions: reset }) => reset);
     const resetOffsets = resetPartitions.length > 0
-      ? await this.fetchResetPositions(resetPartitions)
+      ? await this.fetchResetPositions(resetPartitions, signal)
       : new Map<string, bigint>();
     if (assignmentRevision !== this.assignmentRevision) {
       return [];
@@ -1582,20 +1794,26 @@ export class KafkaConsumer {
 
   private startHeartbeats(intervalMs = this.heartbeatIntervalMs): void {
     this.stopHeartbeats();
+    if (this.closed || this.closing) {
+      return;
+    }
     this.heartbeatTimer = setInterval(() => {
-      if (!this.heartbeatTask) {
-        void this.runHeartbeatNow();
+      if (this.closed || this.closing) {
+        return;
+      }
+      if (!this.heartbeatTask && this.pendingConsumerGroupAssignment === undefined) {
+        void this.runHeartbeatNow(false);
       }
     }, intervalMs);
   }
 
-  private runHeartbeatNow(): Promise<void> {
+  private runHeartbeatNow(allowCallbacks = true): Promise<void> {
     if (this.heartbeatTask) {
       return this.heartbeatTask;
     }
     const heartbeat = this.groupProtocol === 'consumer'
-      ? this.runConsumerGroupHeartbeats()
-      : this.sendHeartbeat();
+      ? this.runConsumerGroupHeartbeats(allowCallbacks)
+      : this.sendHeartbeat(allowCallbacks);
     const task = heartbeat.catch((cause: unknown) => {
       this.heartbeatError = cause instanceof Error
         ? cause
@@ -1610,8 +1828,9 @@ export class KafkaConsumer {
     return task;
   }
 
-  private async synchronizeConsumerGroup(): Promise<void> {
-    await this.runHeartbeatNow();
+  private async synchronizeConsumerGroup(signal?: AbortSignal): Promise<void> {
+    await waitForAbort(this.runHeartbeatNow(true), signal);
+    throwIfAborted(signal);
     if (this.heartbeatError) {
       const error = this.heartbeatError;
       this.heartbeatError = undefined;
@@ -1626,14 +1845,14 @@ export class KafkaConsumer {
     }
   }
 
-  private async sendHeartbeat(): Promise<void> {
+  private async sendHeartbeat(allowCallbacks = true): Promise<void> {
     if (!this.currentCoordinator || this.memberId.length === 0 || this.generationId < 0 || this.closed) {
       return;
     }
     try {
       let errorCode: number;
       if (this.groupInstanceId === null) {
-        const response = await this.client.requestBroker(
+        const response = await this.requestBroker(
           this.currentCoordinator,
           heartbeatApiKey,
           { minimum: 0, maximum: 0 },
@@ -1645,7 +1864,7 @@ export class KafkaConsumer {
         );
         errorCode = decodeHeartbeatResponseV0(response.body);
       } else {
-        const { response, apiVersion } = await this.client.requestBrokerWithVersion(
+        const { response, apiVersion } = await this.requestBrokerWithVersion(
           this.currentCoordinator,
           heartbeatApiKey,
           { minimum: 3, maximum: 4 },
@@ -1666,14 +1885,14 @@ export class KafkaConsumer {
         return;
       }
       if (errorCode === 22 || errorCode === 25) {
-        await this.handleCoordinatorError(errorCode);
+        await this.handleCoordinatorError(errorCode, allowCallbacks);
         return;
       }
       if (errorCode === 82 && this.groupInstanceId !== null) {
         this.memberId = '';
         this.generationId = -1;
         this.needsRejoin = false;
-        await this.loseCurrentAssignment();
+        await this.loseCurrentAssignment(allowCallbacks);
         this.heartbeatError = brokerError(errorCode, 'Heartbeat');
         return;
       }
@@ -1691,13 +1910,13 @@ export class KafkaConsumer {
     }
   }
 
-  private async handleCoordinatorError(errorCode: number): Promise<void> {
+  private async handleCoordinatorError(errorCode: number, allowCallbacks = true): Promise<void> {
     if (this.groupProtocol === 'consumer') {
       if (coordinatorErrorCodes.has(errorCode)) {
         this.currentCoordinator = undefined;
         this.needsRejoin = true;
       } else if ([25, 69, 110].includes(errorCode)) {
-        await this.resetConsumerGroupMembership();
+        await this.resetConsumerGroupMembership(allowCallbacks);
       } else if (errorCode === 113) {
         this.needsRejoin = true;
       }
@@ -1710,22 +1929,62 @@ export class KafkaConsumer {
       this.memberId = '';
       this.generationId = -1;
       this.needsRejoin = true;
-      await this.loseCurrentAssignment();
+      await this.loseCurrentAssignment(allowCallbacks);
     } else if (errorCode === 82 && this.groupInstanceId !== null) {
       this.memberId = '';
       this.generationId = -1;
       this.needsRejoin = false;
-      await this.loseCurrentAssignment();
+      await this.loseCurrentAssignment(allowCallbacks);
     } else if (errorCode === 27) {
       this.needsRejoin = true;
     }
+  }
+
+  private requestBroker(
+    broker: KafkaBroker,
+    apiKey: number,
+    supportedVersions: { readonly minimum: number; readonly maximum: number },
+    body: Uint8Array,
+    signal?: AbortSignal,
+  ) {
+    return this.client.requestBroker(
+      broker,
+      apiKey,
+      supportedVersions,
+      body,
+      {
+        connectionScope: this.connectionScope,
+        ...(signal === undefined ? {} : { signal }),
+      },
+    );
+  }
+
+  private requestBrokerWithVersion(
+    broker: KafkaBroker,
+    apiKey: number,
+    supportedVersions: { readonly minimum: number; readonly maximum: number },
+    bodyForVersion: (apiVersion: number) => Uint8Array,
+    minimumTimeoutMs?: number,
+    signal?: AbortSignal,
+  ) {
+    return this.client.requestBrokerWithVersion(
+      broker,
+      apiKey,
+      supportedVersions,
+      bodyForVersion,
+      {
+        connectionScope: this.connectionScope,
+        ...(minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs }),
+        ...(signal === undefined ? {} : { signal }),
+      },
+    );
   }
 
   private async requestCoordinator(apiKey: number, version: number, body: Uint8Array) {
     if (!this.currentCoordinator) {
       this.currentCoordinator = await this.findCoordinator();
     }
-    return this.client.requestBroker(
+    return this.requestBroker(
       this.currentCoordinator,
       apiKey,
       { minimum: version, maximum: version },
@@ -1737,15 +1996,18 @@ export class KafkaConsumer {
     apiKey: number,
     supportedVersions: { readonly minimum: number; readonly maximum: number },
     bodyForVersion: (apiVersion: number) => Uint8Array,
+    signal?: AbortSignal,
   ) {
     if (!this.currentCoordinator) {
-      this.currentCoordinator = await this.findCoordinator();
+      this.currentCoordinator = await this.findCoordinator(undefined, signal);
     }
-    return this.client.requestBrokerWithVersion(
+    return this.requestBrokerWithVersion(
       this.currentCoordinator,
       apiKey,
       supportedVersions,
       bodyForVersion,
+      undefined,
+      signal,
     );
   }
 
@@ -1754,6 +2016,36 @@ export class KafkaConsumer {
       throw new KafkaTransportError('Kafka consumer is closed');
     }
   }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason ?? new KafkaTransportError('Kafka consumer operation aborted');
+  }
+}
+
+function waitForAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return operation;
+  }
+  if (signal.aborted) {
+    void operation.catch(() => undefined);
+    return Promise.reject(signal.reason ?? new KafkaTransportError('Kafka consumer operation aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      reject(signal.reason ?? new KafkaTransportError('Kafka consumer operation aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    operation.then((value) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }, (cause: unknown) => {
+      signal.removeEventListener('abort', onAbort);
+      reject(cause);
+    });
+  });
 }
 
 function positiveOption(value: number, name: string): number {

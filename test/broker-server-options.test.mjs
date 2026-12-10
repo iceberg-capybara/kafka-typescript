@@ -84,6 +84,7 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
     [{ delegationTokenExpiryTimeMs: 0 }, /delegation token settings contain invalid values/u],
     [{ delegationTokenExpiryCheckIntervalMs: 0 }, /delegation token settings contain invalid values/u],
     [{ saslMechanisms: ['PLAIN'] }, /requires a plainSaslAuthenticator/u],
+    [{ saslMechanisms: ['SCRAM-SHA-256'] }, /authenticated broker configurations/u],
     [{ saslMechanisms: ['PLAIN'], plainSaslAuthenticator: () => 'User:alice' }, /requires broker TLS/u],
     [{ saslMechanisms: ['OAUTHBEARER'] }, /requires an oauthBearerAuthenticator/u],
     [{ saslMechanisms: ['OAUTHBEARER'], oauthBearerAuthenticator: () => 'User:alice' }, /requires broker TLS/u],
@@ -107,6 +108,9 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
       saslMechanisms: ['OAUTHBEARER'],
       oauthBearerAuthenticator: () => 'User:broker',
       interBrokerSasl: { mechanism: 'oauthbearer', token: 'broker-token' },
+      controllerTls: {
+        key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
+      },
     }, /requires an interBrokerPrincipal/u],
     [{ saslMechanisms: ['SCRAM-SHA-256', 'SCRAM-SHA-256'] }, /must be unique SCRAM/u],
     [{ interBrokerSasl: { mechanism: 'plain', username: 'broker', password: 'secret' } },
@@ -117,6 +121,9 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
         { nodeId: 2, host: 'broker-b', port: 9093 },
       ],
       saslMechanisms: ['SCRAM-SHA-256'],
+      controllerTls: {
+        key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
+      },
     }, /credentials are required when securing multiple brokers/u],
     [{ maxRequestBytes: 0 }, /request size limit must be a positive INT32/u],
     [{ maxUnauthenticatedRequestBytes: 0 }, /unauthenticated request size limit must be a positive INT32/u],
@@ -130,12 +137,16 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
     [{ maxConnectionsPerIp: 0x8000_0000 }, /connection limits must be non-negative INT32 values/u],
     [{ connectionsMaxIdleMs: -1 }, /connection limits must be non-negative INT32 values/u],
     [{ connectionsMaxIdleMs: 0x8000_0000 }, /connection limits must be non-negative INT32 values/u],
+    [{ responseWriteTimeoutMs: -1 }, /connection limits must be non-negative INT32 values/u],
+    [{ responseWriteTimeoutMs: 0x8000_0000 }, /connection limits must be non-negative INT32 values/u],
     [{ producerIdExpirationMs: 0 }, /producer ID expiration must be a positive INT32/u],
     [{ logSegmentBytes: 0 }, /log segment size must be a positive INT32/u],
     [{ logSegmentMs: 0n }, /log segment and retention settings are invalid/u],
     [{ logRetentionMs: -2n }, /log segment and retention settings are invalid/u],
     [{ logRetentionBytes: -2n }, /log segment and retention settings are invalid/u],
     [{ logRetentionCheckIntervalMs: 0 }, /log segment and retention settings are invalid/u],
+    [{ logAppendSyncIntervalMs: -1 }, /log segment and retention settings are invalid/u],
+    [{ logAppendSyncIntervalMs: 1001 }, /log segment and retention settings are invalid/u],
   ];
 
   for (const [options, message] of invalidOptions) {
@@ -143,10 +154,19 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
   }
 });
 
+test('broker startup requires controller mutual TLS on loopback', async () => {
+  const broker = new KafkaBrokerServer(base);
+  await assert.rejects(broker.start(), /controller listeners require mutual TLS with a trusted CA/u);
+  await broker.close();
+});
+
 test('broker server accepts PLAIN with a callback and broker TLS', () => {
   const server = new KafkaBrokerServer({
     ...base,
     tls: { key: 'test-private-key', cert: 'test-certificate' },
+    controllerTls: {
+      key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
+    },
     saslMechanisms: ['PLAIN'],
     plainSaslAuthenticator: ({ username }) => username === 'alice' ? 'User:alice' : null,
     interBrokerSasl: { mechanism: 'plain', username: 'broker', password: 'broker-secret' },
@@ -158,10 +178,24 @@ test('broker server accepts OAUTHBEARER with a validator and broker TLS', () => 
   const server = new KafkaBrokerServer({
     ...base,
     tls: { key: 'test-private-key', cert: 'test-certificate' },
+    controllerTls: {
+      key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
+    },
     saslMechanisms: ['OAUTHBEARER'],
     oauthBearerAuthenticator: async ({ token }) => token === 'broker-token' ? 'User:broker' : null,
     interBrokerSasl: { mechanism: 'oauthbearer', token: 'broker-token' },
     interBrokerPrincipal: 'User:broker',
+  });
+  assert.ok(server);
+});
+
+test('broker server requires trusted controller certificates when broker authentication is enabled', () => {
+  const server = new KafkaBrokerServer({
+    ...base,
+    saslMechanisms: ['SCRAM-SHA-256'],
+    controllerTls: {
+      key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
+    },
   });
   assert.ok(server);
 });
@@ -262,6 +296,17 @@ test('broker server response writes settle across socket lifecycle outcomes', as
   thrown.destroyed = false;
   thrown.write = () => { throw expectedError; };
   await assert.rejects(server.writeResponse(thrown, frame), expectedError);
+
+  const timeoutServer = new KafkaBrokerServer({ ...base, responseWriteTimeoutMs: 10 });
+  const stalled = new EventEmitter();
+  stalled.destroyed = false;
+  stalled.write = () => false;
+  stalled.destroy = () => {
+    stalled.destroyed = true;
+    stalled.emit('close');
+  };
+  await assert.rejects(timeoutServer.writeResponse(stalled, frame), /response write timed out/u);
+  assert.equal(stalled.destroyed, true);
 });
 
 test('broker server omits ACL operations and token HMAC when those features are disabled', () => {

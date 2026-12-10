@@ -1,3 +1,4 @@
+import { coordinatorNotAvailable, invalidRequest } from '../protocol/error-codes.js';
 import { KafkaProduceError, KafkaProtocolError } from '../errors.js';
 import { KafkaConnection } from '../network/kafka-connection.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
@@ -38,11 +39,11 @@ import type {
 } from './share-state-manager.js';
 
 const requestTimeoutMs = 5_000;
-const coordinatorNotAvailable = 15;
-const invalidRequest = 42;
+
+
 const interBrokerSaslApiVersions: readonly KafkaApiVersion[] = [
   { apiKey: saslHandshakeApiKey, minVersion: 0, maxVersion: 1 },
-  { apiKey: saslAuthenticateApiKey, minVersion: 0, maxVersion: 0 },
+  { apiKey: saslAuthenticateApiKey, minVersion: 0, maxVersion: 2 },
 ];
 
 export class KafkaShareStateClient {

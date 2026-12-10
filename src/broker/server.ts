@@ -1,19 +1,46 @@
+import {
+  brokerNotAvailable,
+  clusterAuthorizationFailed,
+  coordinatorNotAvailable,
+  featureUpdateFailed,
+  fencedLeaderEpoch,
+  groupAuthorizationFailed,
+  inconsistentGroupProtocol,
+  invalidConfig,
+  invalidGroupId,
+  invalidRequest,
+  invalidTopic,
+  kafkaStorageError,
+  leaderNotAvailable,
+  mismatchedEndpointType,
+  notController,
+  notLeaderOrFollower,
+  rebootstrapRequired,
+  requestTimedOut,
+  resourceNotFound,
+  topicAuthorizationFailed,
+  transactionalIdAuthorizationFailed,
+  unknownLeaderEpoch,
+  unknownTopicId,
+  unknownTopicOrPartition,
+  unsupportedEndpointType,
+  unsupportedVersion,
+} from '../protocol/error-codes.js';
 import { createServer, isIP, type Server, type Socket } from 'node:net';
-import { lookup } from 'node:dns/promises';
+
 import { createServer as createTlsServer, TLSSocket, type PeerCertificate, type TlsOptions } from 'node:tls';
 import { statfs } from 'node:fs/promises';
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+
 import { resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { debuglog } from 'node:util';
 import { KafkaConnection } from '../network/kafka-connection.js';
 import {
   KafkaBrokerError,
-  KafkaCorruptMessageError,
   KafkaMetadataCommitTimeoutError,
   KafkaProduceError,
   KafkaProtocolError,
 } from '../errors.js';
+import { KafkaSecurityApiHandler } from './security-api-handler.js';
 import { requestHeaderVersionForApi, responseHeaderVersionForApi } from '../protocol/frame.js';
 import { apiVersionsKey } from '../protocol/api-versions.js';
 import {
@@ -23,106 +50,35 @@ import {
   deleteTopicsApiKey,
 } from '../protocol/admin.js';
 import { metadataApiKey } from '../protocol/metadata.js';
-import {
-  decodeEnvelopeClientHostAddress,
-  decodeEnvelopeEmbeddedResponse,
-  decodeEnvelopePrincipal,
-  decodeEnvelopeRequest,
-  decodeEnvelopeResponse,
-  encodeEnvelopeClientHostAddress,
-  encodeEnvelopeEmbeddedRequest,
-  encodeEnvelopeEmbeddedResponse,
-  encodeEnvelopePrincipal,
-  encodeEnvelopeRequest,
-  encodeEnvelopeResponse,
-  envelopeApiKey,
-} from '../protocol/envelope.js';
-import { kafka44FeatureCapabilities } from '../protocol/features.js';
+import { decodeEnvelopeEmbeddedResponse, decodeEnvelopeResponse, encodeEnvelopeClientHostAddress, encodeEnvelopeEmbeddedRequest, encodeEnvelopePrincipal, encodeEnvelopeRequest, envelopeApiKey } from '../protocol/envelope.js';
 import {
   decodeUpdateFeaturesRequest,
   encodeUpdateFeaturesResponse,
   updateFeaturesApiKey,
 } from '../protocol/update-features.js';
-import {
-  aclsMaxVersion,
-  aclsMinVersion,
-  createAclsApiKey,
-  decodeCreateAclsRequest,
-  decodeDeleteAclsRequest,
-  decodeDescribeAclsRequest,
-  deleteAclsApiKey,
-  describeAclsApiKey,
-  encodeCreateAclsResponse,
-  encodeDeleteAclsResponse,
-  encodeDescribeAclsResponse,
-  type KafkaAclBinding,
-  type KafkaDeleteAclsFilterResult,
-} from '../protocol/acl.js';
-import {
-  alterClientQuotasApiKey,
-  clientQuotasMaxVersion,
-  clientQuotasMinVersion,
-  decodeAlterClientQuotasRequest,
-  decodeDescribeClientQuotasRequest,
-  describeClientQuotasApiKey,
-  encodeAlterClientQuotasResponse,
-  encodeDescribeClientQuotasResponse,
-  type KafkaAlterClientQuotasResult,
-  type KafkaClientQuotaEntityComponent,
-  type KafkaDescribeClientQuotasFilterComponent,
-} from '../protocol/client-quotas.js';
-import type { KafkaClientQuotaRecord } from '../protocol/metadata-record.js';
-import {
-  KafkaAclAuthorizer,
-  kafkaAclBindingKey,
-  kafkaAclFilterMatches,
-  kafkaAclOperations,
-  kafkaAclResourceTypes,
-  validateKafkaAclBinding,
-  validateKafkaAclFilter,
-  type KafkaAclAuthorizerOptions,
-} from './acl-authorizer.js';
+import { createAclsApiKey, deleteAclsApiKey, describeAclsApiKey } from '../protocol/acl.js';
+import { alterClientQuotasApiKey, describeClientQuotasApiKey } from '../protocol/client-quotas.js';
+
+import { KafkaAclAuthorizer, kafkaAclOperations, kafkaAclResourceTypes, type KafkaAclAuthorizerOptions } from './acl-authorizer.js';
 import {
   alterConfigsApiResponse,
   describeConfigsApiResponse,
   incrementalAlterConfigsApiResponse,
-  validateTopicConfigs,
 } from './config-api-handler.js';
 import { dispatchClusterManagementApiRequest as dispatchKafkaClusterManagementApiRequest } from './cluster-management-api-handler.js';
 import { dispatchRecordAndOffsetApiRequest as dispatchKafkaRecordAndOffsetApiRequest } from './record-offset-api-handler.js';
 import { dispatchTopicAdministrationApiRequest as dispatchKafkaTopicAdministrationApiRequest } from './topic-administration-api-handler.js';
+import { KafkaTopicAdminResponseHandler } from './topic-admin-response-handler.js';
+import { internalOffsetsTopic, produceApiResponse, type KafkaProduceApiHandlerContext } from './produce-api-handler.js';
+import { fetchApiResponse, type KafkaFetchApiHandlerContext } from './fetch-api-handler.js';
+import { listOffsetsApiResponse } from './list-offsets-api-handler.js';
 import {
-  alterUserScramCredentialsApiKey,
-  decodeAlterUserScramCredentialsRequest,
-  decodeDescribeUserScramCredentialsRequest,
-  describeUserScramCredentialsApiKey,
-  encodeAlterUserScramCredentialsResponse,
-  encodeDescribeUserScramCredentialsResponse,
-  type KafkaAlterUserScramCredentialsResult,
-  type KafkaScramMechanism,
-} from '../protocol/scram-admin.js';
-import {
-  createDelegationTokenApiKey,
-  createDelegationTokenMaxVersion,
-  createDelegationTokenMinVersion,
-  decodeCreateDelegationTokenRequest,
-  decodeDescribeDelegationTokenRequest,
-  decodeExpireDelegationTokenRequest,
-  decodeRenewDelegationTokenRequest,
-  describeDelegationTokenApiKey,
-  describeDelegationTokenMaxVersion,
-  describeDelegationTokenMinVersion,
-  encodeCreateDelegationTokenResponse,
-  encodeDescribeDelegationTokenResponse,
-  encodeExpireDelegationTokenResponse,
-  encodeRenewDelegationTokenResponse,
-  expireDelegationTokenApiKey,
-  expireDelegationTokenMaxVersion,
-  expireDelegationTokenMinVersion,
-  renewDelegationTokenApiKey,
-  renewDelegationTokenMaxVersion,
-  renewDelegationTokenMinVersion,
-} from '../protocol/delegation-token.js';
+  describeShareGroupOffsetsApiResponse,
+  shareOffsetIdentityKey,
+  type KafkaShareGroupPartitionOffsetRequest,
+} from './share-group-offsets-api-handler.js';
+import { alterUserScramCredentialsApiKey, describeUserScramCredentialsApiKey } from '../protocol/scram-admin.js';
+import { createDelegationTokenApiKey, describeDelegationTokenApiKey, expireDelegationTokenApiKey, renewDelegationTokenApiKey } from '../protocol/delegation-token.js';
 import {
   alterConfigsApiKey,
   describeConfigsApiKey,
@@ -173,17 +129,12 @@ import {
   type KafkaClientTelemetryClientContext,
   type KafkaClientTelemetryExporter,
 } from './client-telemetry-manager.js';
-import { generateKafkaUuid } from '../storage/storage-format.js';
 import {
   brokerHeartbeatApiKey,
   brokerRegistrationApiKey,
   unregisterBrokerApiKey,
-  decodeBrokerHeartbeatResponse,
-  encodeBrokerHeartbeatRequest,
   encodeUnregisterBrokerResponse,
-  type KafkaBrokerHeartbeatRequest,
   type KafkaBrokerHeartbeatResponse,
-  type KafkaBrokerRegistrationRequest,
 } from '../protocol/broker-lifecycle.js';
 import {
   controllerRegistrationApiKey,
@@ -208,27 +159,12 @@ import {
   pushTelemetryMaxVersion,
   pushTelemetryMinVersion,
 } from '../protocol/telemetry.js';
+import { produceApiKey } from '../protocol/produce.js';
 import {
-  decodeProduceRequest,
-  encodeProduceResponse,
-  produceApiKey,
-  type KafkaProducePartitionResponse,
-  type KafkaProduceTopicResponse,
-} from '../protocol/produce.js';
-import {
-  decodeListOffsetsRequest,
   decodeListOffsetsResponse,
   encodeListOffsetsRequest,
-  encodeListOffsetsResponse,
-  listOffsetsEarliestLocalTimestamp,
-  listOffsetsEarliestPendingUploadTimestamp,
-  listOffsetsEarliestTimestamp,
-  listOffsetsLatestTieredTimestamp,
   listOffsetsLatestTimestamp,
-  listOffsetsMaxTimestamp,
   listOffsetsApiKey,
-  type KafkaListOffsetsPartitionResponse,
-  type KafkaListOffsetsTopicResponse,
 } from '../protocol/list-offsets.js';
 import {
   decodeAlterShareGroupOffsetsRequest,
@@ -238,13 +174,9 @@ import {
   deleteShareGroupOffsetsApiKey,
   encodeAlterShareGroupOffsetsResponse,
   encodeDeleteShareGroupOffsetsResponse,
-  encodeDescribeShareGroupOffsetsResponse,
   type KafkaAlterShareGroupOffsetsResponse,
   type KafkaDeleteShareGroupOffsetsResponse,
   type KafkaDescribeShareGroupOffsetsRequestGroup,
-  type KafkaDescribeShareGroupOffsetsResponseGroup,
-  type KafkaDescribeShareGroupOffsetsResponsePartition,
-  type KafkaDescribeShareGroupOffsetsResponseTopic,
 } from '../protocol/share-offsets.js';
 import {
   decodeOffsetForLeaderEpochRequest,
@@ -315,24 +247,10 @@ import {
   type KafkaStreamsGroupTopologyDescriptionPlugin,
 } from './group-coordinator.js';
 import { KafkaReplicaManager } from './replica-manager.js';
-import {
-  createKafkaSaslSession,
-  handleSaslAuthenticate,
-  handleSaslHandshake,
-  type KafkaOAuthBearerAuthenticator,
-  type KafkaPlainSaslAuthenticator,
-  type KafkaSaslMechanismName,
-  type KafkaSaslSession,
-} from './scram-authenticator.js';
+import { getBrokerLifecycleEndpoints, KafkaBrokerLifecycleManager } from './broker-lifecycle-manager.js';
+import { type KafkaOAuthBearerAuthenticator, type KafkaPlainSaslAuthenticator, type KafkaSaslMechanismName, type KafkaSaslSession } from './scram-authenticator.js';
 import { authenticateKafkaConnection, type KafkaSASLOptions } from '../client/sasl.js';
-import type {
-  KafkaAccessControlEntryRecord,
-  KafkaDelegationTokenRecord,
-  KafkaRemoveAccessControlEntryRecord,
-  KafkaRemoveDelegationTokenRecord,
-  KafkaRemoveUserScramCredentialRecord,
-  KafkaUserScramCredentialRecord,
-} from '../protocol/metadata-record.js';
+import type { KafkaAccessControlEntryRecord, KafkaDelegationTokenRecord } from '../protocol/metadata-record.js';
 import { saslAuthenticateApiKey, saslHandshakeApiKey } from '../protocol/sasl.js';
 import {
   initProducerIdApiKey,
@@ -370,13 +288,15 @@ import {
   readShareGroupStateApiKey,
   readShareGroupStateSummaryApiKey,
   writeShareGroupStateApiKey,
-  type KafkaShareStateSummaryResponse,
 } from '../protocol/share-state.js';
 import {
   addOffsetsToTxnApiKey,
   addPartitionsToTxnApiKey,
+  addPartitionsToTxnApiMaxVersion,
+  decodeAddPartitionsToTxnResponse,
   decodeWriteTxnMarkersResponse,
   encodeKafkaTransactionMarkerBatch,
+  encodeAddPartitionsToTxnRequest,
   encodeWriteTxnMarkersRequest,
   endTxnApiKey,
   writeTxnMarkersApiKey,
@@ -402,96 +322,60 @@ import {
   endQuorumEpochApiKey,
 } from '../raft/epoch-protocol.js';
 import { voteApiKey } from '../raft/protocol.js';
-import {
-  decodeFetchRequest,
-  encodeFetchResponse,
-  fetchApiKey,
-  type KafkaFetchResponsePartition,
-  type KafkaFetchResponseTopic,
-} from '../protocol/fetch.js';
+import { fetchApiKey } from '../protocol/fetch.js';
 import {
   decodeBrokerRequest,
   decodeApiVersionsRequest,
   brokerApiVersions,
   controllerApiVersions,
-  decodeCreatePartitionsRequest,
-  decodeCreateTopicsRequest,
-  decodeDeleteTopicsRequest,
-  decodeDeleteRecordsRequest,
   decodeMetadataRequest,
   encodeApiVersionsResponse,
-  encodeCreatePartitionsResponse,
-  encodeCreateTopicsResponse,
-  encodeDeleteTopicsResponse,
-  encodeDeleteRecordsResponse,
   encodeMetadataResponse,
 } from './protocol.js';
 
-const unknownTopicOrPartition = 3;
-const offsetOutOfRange = 1;
-const unsupportedVersion = 35;
-const rebootstrapRequired = 129;
-const invalidRecord = 87;
-const corruptMessage = 2;
-const invalidRequest = 42;
-const messageTooLarge = 10;
-const invalidGroupId = 24;
-const staleBrokerEpoch = 77;
-const duplicateBrokerRegistration = 121;
-const policyViolation = 44;
-const kafkaStorageError = 56;
-const topicAuthorizationFailed = 29;
-const groupAuthorizationFailed = 30;
-const inconsistentGroupProtocol = 23;
-const clusterAuthorizationFailed = 31;
-const brokerNotAvailable = 8;
-const mismatchedEndpointType = 114;
-const unsupportedEndpointType = 115;
-const transactionalIdAuthorizationFailed = 53;
-const notController = 41;
-const featureUpdateFailed = 96;
-const requestTimedOut = 7;
-const duplicateSequenceNumber = 46;
-const invalidTopic = 17;
-const notEnoughReplicas = 19;
-const notEnoughReplicasAfterAppend = 20;
-const topicAlreadyExists = 36;
-const invalidPartitions = 37;
-const invalidReplicationFactor = 38;
-const invalidReplicaAssignment = 39;
-const invalidConfig = 40;
-const unknownTopicId = 100;
-const offsetNotAvailable = 78;
-const coordinatorNotAvailable = 15;
-const fetchSessionIdNotFound = 70;
-const leaderNotAvailable = 5;
-const notLeaderOrFollower = 6;
-const fencedLeaderEpoch = 74;
-const unknownLeaderEpoch = 75;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const defaultPort = 9092;
-const resourceNotFound = 91;
-const duplicateResource = 92;
-const unacceptableCredential = 93;
-const throttlingQuotaExceeded = 89;
-const delegationTokenAuthDisabled = 61;
-const delegationTokenNotFound = 62;
-const delegationTokenOwnerMismatch = 63;
-const delegationTokenRequestNotAllowed = 64;
-const delegationTokenAuthorizationFailed = 65;
-const delegationTokenExpired = 66;
-const invalidPrincipalType = 67;
-const scramMinimumIterations = 4_096;
-const scramMaximumIterations = 16_384;
+
+
+
+
+
+
+
+
+
+
+
+
 const defaultDelegationTokenMaxLifetimeMs = 7 * 24 * 60 * 60 * 1_000;
 const defaultDelegationTokenExpiryTimeMs = 24 * 60 * 60 * 1_000;
 const defaultDelegationTokenExpiryCheckIntervalMs = 60 * 60 * 1_000;
-const brokerRegistrationApiVersion = 4;
-const brokerHeartbeatApiVersion = 2;
-const brokerHeartbeatIntervalMs = 2_000;
-const brokerLifecycleTimeoutMs = 30_000;
 const brokerStartupDebug = debuglog('kafka:broker-startup');
 const brokerRequestDebug = debuglog('kafka:broker-request');
-const brokerSessionTimeoutMs = 9_000;
 const defaultMaxRequestBytes = 100 * 1024 * 1024;
 const defaultMaxUnauthenticatedRequestBytes = 1024 * 1024;
 const defaultMaxBufferedRequestBytes = 512 * 1024 * 1024;
@@ -503,34 +387,11 @@ const defaultMaxConnections = 10_000;
 const defaultMaxConnectionsPerIp = 1_000;
 const defaultConnectionsMaxIdleMs = 10 * 60 * 1_000;
 const defaultRequestReceiveTimeoutMs = 5 * 60 * 1_000;
-const maxPartitionsPerRequest = 10_000;
-const internalOffsetsTopic = '__consumer_offsets';
-
+const defaultResponseWriteTimeoutMs = 30_000;
 const internalTopicNames = new Set([internalOffsetsTopic, '__transaction_state', '__share_group_state']);
 const clusterResourceName = 'kafka-cluster';
 const defaultReplicaLagTimeMaxMs = 30_000;
 const ZERO_TOPIC_ID = Buffer.alloc(16).toString('base64url');
-const listOffsetsTimestampMinVersions = new Map<bigint, number>([
-  [listOffsetsEarliestTimestamp, 1],
-  [listOffsetsLatestTimestamp, 1],
-  [listOffsetsMaxTimestamp, 7],
-  [listOffsetsEarliestLocalTimestamp, 8],
-  [listOffsetsLatestTieredTimestamp, 9],
-  [listOffsetsEarliestPendingUploadTimestamp, 11],
-]);
-
-function isUnsupportedListOffsetsTimestamp(apiVersion: number, timestamp: bigint): boolean {
-  if (timestamp >= 0n) {
-    return false;
-  }
-  const minimumVersion = listOffsetsTimestampMinVersions.get(timestamp);
-  return minimumVersion === undefined || apiVersion < minimumVersion;
-}
-
-function shareOffsetIdentityKey(topicId: string, partitionIndex: number): string {
-  return topicId + '\u0000' + String(partitionIndex);
-}
-
 export interface KafkaBrokerServerOptions {
   readonly host?: string;
   readonly port?: number;
@@ -554,7 +415,9 @@ export interface KafkaBrokerServerOptions {
   readonly maxConnections?: number;
   readonly maxConnectionsPerIp?: number;
   readonly connectionsMaxIdleMs?: number;
+  readonly connectionsMaxReauthMs?: number;
   readonly requestReceiveTimeoutMs?: number;
+  readonly responseWriteTimeoutMs?: number;
   readonly producerIdExpirationMs?: number;
   readonly maxTransactionTimeoutMs?: number;
   readonly transaction2PcEnabled?: boolean;
@@ -563,6 +426,7 @@ export interface KafkaBrokerServerOptions {
   readonly logRetentionMs?: bigint;
   readonly logRetentionBytes?: bigint;
   readonly logRetentionCheckIntervalMs?: number;
+  readonly logAppendSyncIntervalMs?: number;
   readonly metadataSnapshotMaxRecordBytesBetweenSnapshots?: bigint;
   readonly metadataSnapshotMaxIntervalMs?: bigint;
   readonly shareCoordinatorSnapshotUpdateRecordsPerSnapshot?: number;
@@ -600,7 +464,6 @@ export interface KafkaBrokerServerOptions {
   readonly delegationTokenExpiryTimeMs?: number;
   readonly delegationTokenExpiryCheckIntervalMs?: number;
 }
-
 export type KafkaBrokerTlsOptions = TlsOptions;
 
 export type { KafkaBrokerRequestEvent } from './connection-manager.js';
@@ -637,6 +500,45 @@ export class KafkaBrokerServer {
   private shareFetchManager: KafkaShareFetchManager | undefined;
   private controller: KafkaRaftController | undefined;
   private groupCoordinator: KafkaGroupCoordinator | undefined;
+  private readonly produceApiContext: KafkaProduceApiHandlerContext = {
+    nodeId: () => this.nodeId,
+    autoCreateTopics: () => this.autoCreateTopics,
+    defaultPartitions: () => this.defaultPartitions,
+    minInSyncReplicas: () => this.minInSyncReplicas,
+    clusterResourceName,
+    clientQuotaManager: this.clientQuotaManager,
+    brokerMetadata: () => this.brokerMetadata(),
+    hasCurrentMetadataLeader: () => this.requireController().hasCurrentMetadataLeader,
+    isAuthorized: (principal, clientHost, resourceType, resourceName, operation) =>
+      this.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
+    requireLogManager: () => this.requireLogManager(),
+    requireTransactionManager: () => this.requireTransactionManager(),
+    ensureTransactionPartition: (transactionalId, producerId, producerEpoch, topic, partition) =>
+      this.ensureTransactionPartition(transactionalId, producerId, producerEpoch, topic, partition),
+    refreshInSyncReplicas: (topic, partition, metadata, partitionLog, logManager) =>
+      this.refreshInSyncReplicas(topic, partition, metadata, partitionLog, logManager),
+    waitForHighWatermark: (logManager, partitionLog, offset, timeoutMs, signal) =>
+      this.waitForHighWatermark(logManager, partitionLog, offset, timeoutMs, signal),
+  };
+  private readonly topicAdminResponseHandler: KafkaTopicAdminResponseHandler;
+  private readonly securityApiHandler: KafkaSecurityApiHandler;
+  private readonly fetchApiContext: KafkaFetchApiHandlerContext = {
+    nodeId: () => this.nodeId,
+    maxResponseBytes: () => this.maxResponseBytes,
+    clusterResourceName,
+    clientQuotaManager: this.clientQuotaManager,
+    brokerMetadata: () => this.brokerMetadata(),
+    hasCurrentMetadataLeader: () => this.requireController().hasCurrentMetadataLeader,
+    isAuthorized: (principal, clientHost, resourceType, resourceName, operation) =>
+      this.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
+    requireLogManager: () => this.requireLogManager(),
+    fetchResponseDataBytesLimit: () => this.fetchResponseDataBytesLimit(),
+    fetchResponseReservationBytes: () => this.fetchResponseReservationBytes(),
+    recordFollowerFetch: (topic, partition, replicaId, fetchOffset, logStartOffset, metadata, partitionLog, logManager) =>
+      this.recordFollowerFetch(
+        topic, partition, replicaId, fetchOffset, logStartOffset, metadata, partitionLog, logManager,
+      ),
+  };
   private readonly transactionApiContext: KafkaTransactionApiContext = {
     errors: {
       clusterAuthorizationFailed,
@@ -658,6 +560,8 @@ export class KafkaBrokerServer {
     requireLogManager: () => this.requireLogManager(),
     requireProducerIdManager: () => this.requireProducerIdManager(),
     requireTransactionManager: () => this.requireTransactionManager(),
+    ensureTransactionPartition: (transactionalId, producerId, producerEpoch, topic, partition) =>
+      this.ensureTransactionPartition(transactionalId, producerId, producerEpoch, topic, partition),
     appendTransactionMarkerPartitions: (logManager, marker, signal) =>
       this.appendTransactionMarkerPartitions(logManager, marker, signal),
   };
@@ -717,9 +621,6 @@ export class KafkaBrokerServer {
   };
   private replicaManager: KafkaReplicaManager | undefined;
   private startTask: Promise<void> | undefined;
-  private scramCredentialAlterationTail: Promise<void> = Promise.resolve();
-  private aclAlterationTail: Promise<void> = Promise.resolve();
-  private clientQuotaAlterationTail: Promise<void> = Promise.resolve();
   private controllerForwardCorrelationId = 0;
   private readonly replicaFetchOffsets = new Map<string, Map<number, bigint>>();
   private readonly replicaLogStartOffsets = new Map<string, Map<number, bigint>>();
@@ -752,7 +653,9 @@ export class KafkaBrokerServer {
   private readonly maxConnections: number;
   private readonly maxConnectionsPerIp: number;
   private readonly connectionsMaxIdleMs: number;
+  private readonly connectionsMaxReauthMs: number;
   private readonly requestReceiveTimeoutMs: number;
+  private readonly responseWriteTimeoutMs: number;
   private readonly producerIdExpirationMs: number;
   private readonly maxTransactionTimeoutMs: number;
   private readonly transaction2PcEnabled: boolean;
@@ -761,6 +664,7 @@ export class KafkaBrokerServer {
   private readonly logRetentionMs: bigint;
   private readonly logRetentionBytes: bigint;
   private readonly logRetentionCheckIntervalMs: number;
+  private readonly logAppendSyncIntervalMs: number;
   private readonly shareCoordinatorSnapshotUpdateRecordsPerSnapshot: number;
   private readonly shareCoordinatorStateTopicPruneIntervalMs: number;
   private readonly shareCoordinatorColdPartitionSnapshotIntervalMs: number;
@@ -775,16 +679,24 @@ export class KafkaBrokerServer {
   private readonly delegationTokenExpiryCheckIntervalMs: number;
   private delegationTokenExpiryTimer: ReturnType<typeof setInterval> | undefined;
   private delegationTokenExpiryTask: Promise<void> | undefined;
-  private delegationTokenAlterationTail: Promise<void> = Promise.resolve();
   private closing = false;
   private closeTask: Promise<void> | undefined;
-  private brokerEpochValue: bigint | undefined;
-  private brokerLastSuccessfulHeartbeatAt = 0;
-  private brokerHeartbeatTask: Promise<void> | undefined;
-  private brokerHeartbeatStopRequested = true;
-  private brokerHeartbeatStopWake: (() => void) | undefined;
-  private brokerReadyToUnfence = false;
-  private brokerFenced = true;
+  private readonly brokerLifecycle: KafkaBrokerLifecycleManager;
+
+  private get brokerEpochValue(): bigint | undefined { return this.brokerLifecycle.brokerEpochValue; }
+  private set brokerEpochValue(value: bigint | undefined) { this.brokerLifecycle.brokerEpochValue = value; }
+  private get brokerLastSuccessfulHeartbeatAt(): number { return this.brokerLifecycle.brokerLastSuccessfulHeartbeatAt; }
+  private set brokerLastSuccessfulHeartbeatAt(value: number) { this.brokerLifecycle.brokerLastSuccessfulHeartbeatAt = value; }
+  private get brokerHeartbeatTask(): Promise<void> | undefined { return this.brokerLifecycle.brokerHeartbeatTask; }
+  private set brokerHeartbeatTask(value: Promise<void> | undefined) { this.brokerLifecycle.brokerHeartbeatTask = value; }
+  private get brokerHeartbeatStopRequested(): boolean { return this.brokerLifecycle.brokerHeartbeatStopRequested; }
+  private set brokerHeartbeatStopRequested(value: boolean) { this.brokerLifecycle.brokerHeartbeatStopRequested = value; }
+  private get brokerHeartbeatStopWake(): (() => void) | undefined { return this.brokerLifecycle.brokerHeartbeatStopWake; }
+  private set brokerHeartbeatStopWake(value: (() => void) | undefined) { this.brokerLifecycle.brokerHeartbeatStopWake = value; }
+  private get brokerReadyToUnfence(): boolean { return this.brokerLifecycle.brokerReadyToUnfence; }
+  private set brokerReadyToUnfence(value: boolean) { this.brokerLifecycle.brokerReadyToUnfence = value; }
+  private get brokerFenced(): boolean { return this.brokerLifecycle.brokerFenced; }
+  private set brokerFenced(value: boolean) { this.brokerLifecycle.brokerFenced = value; }
 
   constructor(private readonly options: KafkaBrokerServerOptions) {
     this.clientTelemetryManager = new KafkaClientTelemetryManager({
@@ -830,7 +742,9 @@ export class KafkaBrokerServer {
     this.maxConnections = options.maxConnections ?? defaultMaxConnections;
     this.maxConnectionsPerIp = options.maxConnectionsPerIp ?? defaultMaxConnectionsPerIp;
     this.connectionsMaxIdleMs = options.connectionsMaxIdleMs ?? defaultConnectionsMaxIdleMs;
+    this.connectionsMaxReauthMs = options.connectionsMaxReauthMs ?? 0;
     this.requestReceiveTimeoutMs = options.requestReceiveTimeoutMs ?? defaultRequestReceiveTimeoutMs;
+    this.responseWriteTimeoutMs = options.responseWriteTimeoutMs ?? defaultResponseWriteTimeoutMs;
     this.producerIdExpirationMs = options.producerIdExpirationMs ?? 86_400_000;
     this.maxTransactionTimeoutMs = options.maxTransactionTimeoutMs ?? 900_000;
     this.transaction2PcEnabled = options.transaction2PcEnabled ?? false;
@@ -839,6 +753,7 @@ export class KafkaBrokerServer {
     this.logRetentionMs = options.logRetentionMs ?? 604_800_000n;
     this.logRetentionBytes = options.logRetentionBytes ?? -1n;
     this.logRetentionCheckIntervalMs = options.logRetentionCheckIntervalMs ?? 300_000;
+    this.logAppendSyncIntervalMs = options.logAppendSyncIntervalMs ?? 1;
     this.shareCoordinatorSnapshotUpdateRecordsPerSnapshot = options.shareCoordinatorSnapshotUpdateRecordsPerSnapshot ??
       defaultShareStateSnapshotUpdateRecordsPerSnapshot;
     this.shareCoordinatorStateTopicPruneIntervalMs = options.shareCoordinatorStateTopicPruneIntervalMs ??
@@ -851,6 +766,27 @@ export class KafkaBrokerServer {
     this.brokerTls = clientTlsOptions(options.tls);
     this.controllerTls = clientTlsOptions(options.controllerTls ?? options.tls);
     this.saslMechanisms = [...(options.saslMechanisms ?? [])];
+    this.brokerLifecycle = new KafkaBrokerLifecycleManager({
+      nodeId: () => this.nodeId,
+      address: () => this.address,
+      brokers: () => this.brokers,
+      securityProtocol: () => {
+        const secure = this.brokerTls !== undefined;
+        return this.saslMechanisms.length > 0 ? (secure ? 3 : 2) : (secure ? 1 : 0);
+      },
+      controllerTls: () => this.controllerTls,
+      isClosing: () => this.closing,
+      getControllerEndpoints: (controller, logManager) => this.brokerLifecycleEndpoints(controller, logManager),
+      sendHeartbeat: (logManager, controller, wantFence, wantShutDown) =>
+        this.sendBrokerHeartbeat(logManager, controller, wantFence, wantShutDown),
+      onFenced: (fenced, previous) => {
+        if (fenced && !previous) {
+          for (const socket of this.brokerSockets) {
+            socket.destroy();
+          }
+        }
+      },
+    });
     if (options.tlsClientPrincipalMapper !== undefined && typeof options.tlsClientPrincipalMapper !== 'function') {
       throw new KafkaProtocolError('Kafka TLS client principal mapper must be a function');
     }
@@ -970,12 +906,12 @@ export class KafkaBrokerServer {
     const authenticatedBrokerIdentityEnabled = this.saslMechanisms.length > 0 ||
       options.tlsClientPrincipalMapper !== undefined;
     const controllerMutualTlsRequired = !isLoopbackBindHost(this.controllerBindHost) ||
-      (this.aclAuthorizer !== undefined && authenticatedBrokerIdentityEnabled);
+      authenticatedBrokerIdentityEnabled;
     if (controllerMutualTlsRequired &&
       (controllerTlsOptions === undefined || controllerTlsOptions.requestCert !== true ||
         controllerTlsOptions.rejectUnauthorized === false || controllerTlsOptions.ca === undefined)) {
       throw new KafkaProtocolError(
-        'Kafka controller listeners require mutual TLS with a trusted CA for remote access or ACL-authenticated clients',
+        'Kafka controller listeners require mutual TLS with a trusted CA for remote access or authenticated broker configurations',
       );
     }
     if (options.interBrokerSasl !== undefined) {
@@ -1036,8 +972,13 @@ export class KafkaBrokerServer {
       this.maxConnectionsPerIp < 0 || this.maxConnectionsPerIp > 0x7fff_ffff ||
       !Number.isSafeInteger(this.connectionsMaxIdleMs) || this.connectionsMaxIdleMs < 0 ||
       this.connectionsMaxIdleMs > 0x7fff_ffff || !Number.isSafeInteger(this.requestReceiveTimeoutMs) ||
-      this.requestReceiveTimeoutMs < 0 || this.requestReceiveTimeoutMs > 0x7fff_ffff) {
+      this.requestReceiveTimeoutMs < 0 || this.requestReceiveTimeoutMs > 0x7fff_ffff ||
+      !Number.isSafeInteger(this.responseWriteTimeoutMs) || this.responseWriteTimeoutMs < 0 ||
+      this.responseWriteTimeoutMs > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka connection limits must be non-negative INT32 values');
+    }
+    if (!Number.isSafeInteger(this.connectionsMaxReauthMs) || this.connectionsMaxReauthMs < 0) {
+      throw new KafkaProtocolError('Kafka SASL re-authentication lifetime must be a non-negative safe integer');
     }
     if (!Number.isSafeInteger(this.producerIdExpirationMs) || this.producerIdExpirationMs < 1 ||
       this.producerIdExpirationMs > 0x7fff_ffff) {
@@ -1051,7 +992,9 @@ export class KafkaBrokerServer {
       this.logRetentionMs < -1n || this.logRetentionMs > 0x7fff_ffff_ffff_ffffn ||
       this.logRetentionBytes < -1n || this.logRetentionBytes > 0x7fff_ffff_ffff_ffffn ||
       !Number.isSafeInteger(this.logRetentionCheckIntervalMs) || this.logRetentionCheckIntervalMs < 1 ||
-      this.logRetentionCheckIntervalMs > 0x7fff_ffff) {
+      this.logRetentionCheckIntervalMs > 0x7fff_ffff ||
+      !Number.isSafeInteger(this.logAppendSyncIntervalMs) || this.logAppendSyncIntervalMs < 0 ||
+      this.logAppendSyncIntervalMs > 1000) {
       throw new KafkaProtocolError('Kafka log segment and retention settings are invalid');
     }
     if (!Number.isSafeInteger(this.shareCoordinatorSnapshotUpdateRecordsPerSnapshot) ||
@@ -1067,6 +1010,24 @@ export class KafkaBrokerServer {
       this.shareCoordinatorWriteTimeoutMs < 1 || this.shareCoordinatorWriteTimeoutMs > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka share-state snapshot, prune, and write limits are invalid');
     }
+    this.topicAdminResponseHandler = new KafkaTopicAdminResponseHandler({
+      clusterResourceName,
+      defaultPartitions: () => this.defaultPartitions,
+      defaultReplicationFactor: () => this.defaultReplicationFactor,
+      brokers: () => this.brokers,
+      nodeId: () => this.nodeId,
+      isValidTopicName,
+      isInternalTopic: (name) => internalTopicNames.has(name),
+      clientQuotaManager: this.clientQuotaManager,
+      requireLogManager: () => this.requireLogManager(),
+      requireController: () => this.requireController(),
+      isAuthorized: (principal, clientHost, resourceType, resourceName, operation) =>
+        this.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
+      logStartOffsetLowWatermark: (topic, partition, metadata, partitionLog, logManager) =>
+        this.logStartOffsetLowWatermark(topic, partition, metadata, partitionLog, logManager),
+      waitForLogStartOffset: (topic, partition, offset, metadata, partitionLog, logManager, deadline, signal) =>
+        this.waitForLogStartOffset(topic, partition, offset, metadata, partitionLog, logManager, deadline, signal),
+    });
     this.connectionManager = new KafkaBrokerConnectionManager({
       maxRequestBytes: this.maxRequestBytes,
       maxUnauthenticatedRequestBytes: this.maxUnauthenticatedRequestBytes,
@@ -1077,6 +1038,7 @@ export class KafkaBrokerServer {
       maxConnectionsPerIp: this.maxConnectionsPerIp,
       connectionsMaxIdleMs: this.connectionsMaxIdleMs,
       requestReceiveTimeoutMs: this.requestReceiveTimeoutMs,
+      responseWriteTimeoutMs: this.responseWriteTimeoutMs,
       saslMechanisms: this.saslMechanisms,
       clientQuotaManager: this.clientQuotaManager,
       clientTelemetryManager: this.clientTelemetryManager,
@@ -1092,6 +1054,24 @@ export class KafkaBrokerServer {
       dispatch: (request, signal, listener, clientHost, connectionId, saslSession, quotaContext) =>
         this.dispatch(request, signal, listener, clientHost, connectionId, saslSession, quotaContext),
       acceptWithQuota: (socket, listener) => this.acceptWithQuota(socket, listener),
+    });
+    this.securityApiHandler = new KafkaSecurityApiHandler({
+      plainSaslAuthenticator: options.plainSaslAuthenticator,
+      oauthBearerAuthenticator: options.oauthBearerAuthenticator,
+      connectionsMaxReauthMs: this.connectionsMaxReauthMs,
+      delegationTokenSecretKey: () => this.delegationTokenSecretKey,
+      delegationTokenMaxLifetimeMs: this.delegationTokenMaxLifetimeMs,
+      delegationTokenExpiryTimeMs: this.delegationTokenExpiryTimeMs,
+      requireLogManager: () => this.requireLogManager(),
+      requireController: () => this.requireController(),
+      isAuthorized: (principal, clientHost, resourceType, resourceName, operation) =>
+        this.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
+      forwardControllerRequest: (apiKey, apiVersion, body, endpoint, forwardContext) =>
+        this.forwardControllerRequest(apiKey, apiVersion, body, endpoint, forwardContext),
+      forwardScramAlterRequest: (body, broker) => this.forwardScramAlterRequest(body, broker),
+      brokerAddresses: () => this.brokerAddresses(),
+      dispatch: (request, signal, listener, clientHost, connectionId, saslSession, quotaContext) =>
+        this.dispatch(request, signal, listener, clientHost, connectionId, saslSession, quotaContext),
     });
   }
 
@@ -1132,11 +1112,14 @@ export class KafkaBrokerServer {
     if (this.closing) {
       throw new KafkaProtocolError('Kafka broker server is already started');
     }
-    this.brokerHeartbeatStopRequested = false;
-    this.brokerReadyToUnfence = false;
-    this.brokerFenced = true;
-    this.brokerEpochValue = undefined;
-    this.brokerLastSuccessfulHeartbeatAt = 0;
+    const controllerTlsOptions = this.options.controllerTls ?? this.options.tls;
+    if (controllerTlsOptions?.requestCert !== true || controllerTlsOptions.rejectUnauthorized === false ||
+      controllerTlsOptions.ca === undefined) {
+      throw new KafkaProtocolError(
+        'Kafka controller listeners require mutual TLS with a trusted CA on every bind address',
+      );
+    }
+    this.brokerLifecycle.reset();
     const logManagerStartedAt = Date.now();
     brokerStartupDebug('opening log manager for broker %d', this.nodeId);
     let logManager: KafkaLogManager;
@@ -1153,6 +1136,7 @@ export class KafkaBrokerServer {
         logRetentionBytes: this.logRetentionBytes,
         minInSyncReplicas: this.minInSyncReplicas,
         logRetentionCheckIntervalMs: this.logRetentionCheckIntervalMs,
+        logAppendSyncIntervalMs: this.logAppendSyncIntervalMs,
         ...(this.options.metadataSnapshotMaxRecordBytesBetweenSnapshots === undefined ? {} : {
           metadataSnapshotMaxRecordBytesBetweenSnapshots:
             this.options.metadataSnapshotMaxRecordBytesBetweenSnapshots,
@@ -1311,6 +1295,7 @@ export class KafkaBrokerServer {
         brokers: this.brokerAddresses(),
         logManager,
         maxBatchBytes: this.maxBatchBytes,
+        ...(this.options.onLog === undefined ? {} : { onLog: this.options.onLog }),
         ...(this.brokerTls === undefined ? {} : { tls: this.brokerTls }),
         ...(this.options.interBrokerSasl === undefined ? {} : { sasl: this.options.interBrokerSasl }),
       });
@@ -1666,262 +1651,7 @@ export class KafkaBrokerServer {
     saslSession: KafkaSaslSession,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array | null> {
-    switch (request.apiKey) {
-      case saslHandshakeApiKey:
-        if (request.apiVersion < 0 || request.apiVersion > 1) {
-          throw new KafkaProtocolError(`SaslHandshake API version ${request.apiVersion} is not supported`);
-        }
-        return handleSaslHandshake(saslSession, request.apiVersion, request.body);
-      case saslAuthenticateApiKey:
-        return handleSaslAuthenticate(
-          saslSession,
-          request.apiVersion,
-          request.body,
-          this.requireLogManager(),
-          this.delegationTokenSecretKey,
-          this.options.plainSaslAuthenticator,
-          clientHost,
-          this.options.oauthBearerAuthenticator,
-        );
-      case createDelegationTokenApiKey:
-        if (listener !== 'broker') {
-          throw new KafkaProtocolError('CreateDelegationToken is only supported on the broker listener');
-        }
-        if (request.apiVersion < createDelegationTokenMinVersion ||
-          request.apiVersion > createDelegationTokenMaxVersion) {
-          throw new KafkaProtocolError(`CreateDelegationToken API version ${request.apiVersion} is not supported`);
-        }
-        return this.createDelegationTokenResponse(request.apiVersion, request.body, saslSession, clientHost);
-      case renewDelegationTokenApiKey:
-        if (listener !== 'broker') {
-          throw new KafkaProtocolError('RenewDelegationToken is only supported on the broker listener');
-        }
-        if (request.apiVersion < renewDelegationTokenMinVersion ||
-          request.apiVersion > renewDelegationTokenMaxVersion) {
-          throw new KafkaProtocolError(`RenewDelegationToken API version ${request.apiVersion} is not supported`);
-        }
-        return this.renewDelegationTokenResponse(request.apiVersion, request.body, saslSession);
-      case expireDelegationTokenApiKey:
-        if (listener !== 'broker') {
-          throw new KafkaProtocolError('ExpireDelegationToken is only supported on the broker listener');
-        }
-        if (request.apiVersion < expireDelegationTokenMinVersion ||
-          request.apiVersion > expireDelegationTokenMaxVersion) {
-          throw new KafkaProtocolError(`ExpireDelegationToken API version ${request.apiVersion} is not supported`);
-        }
-        return this.expireDelegationTokenResponse(request.apiVersion, request.body, saslSession);
-      case describeDelegationTokenApiKey:
-        if (listener !== 'broker') {
-          throw new KafkaProtocolError('DescribeDelegationToken is only supported on the broker listener');
-        }
-        if (request.apiVersion < describeDelegationTokenMinVersion ||
-          request.apiVersion > describeDelegationTokenMaxVersion) {
-          throw new KafkaProtocolError(`DescribeDelegationToken API version ${request.apiVersion} is not supported`);
-        }
-        return this.describeDelegationTokenResponse(
-          request.apiVersion,
-          request.body,
-          saslSession,
-          clientHost,
-        );
-      case describeUserScramCredentialsApiKey:
-        if (request.apiVersion !== 0) {
-          throw new KafkaProtocolError(
-            `DescribeUserScramCredentials API version ${request.apiVersion} is not supported`,
-          );
-        }
-        return this.describeUserScramCredentialsResponse(request.body, this.isAuthorized(
-          saslSession.principal,
-          clientHost,
-          kafkaAclResourceTypes.cluster,
-          clusterResourceName,
-          kafkaAclOperations.describe,
-        ));
-      case alterUserScramCredentialsApiKey:
-        if (request.apiVersion !== 0) {
-          throw new KafkaProtocolError(
-            `AlterUserScramCredentials API version ${request.apiVersion} is not supported`,
-          );
-        }
-        try {
-          return await this.alterUserScramCredentialsResponse(request.body, this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.alter,
-          ));
-        } finally {
-          request.body.fill(0);
-        }
-      case describeAclsApiKey:
-        if (request.apiVersion < aclsMinVersion || request.apiVersion > aclsMaxVersion) {
-          throw new KafkaProtocolError(`DescribeAcls API version ${request.apiVersion} is not supported`);
-        }
-        return this.describeAclsResponse(
-          request.apiVersion,
-          request.body,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.describe,
-          ),
-        );
-      case createAclsApiKey:
-        if (request.apiVersion < aclsMinVersion || request.apiVersion > aclsMaxVersion) {
-          throw new KafkaProtocolError(`CreateAcls API version ${request.apiVersion} is not supported`);
-        }
-        return this.createAclsResponse(
-          request.apiVersion,
-          request.body,
-          listener,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.alter,
-          ),
-          {
-            clientId: request.clientId,
-            clientHost,
-            principal: saslSession.principal,
-            tokenAuthenticated: saslSession.tokenAuthenticated,
-          },
-        );
-      case deleteAclsApiKey:
-        if (request.apiVersion < aclsMinVersion || request.apiVersion > aclsMaxVersion) {
-          throw new KafkaProtocolError(`DeleteAcls API version ${request.apiVersion} is not supported`);
-        }
-        return this.deleteAclsResponse(
-          request.apiVersion,
-          request.body,
-          listener,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.alter,
-          ),
-          {
-            clientId: request.clientId,
-            clientHost,
-            principal: saslSession.principal,
-            tokenAuthenticated: saslSession.tokenAuthenticated,
-          },
-        );
-      case describeClientQuotasApiKey:
-        if (request.apiVersion < clientQuotasMinVersion || request.apiVersion > clientQuotasMaxVersion) {
-          throw new KafkaProtocolError(`DescribeClientQuotas API version ${request.apiVersion} is not supported`);
-        }
-        return this.describeClientQuotasResponse(
-          request.apiVersion,
-          request.body,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.describe,
-          ),
-        );
-      case alterClientQuotasApiKey:
-        if (request.apiVersion < clientQuotasMinVersion || request.apiVersion > clientQuotasMaxVersion) {
-          throw new KafkaProtocolError(`AlterClientQuotas API version ${request.apiVersion} is not supported`);
-        }
-        return this.alterClientQuotasResponse(
-          request.apiVersion,
-          request.body,
-          listener,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.alter,
-          ),
-          {
-            clientId: request.clientId,
-            clientHost,
-            principal: saslSession.principal,
-            tokenAuthenticated: saslSession.tokenAuthenticated,
-          },
-        );
-      case envelopeApiKey: {
-        if (listener !== 'controller') {
-          throw new KafkaProtocolError('Envelope is only supported on the controller listener');
-        }
-        if (request.apiVersion !== 0) {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: unsupportedVersion });
-        }
-        let envelope;
-        try {
-          envelope = decodeEnvelopeRequest(request.body);
-        } catch {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: invalidRequest });
-        }
-        if (!this.isAuthorized(
-          saslSession.principal,
-          clientHost,
-          kafkaAclResourceTypes.cluster,
-          clusterResourceName,
-          kafkaAclOperations.clusterAction,
-        )) {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: clusterAuthorizationFailed });
-        }
-        let forwardedRequest;
-        let forwardedClientHost: string;
-        let forwardedPrincipal = {
-          principal: saslSession.principal,
-          tokenAuthenticated: saslSession.tokenAuthenticated,
-        };
-        try {
-          forwardedRequest = decodeBrokerRequest(envelope.requestData);
-          forwardedClientHost = decodeEnvelopeClientHostAddress(envelope.clientHostAddress);
-          if (envelope.requestPrincipal !== null) {
-            forwardedPrincipal = decodeEnvelopePrincipal(envelope.requestPrincipal);
-          }
-        } catch {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: invalidRequest });
-        }
-        if (forwardedRequest.apiKey === envelopeApiKey ||
-          (forwardedRequest.apiKey !== createAclsApiKey && forwardedRequest.apiKey !== deleteAclsApiKey &&
-            forwardedRequest.apiKey !== alterClientQuotasApiKey)) {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: invalidRequest });
-        }
-        const supportedVersion = controllerApiVersions.find(({ apiKey }) => apiKey === forwardedRequest.apiKey);
-        if (!supportedVersion || forwardedRequest.apiVersion < supportedVersion.minVersion ||
-          forwardedRequest.apiVersion > supportedVersion.maxVersion) {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: unsupportedVersion });
-        }
-        const forwardedSession = createKafkaSaslSession();
-        forwardedSession.principal = forwardedPrincipal.principal;
-        forwardedSession.tokenAuthenticated = forwardedPrincipal.tokenAuthenticated;
-        const forwardedBody = await this.dispatch(
-          forwardedRequest,
-          signal,
-          'controller',
-          forwardedClientHost,
-          connectionId,
-          forwardedSession,
-          quotaContext,
-        );
-        const responseData = forwardedBody === null
-          ? null
-          : encodeEnvelopeEmbeddedResponse(
-            forwardedRequest.apiKey,
-            forwardedRequest.apiVersion,
-            forwardedRequest.correlationId,
-            forwardedBody,
-          );
-        return encodeEnvelopeResponse({ responseData, errorCode: 0 });
-      }
-      default:
-        throw new KafkaProtocolError('Kafka security API handler did not match the request');
-    }
+    return this.securityApiHandler.dispatchSecurityApiRequest(request, signal, listener, clientHost, connectionId, saslSession, quotaContext);
   }
 
   private async dispatchClusterManagementApiRequest(
@@ -2593,8 +2323,8 @@ export class KafkaBrokerServer {
         leaderEpoch: partition.leaderEpoch,
         replicaNodes: partition.replicas,
         isrNodes: partition.isr,
-        eligibleLeaderReplicas: null,
-        lastKnownElr: null,
+        eligibleLeaderReplicas: [],
+        lastKnownElr: [],
         offlineReplicas: [],
       }));
       const nextPartition = availablePartitions[partitions.length];
@@ -2870,126 +2600,11 @@ export class KafkaBrokerServer {
   }
 
   private describeAclsResponse(apiVersion: number, body: Uint8Array, authorized: boolean): Uint8Array {
-    let request;
-    try {
-      request = decodeDescribeAclsRequest(apiVersion, body);
-    } catch {
-      return encodeDescribeAclsResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        errorMessage: 'DescribeAcls request is malformed.',
-        resources: [],
-      });
-    }
-    const filterError = validateKafkaAclFilter(request.filter, apiVersion);
-    if (filterError !== undefined) {
-      return encodeDescribeAclsResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        errorMessage: filterError,
-        resources: [],
-      });
-    }
-    if (!authorized) {
-      return encodeDescribeAclsResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: clusterAuthorizationFailed,
-        errorMessage: 'The authenticated principal is not authorized to describe ACLs.',
-        resources: [],
-      });
-    }
-    const grouped = new Map<string, {
-      resourceType: number;
-      resourceName: string;
-      patternType: number;
-      acls: Array<Pick<KafkaAclBinding, 'principal' | 'host' | 'operation' | 'permissionType'>>;
-    }>();
-    const acls = this.requireLogManager().getAcls()
-      .filter((acl) => kafkaAclFilterMatches(request.filter, acl))
-      .sort(compareKafkaAcls);
-    for (const acl of acls) {
-      const key = JSON.stringify([acl.resourceType, acl.resourceName, acl.patternType]);
-      let resource = grouped.get(key);
-      if (!resource) {
-        resource = {
-          resourceType: acl.resourceType,
-          resourceName: acl.resourceName,
-          patternType: acl.patternType,
-          acls: [],
-        };
-        grouped.set(key, resource);
-      }
-      resource.acls.push({
-        principal: acl.principal,
-        host: acl.host,
-        operation: acl.operation,
-        permissionType: acl.permissionType,
-      });
-    }
-    return encodeDescribeAclsResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode: 0,
-      errorMessage: null,
-      resources: [...grouped.values()],
-    });
+    return this.securityApiHandler.describeAclsResponse(apiVersion, body, authorized);
   }
 
   private describeClientQuotasResponse(apiVersion: number, body: Uint8Array, authorized: boolean): Uint8Array {
-    let request;
-    try {
-      request = decodeDescribeClientQuotasRequest(apiVersion, body);
-    } catch {
-      return encodeDescribeClientQuotasResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        errorMessage: 'DescribeClientQuotas request is malformed.',
-        entries: null,
-      });
-    }
-    const filterError = validateKafkaClientQuotaFilter(request.components);
-    if (filterError !== undefined) {
-      return encodeDescribeClientQuotasResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        errorMessage: filterError,
-        entries: null,
-      });
-    }
-    if (!authorized) {
-      return encodeDescribeClientQuotasResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: clusterAuthorizationFailed,
-        errorMessage: 'The authenticated principal is not authorized to describe client quotas.',
-        entries: null,
-      });
-    }
-
-    const grouped = new Map<string, {
-      entity: readonly KafkaClientQuotaEntityComponent[];
-      values: Array<{ key: string; value: number }>;
-    }>();
-    for (const record of this.requireLogManager().getClientQuotaRecords()) {
-      const entityKey = clientQuotaEntityKey(record.entity);
-      const entity = canonicalClientQuotaEntity(record.entity);
-      if (!clientQuotaFilterMatches(request.components, request.strict, entity)) {
-        continue;
-      }
-      let entry = grouped.get(entityKey);
-      if (!entry) {
-        entry = { entity, values: [] };
-        grouped.set(entityKey, entry);
-      }
-      entry.values.push({ key: record.key, value: record.value });
-    }
-    const entries = [...grouped.values()]
-      .map((entry) => ({ ...entry, values: entry.values.sort((left, right) => left.key.localeCompare(right.key)) }))
-      .sort((left, right) => clientQuotaEntityKey(left.entity).localeCompare(clientQuotaEntityKey(right.entity)));
-    return encodeDescribeClientQuotasResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode: 0,
-      errorMessage: null,
-      entries,
-    });
+    return this.securityApiHandler.describeClientQuotasResponse(apiVersion, body, authorized);
   }
 
   private alterClientQuotasResponse(
@@ -2999,10 +2614,7 @@ export class KafkaBrokerServer {
     authorized: boolean,
     forwardContext: KafkaControllerForwardContext,
   ): Promise<Uint8Array> {
-    const operation = this.clientQuotaAlterationTail.then(() =>
-      this.performAlterClientQuotasResponse(apiVersion, body, listener, authorized, forwardContext));
-    this.clientQuotaAlterationTail = operation.then(() => undefined, () => undefined);
-    return operation;
+    return this.securityApiHandler.alterClientQuotasResponse(apiVersion, body, listener, authorized, forwardContext);
   }
 
   private async performAlterClientQuotasResponse(
@@ -3012,146 +2624,7 @@ export class KafkaBrokerServer {
     authorized: boolean,
     forwardContext: KafkaControllerForwardContext,
   ): Promise<Uint8Array> {
-    let request;
-    try {
-      request = decodeAlterClientQuotasRequest(apiVersion, body);
-    } catch {
-      return encodeAlterClientQuotasResponse(apiVersion, { throttleTimeMs: 0, entries: [] });
-    }
-    const results: KafkaAlterClientQuotasResult[] = request.entries.map((entry) => ({
-      errorCode: 0,
-      errorMessage: null,
-      entity: entry.entity,
-    }));
-    if (!authorized) {
-      return encodeAlterClientQuotasResponse(apiVersion, {
-        throttleTimeMs: 0,
-        entries: results.map((entry) => ({
-          ...entry,
-          errorCode: clusterAuthorizationFailed,
-          errorMessage: 'The authenticated principal is not authorized to alter client quotas.',
-        })),
-      });
-    }
-
-    const controller = this.requireController();
-    if (listener === 'broker' && !controller.isLeader && controller.leaderId >= 0) {
-      const endpoint = controller.leaderEndpoint;
-      if (endpoint) {
-        return this.forwardControllerRequest(alterClientQuotasApiKey, apiVersion, body, endpoint, forwardContext);
-      }
-    }
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return encodeAlterClientQuotasResponse(apiVersion, {
-        throttleTimeMs: 0,
-        entries: results.map((entry) => ({
-          ...entry,
-          errorCode: notController,
-          errorMessage: 'This node is not the active Kafka controller.',
-        })),
-      });
-    }
-
-    const entityCounts = new Map<string, number>();
-    for (const entry of request.entries) {
-      const key = clientQuotaEntityKey(entry.entity);
-      entityCounts.set(key, (entityCounts.get(key) ?? 0) + 1);
-    }
-    const currentByEntity = new Map<string, Map<string, number>>();
-    for (const record of this.requireLogManager().getClientQuotaRecords()) {
-      const entityKey = clientQuotaEntityKey(record.entity);
-      let values = currentByEntity.get(entityKey);
-      if (!values) {
-        values = new Map();
-        currentByEntity.set(entityKey, values);
-      }
-      values.set(record.key, record.value);
-    }
-
-    const records: KafkaClientQuotaRecord[] = [];
-    const recordEntryIndexes: number[] = [];
-    for (let index = 0; index < request.entries.length; index += 1) {
-      const entry = request.entries[index];
-      const result = results[index];
-      if (!entry || !result) {
-        continue;
-      }
-      const entity = canonicalClientQuotaEntity(entry.entity);
-      const entityKey = clientQuotaEntityKey(entity);
-      const error = entityCounts.get(entityKey) !== 1
-        ? 'Duplicate client quota entity in request.'
-        : await validateKafkaClientQuotaEntity(entity);
-      if (error !== undefined) {
-        results[index] = { ...result, errorCode: invalidRequest, errorMessage: error };
-        continue;
-      }
-
-      const seenKeys = new Set<string>();
-      const plannedRecords: KafkaClientQuotaRecord[] = [];
-      let validationError: string | undefined;
-      const currentValues = currentByEntity.get(entityKey);
-      const ipEntity = entity.some(({ entityType }) => entityType === 'ip');
-      for (const operation of entry.ops) {
-        if (seenKeys.has(operation.key)) {
-          validationError = `Duplicate quota key ${operation.key}.`;
-          break;
-        }
-        seenKeys.add(operation.key);
-        const quotaValueError = validateKafkaClientQuotaValue(operation.key, operation.value, operation.remove, ipEntity);
-        if (quotaValueError !== undefined) {
-          validationError = quotaValueError;
-          break;
-        }
-        const currentValue = currentValues?.get(operation.key);
-        if (operation.remove) {
-          if (currentValue !== undefined) {
-            plannedRecords.push({
-              type: 'client-quota', entity, key: operation.key, value: 0, remove: true,
-            });
-          }
-        } else if (currentValue !== operation.value) {
-          plannedRecords.push({
-            type: 'client-quota', entity, key: operation.key, value: operation.value, remove: false,
-          });
-        }
-      }
-      if (validationError !== undefined) {
-        results[index] = { ...result, errorCode: invalidRequest, errorMessage: validationError };
-        continue;
-      }
-      for (const record of plannedRecords) {
-        records.push(record);
-        recordEntryIndexes.push(index);
-      }
-    }
-
-    if (request.validateOnly || records.length === 0) {
-      return encodeAlterClientQuotasResponse(apiVersion, { throttleTimeMs: 0, entries: results });
-    }
-    try {
-      const status = await this.requireLogManager().alterClientQuotaRecords(records, 30_000);
-      if (status === 'timeout') {
-        for (const index of new Set(recordEntryIndexes)) {
-          const result = results[index];
-          if (result) {
-            results[index] = {
-              ...result,
-              errorCode: requestTimedOut,
-              errorMessage: 'Timed out waiting for client quota metadata to commit.',
-            };
-          }
-        }
-      }
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : 'Client quota metadata update failed.';
-      for (const index of new Set(recordEntryIndexes)) {
-        const result = results[index];
-        if (result) {
-          results[index] = { ...result, errorCode: kafkaStorageError, errorMessage: message };
-        }
-      }
-    }
-    return encodeAlterClientQuotasResponse(apiVersion, { throttleTimeMs: 0, entries: results });
+    return this.securityApiHandler.performAlterClientQuotasResponse(apiVersion, body, listener, authorized, forwardContext);
   }
 
   private async createAclsResponse(
@@ -3161,10 +2634,7 @@ export class KafkaBrokerServer {
     authorized: boolean,
     forwardContext: KafkaControllerForwardContext,
   ): Promise<Uint8Array> {
-    const operation = this.aclAlterationTail.then(() =>
-      this.performCreateAclsResponse(apiVersion, body, listener, authorized, forwardContext));
-    this.aclAlterationTail = operation.then(() => undefined, () => undefined);
-    return operation;
+    return this.securityApiHandler.createAclsResponse(apiVersion, body, listener, authorized, forwardContext);
   }
 
   private async performCreateAclsResponse(
@@ -3174,84 +2644,7 @@ export class KafkaBrokerServer {
     authorized: boolean,
     forwardContext: KafkaControllerForwardContext,
   ): Promise<Uint8Array> {
-    let request;
-    try {
-      request = decodeCreateAclsRequest(apiVersion, body);
-    } catch {
-      return encodeCreateAclsResponse(apiVersion, { throttleTimeMs: 0, results: [] });
-    }
-    if (!authorized) {
-      return encodeCreateAclsResponse(apiVersion, {
-        throttleTimeMs: 0,
-        results: request.creations.map(() => ({
-          errorCode: clusterAuthorizationFailed,
-          errorMessage: 'The authenticated principal is not authorized to create ACLs.',
-        })),
-      });
-    }
-    const controller = this.requireController();
-    if (listener === 'broker' && !controller.isLeader && controller.leaderId >= 0) {
-      const endpoint = controller.leaderEndpoint;
-      if (endpoint) {
-        return this.forwardControllerRequest(createAclsApiKey, apiVersion, body, endpoint, forwardContext);
-      }
-    }
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return encodeCreateAclsResponse(apiVersion, {
-        throttleTimeMs: 0,
-        results: request.creations.map(() => ({
-          errorCode: notController,
-          errorMessage: 'This node is not the active Kafka controller.',
-        })),
-      });
-    }
-
-    const logManager = this.requireLogManager();
-    const knownAcls = new Set(logManager.getAcls().map(kafkaAclBindingKey));
-    const records: KafkaAccessControlEntryRecord[] = [];
-    const resultCodes = request.creations.map(() => ({ errorCode: 0, errorMessage: null as string | null }));
-    const recordResultIndices = new Map<string, number[]>();
-    for (let index = 0; index < request.creations.length; index += 1) {
-      const binding = request.creations[index];
-      if (!binding) {
-        continue;
-      }
-      const validationError = validateKafkaAclBinding(binding, apiVersion);
-      if (validationError !== undefined) {
-        resultCodes[index] = { errorCode: invalidRequest, errorMessage: validationError };
-        continue;
-      }
-      const key = kafkaAclBindingKey(binding);
-      if (knownAcls.has(key)) {
-        continue;
-      }
-      knownAcls.add(key);
-      records.push({ type: 'access-control-entry', id: generateKafkaUuid(), ...binding });
-      recordResultIndices.set(key, [index]);
-    }
-    if (records.length > 0) {
-      try {
-        const result = await logManager.alterAclRecords(records);
-        if (result === 'timeout') {
-          for (const indexes of recordResultIndices.values()) {
-            for (const index of indexes) {
-              resultCodes[index] = {
-                errorCode: requestTimedOut,
-                errorMessage: 'Timed out waiting for ACL metadata to commit.',
-              };
-            }
-          }
-        }
-      } catch (cause) {
-        const message = cause instanceof Error ? cause.message : 'ACL metadata update failed.';
-        for (const indexes of recordResultIndices.values()) {
-          for (const index of indexes) {
-            resultCodes[index] = { errorCode: kafkaStorageError, errorMessage: message };
-          }
-        }
-      }
-    }
-    return encodeCreateAclsResponse(apiVersion, { throttleTimeMs: 0, results: resultCodes });
+    return this.securityApiHandler.performCreateAclsResponse(apiVersion, body, listener, authorized, forwardContext);
   }
 
   private async deleteAclsResponse(
@@ -3261,10 +2654,7 @@ export class KafkaBrokerServer {
     authorized: boolean,
     forwardContext: KafkaControllerForwardContext,
   ): Promise<Uint8Array> {
-    const operation = this.aclAlterationTail.then(() =>
-      this.performDeleteAclsResponse(apiVersion, body, listener, authorized, forwardContext));
-    this.aclAlterationTail = operation.then(() => undefined, () => undefined);
-    return operation;
+    return this.securityApiHandler.deleteAclsResponse(apiVersion, body, listener, authorized, forwardContext);
   }
 
   private async performDeleteAclsResponse(
@@ -3274,102 +2664,7 @@ export class KafkaBrokerServer {
     authorized: boolean,
     forwardContext: KafkaControllerForwardContext,
   ): Promise<Uint8Array> {
-    let request;
-    try {
-      request = decodeDeleteAclsRequest(apiVersion, body);
-    } catch {
-      return encodeDeleteAclsResponse(apiVersion, { throttleTimeMs: 0, filterResults: [] });
-    }
-    if (!authorized) {
-      return encodeDeleteAclsResponse(apiVersion, {
-        throttleTimeMs: 0,
-        filterResults: request.filters.map(() => ({
-          errorCode: clusterAuthorizationFailed,
-          errorMessage: 'The authenticated principal is not authorized to delete ACLs.',
-          matchingAcls: [],
-        })),
-      });
-    }
-    const controller = this.requireController();
-    if (listener === 'broker' && !controller.isLeader && controller.leaderId >= 0) {
-      const endpoint = controller.leaderEndpoint;
-      if (endpoint) {
-        return this.forwardControllerRequest(deleteAclsApiKey, apiVersion, body, endpoint, forwardContext);
-      }
-    }
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return encodeDeleteAclsResponse(apiVersion, {
-        throttleTimeMs: 0,
-        filterResults: request.filters.map(() => ({
-          errorCode: notController,
-          errorMessage: 'This node is not the active Kafka controller.',
-          matchingAcls: [],
-        })),
-      });
-    }
-
-    const logManager = this.requireLogManager();
-    const acls = logManager.getAcls().slice().sort(compareKafkaAcls);
-    const recordsById = new Map<string, KafkaRemoveAccessControlEntryRecord>();
-    const filterResults: KafkaDeleteAclsFilterResult[] = request.filters.map((filter) => {
-      const validationError = validateKafkaAclFilter(filter, apiVersion);
-      if (validationError !== undefined) {
-        return { errorCode: invalidRequest, errorMessage: validationError, matchingAcls: [] };
-      }
-      const matchingAcls = acls.filter((acl) => kafkaAclFilterMatches(filter, acl));
-      for (const acl of matchingAcls) {
-        recordsById.set(acl.id, { type: 'remove-access-control-entry', id: acl.id });
-      }
-      return {
-        errorCode: 0,
-        errorMessage: null,
-        matchingAcls: matchingAcls.map((acl) => ({
-          errorCode: 0,
-          errorMessage: null,
-          acl,
-        })),
-      };
-    });
-    if (recordsById.size > 0) {
-      try {
-        const result = await logManager.alterAclRecords([...recordsById.values()]);
-        if (result === 'timeout') {
-          for (let index = 0; index < filterResults.length; index += 1) {
-            const resultForFilter = filterResults[index];
-            if (resultForFilter && resultForFilter.errorCode === 0 && resultForFilter.matchingAcls.length > 0) {
-              filterResults[index] = {
-                ...resultForFilter,
-                errorCode: requestTimedOut,
-                errorMessage: 'Timed out waiting for ACL metadata to commit.',
-                matchingAcls: resultForFilter.matchingAcls.map((match) => ({
-                  ...match,
-                  errorCode: requestTimedOut,
-                  errorMessage: 'Timed out waiting for ACL metadata to commit.',
-                })),
-              };
-            }
-          }
-        }
-      } catch (cause) {
-        const message = cause instanceof Error ? cause.message : 'ACL metadata update failed.';
-        for (let index = 0; index < filterResults.length; index += 1) {
-          const resultForFilter = filterResults[index];
-          if (resultForFilter && resultForFilter.errorCode === 0 && resultForFilter.matchingAcls.length > 0) {
-            filterResults[index] = {
-              ...resultForFilter,
-              errorCode: kafkaStorageError,
-              errorMessage: message,
-              matchingAcls: resultForFilter.matchingAcls.map((match) => ({
-                ...match,
-                errorCode: kafkaStorageError,
-                errorMessage: message,
-              })),
-            };
-          }
-        }
-      }
-    }
-    return encodeDeleteAclsResponse(apiVersion, { throttleTimeMs: 0, filterResults });
+    return this.securityApiHandler.performDeleteAclsResponse(apiVersion, body, listener, authorized, forwardContext);
   }
 
   private async forwardControllerRequest(
@@ -3600,31 +2895,19 @@ export class KafkaBrokerServer {
   }
 
   private serializeDelegationTokenMutation<Response>(operation: () => Promise<Response>): Promise<Response> {
-    const task = this.delegationTokenAlterationTail.then(operation);
-    this.delegationTokenAlterationTail = task.then(() => undefined, () => undefined);
-    return task;
+    return this.securityApiHandler.serializeDelegationTokenMutation(operation);
   }
 
   private delegationTokenChannelAllowed(session: KafkaSaslSession): boolean {
-    return session.authenticated && session.selectedMechanism !== undefined && !session.tokenAuthenticated;
+    return this.securityApiHandler.delegationTokenChannelAllowed(session);
   }
 
   private delegationTokenHmac(tokenId: string): Buffer | undefined {
-    if (this.delegationTokenSecretKey === undefined) {
-      return undefined;
-    }
-    return createHmac('sha512', this.delegationTokenSecretKey).update(tokenId, 'utf8').digest();
+    return this.securityApiHandler.delegationTokenHmac(tokenId);
   }
 
   private delegationTokenForHmac(hmac: Uint8Array): KafkaDelegationTokenRecord | undefined {
-    const logManager = this.requireLogManager();
-    for (const token of logManager.getDelegationTokens()) {
-      const expected = this.delegationTokenHmac(token.tokenId);
-      if (expected && expected.byteLength === hmac.byteLength && timingSafeEqual(expected, hmac)) {
-        return token;
-      }
-    }
-    return undefined;
+    return this.securityApiHandler.delegationTokenForHmac(hmac);
   }
 
   private async createDelegationTokenResponse(
@@ -3633,126 +2916,7 @@ export class KafkaBrokerServer {
     session: KafkaSaslSession,
     clientHost: string,
   ): Promise<Uint8Array> {
-    let request;
-    try {
-      request = decodeCreateDelegationTokenRequest(apiVersion, body);
-    } catch {
-      return encodeCreateDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        principalType: '',
-        principalName: '',
-        requesterPrincipalType: '',
-        requesterPrincipalName: '',
-        issueTimestampMs: 0n,
-        expiryTimestampMs: 0n,
-        maxTimestampMs: 0n,
-        tokenId: '',
-        hmac: new Uint8Array(0),
-      });
-    }
-    const requester = kafkaPrincipalParts(session.principal);
-    const owner = request.ownerPrincipalName
-      ? { principalType: request.ownerPrincipalType || requester.principalType, principalName: request.ownerPrincipalName }
-      : requester;
-    const failure = (errorCode: number): Uint8Array => encodeCreateDelegationTokenResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode,
-      principalType: owner.principalType,
-      principalName: owner.principalName,
-      requesterPrincipalType: requester.principalType,
-      requesterPrincipalName: requester.principalName,
-      issueTimestampMs: 0n,
-      expiryTimestampMs: 0n,
-      maxTimestampMs: 0n,
-      tokenId: '',
-      hmac: new Uint8Array(0),
-    });
-    if (!this.delegationTokenChannelAllowed(session)) {
-      return failure(delegationTokenRequestNotAllowed);
-    }
-    if (this.delegationTokenSecretKey === undefined) {
-      return failure(delegationTokenAuthDisabled);
-    }
-    const ownerIsRequester = owner.principalType === requester.principalType &&
-      owner.principalName === requester.principalName;
-    const createTokenAuthorized = ownerIsRequester
-      ? this.isAuthorized(
-        session.principal,
-        clientHost,
-        kafkaAclResourceTypes.cluster,
-        clusterResourceName,
-        kafkaAclOperations.createTokens,
-      )
-      : owner.principalType === 'User' && this.isAuthorized(
-        session.principal,
-        clientHost,
-        kafkaAclResourceTypes.user,
-        owner.principalName,
-        kafkaAclOperations.createTokens,
-      );
-    if (!createTokenAuthorized) {
-      return failure(delegationTokenAuthorizationFailed);
-    }
-    const renewers = request.renewers.map(({ principalType, principalName }) => ({ principalType, principalName }));
-    if (renewers.some(({ principalType, principalName }) => principalType !== 'User' || principalName.length === 0)) {
-      return failure(invalidPrincipalType);
-    }
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return failure(notController);
-    }
-    return this.serializeDelegationTokenMutation(async () => {
-      const now = Date.now();
-      const maxLifetimeMs = request.maxLifetimeMs > 0n
-        ? Math.min(this.delegationTokenMaxLifetimeMs, Number(request.maxLifetimeMs))
-        : this.delegationTokenMaxLifetimeMs;
-      if (!Number.isSafeInteger(maxLifetimeMs) || maxLifetimeMs < 1) {
-        return failure(invalidRequest);
-      }
-      const issueTimestamp = BigInt(now);
-      const maxTimestamp = BigInt(now + maxLifetimeMs);
-      const expirationTimestamp = BigInt(Math.min(
-        Number(maxTimestamp),
-        now + this.delegationTokenExpiryTimeMs,
-      ));
-      const tokenId = randomUUID();
-      const token: KafkaDelegationTokenRecord = {
-        type: 'delegation-token',
-        owner: `${owner.principalType}:${owner.principalName}`,
-        requester: session.principal,
-        renewers: renewers.map(({ principalType, principalName }) => `${principalType}:${principalName}`),
-        issueTimestamp,
-        maxTimestamp,
-        expirationTimestamp,
-        tokenId,
-      };
-      const hmac = this.delegationTokenHmac(tokenId);
-      if (!hmac) {
-        return failure(delegationTokenAuthDisabled);
-      }
-      try {
-        const status = await this.requireLogManager().alterDelegationTokenRecords([token]);
-        if (status === 'timeout') {
-          return failure(requestTimedOut);
-        }
-      } catch {
-        return failure(kafkaStorageError);
-      }
-      return encodeCreateDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: 0,
-        principalType: owner.principalType,
-        principalName: owner.principalName,
-        requesterPrincipalType: requester.principalType,
-        requesterPrincipalName: requester.principalName,
-        issueTimestampMs: issueTimestamp,
-        expiryTimestampMs: expirationTimestamp,
-        maxTimestampMs: maxTimestamp,
-        tokenId,
-        hmac,
-      });
-    });
+    return this.securityApiHandler.createDelegationTokenResponse(apiVersion, body, session, clientHost);
   }
 
   private async renewDelegationTokenResponse(
@@ -3760,61 +2924,7 @@ export class KafkaBrokerServer {
     body: Uint8Array,
     session: KafkaSaslSession,
   ): Promise<Uint8Array> {
-    let request;
-    try {
-      request = decodeRenewDelegationTokenRequest(apiVersion, body);
-    } catch {
-      return encodeRenewDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        expiryTimestampMs: 0n,
-      });
-    }
-    const failure = (errorCode: number): Uint8Array => encodeRenewDelegationTokenResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode,
-      expiryTimestampMs: 0n,
-    });
-    if (!this.delegationTokenChannelAllowed(session)) {
-      return failure(delegationTokenRequestNotAllowed);
-    }
-    if (this.delegationTokenSecretKey === undefined) {
-      return failure(delegationTokenAuthDisabled);
-    }
-    const token = this.delegationTokenForHmac(request.hmac);
-    if (!token) {
-      return failure(delegationTokenNotFound);
-    }
-    if (token.owner !== session.principal && !token.renewers.includes(session.principal)) {
-      return failure(delegationTokenOwnerMismatch);
-    }
-    const now = Date.now();
-    if (Number(token.maxTimestamp) < now || Number(token.expirationTimestamp) < now) {
-      return failure(delegationTokenExpired);
-    }
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return failure(notController);
-    }
-    return this.serializeDelegationTokenMutation(async () => {
-      const renewPeriodMs = request.renewPeriodMs > 0n
-        ? Math.min(this.delegationTokenExpiryTimeMs, Number(request.renewPeriodMs))
-        : this.delegationTokenExpiryTimeMs;
-      const expiryTimestampMs = BigInt(Math.min(Number(token.maxTimestamp), now + renewPeriodMs));
-      try {
-        const status = await this.requireLogManager().alterDelegationTokenRecords([{
-          ...token,
-          expirationTimestamp: expiryTimestampMs,
-        }]);
-        return encodeRenewDelegationTokenResponse(apiVersion, {
-          throttleTimeMs: 0,
-          errorCode: status === 'updated' ? 0 : requestTimedOut,
-          expiryTimestampMs: status === 'updated' ? expiryTimestampMs : 0n,
-        });
-      } catch {
-        return failure(kafkaStorageError);
-      }
-    });
+    return this.securityApiHandler.renewDelegationTokenResponse(apiVersion, body, session);
   }
 
   private async expireDelegationTokenResponse(
@@ -3822,65 +2932,7 @@ export class KafkaBrokerServer {
     body: Uint8Array,
     session: KafkaSaslSession,
   ): Promise<Uint8Array> {
-    let request;
-    try {
-      request = decodeExpireDelegationTokenRequest(apiVersion, body);
-    } catch {
-      return encodeExpireDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        expiryTimestampMs: 0n,
-      });
-    }
-    const failure = (errorCode: number): Uint8Array => encodeExpireDelegationTokenResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode,
-      expiryTimestampMs: 0n,
-    });
-    if (!this.delegationTokenChannelAllowed(session)) {
-      return failure(delegationTokenRequestNotAllowed);
-    }
-    if (this.delegationTokenSecretKey === undefined) {
-      return failure(delegationTokenAuthDisabled);
-    }
-    const token = this.delegationTokenForHmac(request.hmac);
-    if (!token) {
-      return failure(delegationTokenNotFound);
-    }
-    if (token.owner !== session.principal && !token.renewers.includes(session.principal)) {
-      return failure(delegationTokenOwnerMismatch);
-    }
-    const now = Date.now();
-    if (request.expiryTimePeriodMs >= 0n &&
-      (Number(token.maxTimestamp) < now || Number(token.expirationTimestamp) < now)) {
-      return failure(delegationTokenExpired);
-    }
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return failure(notController);
-    }
-    return this.serializeDelegationTokenMutation(async () => {
-      const expiryTimestampMs = request.expiryTimePeriodMs < 0n
-        ? BigInt(now)
-        : BigInt(Math.min(
-          Number(token.maxTimestamp),
-          now + Number(request.expiryTimePeriodMs),
-        ));
-      const record: KafkaDelegationTokenRecord | KafkaRemoveDelegationTokenRecord =
-        request.expiryTimePeriodMs < 0n
-          ? { type: 'remove-delegation-token', tokenId: token.tokenId }
-          : { ...token, expirationTimestamp: expiryTimestampMs };
-      try {
-        const status = await this.requireLogManager().alterDelegationTokenRecords([record]);
-        return encodeExpireDelegationTokenResponse(apiVersion, {
-          throttleTimeMs: 0,
-          errorCode: status === 'updated' ? 0 : requestTimedOut,
-          expiryTimestampMs: status === 'updated' ? expiryTimestampMs : 0n,
-        });
-      } catch {
-        return failure(kafkaStorageError);
-      }
-    });
+    return this.securityApiHandler.expireDelegationTokenResponse(apiVersion, body, session);
   }
 
   private describeDelegationTokenResponse(
@@ -3889,244 +2941,19 @@ export class KafkaBrokerServer {
     session: KafkaSaslSession,
     clientHost: string,
   ): Uint8Array {
-    let request;
-    try {
-      request = decodeDescribeDelegationTokenRequest(apiVersion, body);
-    } catch {
-      return encodeDescribeDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        tokens: [],
-      });
-    }
-    const failure = (errorCode: number): Uint8Array => encodeDescribeDelegationTokenResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode,
-      tokens: [],
-    });
-    if (!this.delegationTokenChannelAllowed(session)) {
-      return failure(delegationTokenRequestNotAllowed);
-    }
-    if (this.delegationTokenSecretKey === undefined) {
-      return failure(delegationTokenAuthDisabled);
-    }
-    if (!this.isAuthorized(
-      session.principal,
-      clientHost,
-      kafkaAclResourceTypes.cluster,
-      clusterResourceName,
-      kafkaAclOperations.describeTokens,
-    )) {
-      return failure(delegationTokenAuthorizationFailed);
-    }
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return failure(notController);
-    }
-    if (request.owners?.some(({ principalType, principalName }) =>
-      principalType.length === 0 || principalName.length === 0)) {
-      return failure(invalidPrincipalType);
-    }
-    const ownerFilter = request.owners === null ? undefined : new Set(request.owners.map(({ principalType, principalName }) =>
-      `${principalType}:${principalName}`));
-    const now = Date.now();
-    const tokens = this.requireLogManager().getDelegationTokens()
-      .filter((token) => Number(token.expirationTimestamp) >= now && Number(token.maxTimestamp) >= now &&
-        (ownerFilter === undefined || ownerFilter.has(token.owner)))
-      .map((token) => {
-        const owner = kafkaPrincipalParts(token.owner);
-        const requester = kafkaPrincipalParts(token.requester);
-        return {
-          ...owner,
-          ...(apiVersion >= 3 ? {
-            requesterPrincipalType: requester.principalType,
-            requesterPrincipalName: requester.principalName,
-          } : {}),
-          issueTimestamp: token.issueTimestamp,
-          expiryTimestamp: token.expirationTimestamp,
-          maxTimestamp: token.maxTimestamp,
-          tokenId: token.tokenId,
-          hmac: this.delegationTokenHmac(token.tokenId) ?? new Uint8Array(0),
-          renewers: token.renewers.map((renewer) => kafkaPrincipalParts(renewer)),
-        };
-      });
-    return encodeDescribeDelegationTokenResponse(apiVersion, { throttleTimeMs: 0, errorCode: 0, tokens });
+    return this.securityApiHandler.describeDelegationTokenResponse(apiVersion, body, session, clientHost);
   }
 
   private describeUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Uint8Array {
-    let request;
-    try {
-      request = decodeDescribeUserScramCredentialsRequest(0, body);
-    } catch {
-      return encodeDescribeUserScramCredentialsResponse(0, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        errorMessage: 'DescribeUserScramCredentials request is malformed.',
-        results: [],
-      });
-    }
-    if (!authorized) {
-      return encodeDescribeUserScramCredentialsResponse(0, {
-        throttleTimeMs: 0,
-        errorCode: clusterAuthorizationFailed,
-        errorMessage: 'The authenticated principal is not authorized to describe SCRAM credentials.',
-        results: [],
-      });
-    }
-    const requestedUsers = request.users === null || request.users.length === 0
-      ? undefined
-      : [...new Set(request.users)];
-    const credentials = this.requireLogManager().getScramCredentials(requestedUsers);
-    const credentialsByUser = new Map<string, typeof credentials[number][]>();
-    for (const credential of credentials) {
-      let userCredentials = credentialsByUser.get(credential.name);
-      if (!userCredentials) {
-        userCredentials = [];
-        credentialsByUser.set(credential.name, userCredentials);
-      }
-      userCredentials.push(credential);
-    }
-    const users = requestedUsers ?? [...credentialsByUser.keys()].sort((left, right) => left.localeCompare(right));
-    const results = users.map((user) => {
-      const userCredentials = credentialsByUser.get(user) ?? [];
-      return {
-        user,
-        errorCode: userCredentials.length === 0 && requestedUsers !== undefined ? resourceNotFound : 0,
-        errorMessage: userCredentials.length === 0 && requestedUsers !== undefined
-          ? `SCRAM credentials for user '${user}' were not found.`
-          : null,
-        credentialInfos: userCredentials.map((credential) => ({
-          mechanism: credential.mechanism,
-          iterations: credential.iterations,
-        })),
-      };
-    });
-    return encodeDescribeUserScramCredentialsResponse(0, {
-      throttleTimeMs: 0,
-      errorCode: 0,
-      errorMessage: null,
-      results,
-    });
+    return this.securityApiHandler.describeUserScramCredentialsResponse(body, authorized);
   }
 
   private async alterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
-    const operation = this.scramCredentialAlterationTail.then(() =>
-      this.performAlterUserScramCredentialsResponse(body, authorized));
-    this.scramCredentialAlterationTail = operation.then(() => undefined, () => undefined);
-    return operation;
+    return this.securityApiHandler.alterUserScramCredentialsResponse(body, authorized);
   }
 
   private async performAlterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
-    const request = decodeAlterUserScramCredentialsRequest(0, body);
-    const users = [...new Set([
-      ...request.deletions.map(({ name }) => name),
-      ...request.upsertions.map(({ name }) => name),
-    ])];
-    if (!authorized) {
-      return encodeAlterUserScramCredentialsResponse(0, {
-        throttleTimeMs: 0,
-        results: users.map((user) => ({
-          user,
-          errorCode: clusterAuthorizationFailed,
-          errorMessage: 'The authenticated principal is not authorized to alter SCRAM credentials.',
-        })),
-      });
-    }
-    const results = new Map<string, KafkaAlterUserScramCredentialsResult>();
-    const fail = (user: string, errorCode: number, errorMessage: string): void => {
-      if (!results.has(user)) {
-        results.set(user, { user, errorCode, errorMessage });
-      }
-    };
-    const controller = this.requireController();
-    if (!controller.isLeader && controller.leaderId >= 0) {
-      const leader = this.brokerAddresses().find((broker) => broker.nodeId === controller.leaderId);
-      if (leader) {
-        return this.forwardScramAlterRequest(body, leader);
-      }
-    }
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      for (const user of users) {
-        fail(user, notController, 'This node is not the active Kafka controller.');
-      }
-    } else {
-      const logManager = this.requireLogManager();
-      const seen = new Set<string>();
-      const records: Array<KafkaUserScramCredentialRecord | KafkaRemoveUserScramCredentialRecord> = [];
-      for (const deletion of request.deletions) {
-        if (results.has(deletion.name)) {
-          continue;
-        }
-        if (seen.has(deletion.name)) {
-          fail(deletion.name, duplicateResource, 'A user credential cannot be altered twice in the same request.');
-          continue;
-        }
-        seen.add(deletion.name);
-        const mechanism = scramMechanismId(deletion.mechanism);
-        if (!validScramUsername(deletion.name)) {
-          fail(deletion.name, unacceptableCredential, 'SCRAM user name must not be empty or contain a NUL character.');
-        } else if (mechanism === undefined) {
-          fail(deletion.name, 33, `SCRAM mechanism ${deletion.mechanism} is not supported.`);
-        } else if (!logManager.getScramCredential(deletion.name, mechanism)) {
-          fail(deletion.name, resourceNotFound, 'The SCRAM credential to delete does not exist.');
-        } else {
-          records.push({
-            type: 'remove-user-scram-credential',
-            name: deletion.name,
-            mechanism,
-          });
-        }
-      }
-      for (const upsertion of request.upsertions) {
-        try {
-          if (results.has(upsertion.name)) {
-            continue;
-          }
-          if (seen.has(upsertion.name)) {
-            fail(upsertion.name, duplicateResource,
-              'A user credential cannot be altered twice in the same request.');
-            continue;
-          }
-          seen.add(upsertion.name);
-          const mechanism = scramMechanismId(upsertion.mechanism);
-          if (!validScramUsername(upsertion.name)) {
-            fail(upsertion.name, unacceptableCredential,
-              'SCRAM user name must not be empty or contain a NUL character.');
-          } else if (mechanism === undefined) {
-            fail(upsertion.name, 33, `SCRAM mechanism ${upsertion.mechanism} is not supported.`);
-          } else if (!Number.isSafeInteger(upsertion.iterations) ||
-            upsertion.iterations < scramMinimumIterations || upsertion.iterations > scramMaximumIterations ||
-            upsertion.salt.byteLength === 0) {
-            fail(upsertion.name, unacceptableCredential, 'The SCRAM credential parameters are unacceptable.');
-          } else {
-            records.push(createScramCredentialRecord(upsertion.name, mechanism, upsertion.salt,
-              upsertion.saltedPassword, upsertion.iterations));
-          }
-        } finally {
-          upsertion.saltedPassword.fill(0);
-        }
-      }
-      const validRecords = records.filter((record) => !results.has(record.name));
-      if (validRecords.length > 0) {
-        try {
-          const result = await logManager.alterScramCredentialRecords(validRecords);
-          if (result === 'timeout') {
-            for (const record of validRecords) {
-              fail(record.name, requestTimedOut, 'Timed out waiting for SCRAM credentials to commit.');
-            }
-          }
-        } catch (cause) {
-          for (const record of validRecords) {
-            fail(record.name, kafkaStorageError,
-              cause instanceof Error ? cause.message : 'SCRAM credential update failed.');
-          }
-        }
-      }
-    }
-    return encodeAlterUserScramCredentialsResponse(0, {
-      throttleTimeMs: 0,
-      results: users.map((user) => results.get(user) ?? { user, errorCode: 0, errorMessage: null }),
-    });
+    return this.securityApiHandler.performAlterUserScramCredentialsResponse(body, authorized);
   }
 
   private async forwardScramAlterRequest(
@@ -4253,6 +3080,7 @@ export class KafkaBrokerServer {
         logRetentionMs: this.logRetentionMs,
         logRetentionBytes: this.logRetentionBytes,
         logRetentionCheckIntervalMs: this.logRetentionCheckIntervalMs,
+        logAppendSyncIntervalMs: this.logAppendSyncIntervalMs,
         options: this.options,
       },
     }, apiVersion, body, principal, clientHost);
@@ -4358,7 +3186,7 @@ export class KafkaBrokerServer {
     }, apiVersion, body, principal, clientHost);
   }
 
-  private async createTopicsResponse(
+  private createTopicsResponse(
     apiVersion: number,
     body: Uint8Array,
     principal: string,
@@ -4366,157 +3194,12 @@ export class KafkaBrokerServer {
     clientId: string | null,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array> {
-    const logManager = this.requireLogManager();
-    const request = decodeCreateTopicsRequest(apiVersion, body);
-    if (!this.requireController().isLeader) {
-      return encodeCreateTopicsResponse(apiVersion, request.topics.map((topic) => ({
-        name: topic.name,
-        errorCode: notController,
-        errorMessage: 'This node is not the active Kafka controller.',
-        numPartitions: topic.numPartitions,
-        replicationFactor: topic.replicationFactor,
-      })));
-    }
-    const deadline = Date.now() + request.timeoutMs;
-    const topics = [];
-    const seenNames = new Set<string>();
-    for (const topic of request.topics) {
-      let errorCode = 0;
-      let errorMessage: string | null = null;
-      let topicId: string | undefined;
-      let partitionCount = -1;
-      let replicationFactor = -1;
-      let assignments: readonly (readonly number[])[] | undefined;
-      let topicConfigs = new Map<string, string>();
-      const fail = (code: number, message: string): void => {
-        errorCode = code;
-        errorMessage = message;
-      };
-      const configResult = validateTopicConfigs(topic.configs);
-      const canCreateTopic = this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.cluster,
-        clusterResourceName,
-        kafkaAclOperations.create,
-      ) || this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        topic.name,
-        kafkaAclOperations.create,
-      );
-
-      if (!isValidTopicName(topic.name)) {
-        fail(invalidTopic, `Topic name '${topic.name}' is invalid.`);
-      } else if (!canCreateTopic) {
-        fail(topicAuthorizationFailed, 'The authenticated principal is not authorized to create topic ' +
-          '\'' + topic.name + '\'.');
-      } else if (seenNames.has(topic.name)) {
-        fail(topicAlreadyExists, `Topic '${topic.name}' appears more than once in this request.`);
-      } else if (logManager.getTopic(topic.name)) {
-        fail(topicAlreadyExists, `Topic '${topic.name}' already exists.`);
-      } else if (configResult.error) {
-        fail(invalidConfig, configResult.error);
-      } else {
-        topicConfigs = configResult.values;
-        if (topic.assignments.length > 0) {
-          partitionCount = topic.assignments.length;
-          const assignedPartitions = new Map<number, readonly number[]>();
-          let assignmentIsValid = true;
-          const assignmentReplicationFactor = topic.assignments[0]?.brokerIds.length ?? 0;
-          replicationFactor = assignmentReplicationFactor;
-          for (const assignment of topic.assignments) {
-            if (!Number.isSafeInteger(assignment.partitionIndex) || assignment.partitionIndex < 0 ||
-              assignment.partitionIndex >= partitionCount || assignedPartitions.has(assignment.partitionIndex) ||
-              assignment.brokerIds.length !== assignmentReplicationFactor || assignmentReplicationFactor < 1 ||
-              assignmentReplicationFactor > this.brokers.length ||
-              new Set(assignment.brokerIds).size !== assignment.brokerIds.length ||
-              assignment.brokerIds.some((brokerId) => !this.brokers.some((broker) => broker.nodeId === brokerId))) {
-              assignmentIsValid = false;
-              break;
-            }
-            assignedPartitions.set(assignment.partitionIndex, assignment.brokerIds);
-          }
-          for (let partition = 0; partition < partitionCount && assignmentIsValid; partition += 1) {
-            assignmentIsValid = assignedPartitions.has(partition);
-          }
-          if (!assignmentIsValid || (topic.replicationFactor !== -1 &&
-            topic.replicationFactor !== assignmentReplicationFactor) ||
-            (topic.numPartitions !== -1 && topic.numPartitions !== partitionCount)) {
-            fail(invalidReplicaAssignment, 'Partition assignments must be contiguous and use configured brokers.');
-          } else {
-            assignments = Array.from({ length: partitionCount }, (_, partition) =>
-              assignedPartitions.get(partition) as readonly number[]);
-          }
-        } else {
-          partitionCount = topic.numPartitions === -1 ? this.defaultPartitions : topic.numPartitions;
-          if (!Number.isSafeInteger(partitionCount) || partitionCount < 1 || partitionCount > 0x7fff_ffff) {
-            fail(invalidPartitions, 'Topic partition count must be a positive INT32.');
-          }
-          replicationFactor = topic.replicationFactor === -1
-            ? this.defaultReplicationFactor
-            : topic.replicationFactor;
-          if (replicationFactor < 1 || replicationFactor > this.brokers.length) {
-            fail(invalidReplicationFactor, 'Topic replication factor must fit the configured broker set.');
-          }
-        }
-      }
-      seenNames.add(topic.name);
-
-      if (errorCode === 0 && !request.validateOnly) {
-        const quotaResult = this.clientQuotaManager.recordControllerMutation(
-          principal,
-          clientId,
-          partitionCount,
-          apiVersion >= 6,
-        );
-        quotaContext.throttleTimeMs = Math.max(quotaContext.throttleTimeMs, quotaResult.throttleTimeMs);
-        if (quotaResult.exceeded) {
-          fail(throttlingQuotaExceeded, 'The controller mutation quota has been exceeded.');
-        } else {
-          try {
-            const remainingTimeoutMs = Math.max(0, deadline - Date.now());
-            const result = await logManager.createTopicIfAbsent(
-              topic.name,
-              partitionCount,
-              remainingTimeoutMs,
-              replicationFactor,
-              assignments,
-              topicConfigs,
-            );
-            if (!result.committed) {
-              fail(requestTimedOut, `Timed out waiting for metadata for topic '${topic.name}' to commit.`);
-            } else if (!result.created) {
-              fail(topicAlreadyExists, `Topic '${topic.name}' already exists.`);
-            } else {
-              topicId = logManager.getTopicId(topic.name);
-            }
-          } catch (cause) {
-            if (cause instanceof KafkaMetadataCommitTimeoutError) {
-              fail(requestTimedOut, `Timed out waiting for metadata for topic '${topic.name}' to commit.`);
-            } else if (cause instanceof KafkaProtocolError && cause.message.includes('topic name')) {
-              fail(invalidTopic, cause.message);
-            } else {
-              fail(kafkaStorageError, cause instanceof Error ? cause.message : 'Kafka topic creation failed.');
-            }
-          }
-        }
-      }
-
-      topics.push({
-        name: topic.name,
-        ...(topicId ? { topicId } : {}),
-        errorCode,
-        errorMessage,
-        numPartitions: partitionCount,
-        replicationFactor,
-      });
-    }
-    return encodeCreateTopicsResponse(apiVersion, topics, quotaContext.throttleTimeMs);
+    return this.topicAdminResponseHandler.createTopicsResponse(
+      apiVersion, body, principal, clientHost, clientId, quotaContext,
+    );
   }
 
-  private async deleteTopicsResponse(
+  private deleteTopicsResponse(
     apiVersion: number,
     body: Uint8Array,
     principal: string,
@@ -4524,210 +3207,24 @@ export class KafkaBrokerServer {
     clientId: string | null,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array> {
-    const logManager = this.requireLogManager();
-    const request = decodeDeleteTopicsRequest(apiVersion, body);
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return encodeDeleteTopicsResponse(apiVersion, request.topics.map((topic) => ({
-        name: topic.name,
-        ...(topic.topicId ? { topicId: topic.topicId } : {}),
-        errorCode: notController,
-        errorMessage: 'This node is not the active Kafka controller.',
-      })));
-    }
-
-    const deadline = Date.now() + request.timeoutMs;
-    const results = [];
-    const seen = new Set<string>();
-    for (const topic of request.topics) {
-      let name = topic.name;
-      let errorCode = 0;
-      let errorMessage: string | null = null;
-      const fail = (code: number, message: string): void => {
-        errorCode = code;
-        errorMessage = message;
-      };
-      let duplicateKey: string | undefined;
-      let expectedTopicId: string | undefined;
-
-      if (apiVersion >= 6) {
-        if (!topic.topicId || topic.topicId === Buffer.alloc(16).toString('base64url')) {
-          if (name === null) {
-            fail(invalidRequest, 'A topic name or non-zero topic ID is required in DeleteTopics v6.');
-          } else if (!isValidTopicName(name)) {
-            fail(invalidTopic, 'The topic name is invalid.');
-          } else {
-            duplicateKey = name;
-          }
-        } else {
-          expectedTopicId = topic.topicId;
-          duplicateKey = topic.topicId;
-          name = logManager.getTopicName(topic.topicId) ?? name;
-        }
-      } else if (name === null || !isValidTopicName(name)) {
-        fail(invalidTopic, 'The topic name is invalid.');
-      } else {
-        duplicateKey = name;
-      }
-
-      if (errorCode === 0 && duplicateKey !== undefined && seen.has(duplicateKey)) {
-        fail(invalidRequest, 'A topic appears more than once in this request.');
-      }
-      if (duplicateKey !== undefined) {
-        seen.add(duplicateKey);
-      }
-
-      if (errorCode === 0 && name !== null && !this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        name,
-        kafkaAclOperations.delete,
-      )) {
-        fail(topicAuthorizationFailed, 'The authenticated principal is not authorized to delete topic ' +
-          '\'' + name + '\'.');
-      }
-
-      if (errorCode === 0 && name !== null && expectedTopicId !== undefined &&
-        logManager.getTopicId(name) !== expectedTopicId) {
-        fail(unknownTopicId, `Topic ID '${topic.topicId ?? ''}' does not identify topic '${name}'.`);
-      }
-      if (errorCode === 0 && name !== null) {
-        const partitionMutations = logManager.getTopicPartitionMetadata(name).length;
-        if (partitionMutations > 0) {
-          const quotaResult = this.clientQuotaManager.recordControllerMutation(
-            principal,
-            clientId,
-            partitionMutations,
-            apiVersion >= 5,
-          );
-          quotaContext.throttleTimeMs = Math.max(quotaContext.throttleTimeMs, quotaResult.throttleTimeMs);
-          if (quotaResult.exceeded) {
-            fail(throttlingQuotaExceeded, 'The controller mutation quota has been exceeded.');
-          }
-        }
-      }
-
-      if (errorCode === 0) {
-        try {
-          const result = await logManager.deleteTopic(
-            name,
-            Math.max(0, deadline - Date.now()),
-            expectedTopicId,
-          );
-          switch (result.status) {
-            case 'missing':
-              fail(unknownTopicOrPartition, `Topic '${name ?? ''}' does not exist.`);
-              break;
-            case 'unknown-topic-id':
-              fail(unknownTopicId, `Topic ID '${topic.topicId ?? ''}' does not exist.`);
-              break;
-            case 'timeout':
-              fail(requestTimedOut, `Timed out waiting for topic '${name ?? ''}' to be deleted.`);
-              break;
-            case 'deleted':
-              break;
-          }
-        } catch (cause) {
-          if (cause instanceof KafkaProtocolError && cause.message.includes('topic name')) {
-            fail(invalidTopic, cause.message);
-          } else {
-            fail(kafkaStorageError, cause instanceof Error ? cause.message : 'Kafka topic deletion failed.');
-          }
-        }
-      }
-
-      results.push({
-        name,
-        ...(topic.topicId ? { topicId: topic.topicId } : {}),
-        errorCode,
-        errorMessage,
-      });
-    }
-    return encodeDeleteTopicsResponse(apiVersion, results, quotaContext.throttleTimeMs);
+    return this.topicAdminResponseHandler.deleteTopicsResponse(
+      apiVersion, body, principal, clientHost, clientId, quotaContext,
+    );
   }
 
-  private async deleteRecordsResponse(
+  private deleteRecordsResponse(
     apiVersion: number,
     body: Uint8Array,
     signal: AbortSignal,
     principal: string,
     clientHost: string,
   ): Promise<Uint8Array | null> {
-    const logManager = this.requireLogManager();
-    const request = decodeDeleteRecordsRequest(apiVersion, body);
-    const deadline = Date.now() + request.timeoutMs;
-    const topics = await Promise.all(request.topics.map(async (topic) => ({
-      name: topic.name,
-      partitions: await Promise.all(topic.partitions.map(async (requested) => {
-        const metadata = logManager.getTopicPartitionMetadata(topic.name)[requested.partition];
-        const partitionLog = logManager.getTopic(topic.name)?.[requested.partition];
-        if (!isValidTopicName(topic.name) || internalTopicNames.has(topic.name)) {
-          return { partition: requested.partition, lowWatermark: -1n, errorCode: invalidTopic };
-        }
-        if (!this.isAuthorized(
-          principal,
-          clientHost,
-          kafkaAclResourceTypes.topic,
-          topic.name,
-          kafkaAclOperations.delete,
-        )) {
-          return { partition: requested.partition, lowWatermark: -1n, errorCode: topicAuthorizationFailed };
-        }
-        if (!metadata || !partitionLog) {
-          return { partition: requested.partition, lowWatermark: -1n, errorCode: unknownTopicOrPartition };
-        }
-        if (metadata.leaderId < 0) {
-          return { partition: requested.partition, lowWatermark: -1n, errorCode: leaderNotAvailable };
-        }
-        if (metadata.leaderId !== this.nodeId) {
-          return { partition: requested.partition, lowWatermark: -1n, errorCode: notLeaderOrFollower };
-        }
-        const offset = requested.offset === -1n ? partitionLog.highWatermark : requested.offset;
-        if (offset > partitionLog.highWatermark) {
-          return { partition: requested.partition, lowWatermark: -1n, errorCode: offsetOutOfRange };
-        }
-        const targetOffset = offset > partitionLog.logStartOffset ? offset : partitionLog.logStartOffset;
-        try {
-          await partitionLog.advanceLogStartOffset(targetOffset);
-        } catch {
-          return { partition: requested.partition, lowWatermark: -1n, errorCode: kafkaStorageError };
-        }
-        logManager.notifyRecordsAppended();
-        const replicated = await this.waitForLogStartOffset(
-          topic.name,
-          requested.partition,
-          offset,
-          metadata,
-          partitionLog,
-          logManager,
-          deadline,
-          signal,
-        );
-        if (signal.aborted) {
-          return { partition: requested.partition, lowWatermark: -1n, errorCode: requestTimedOut };
-        }
-        const currentMetadata = logManager.getTopicPartitionMetadata(topic.name)[requested.partition] ?? metadata;
-        return {
-          partition: requested.partition,
-          lowWatermark: this.logStartOffsetLowWatermark(
-            topic.name,
-            requested.partition,
-            currentMetadata,
-            partitionLog,
-            logManager,
-          ),
-          errorCode: replicated ? 0 : requestTimedOut,
-        };
-      })),
-    })));
-    if (signal.aborted) {
-      return null;
-    }
-    return encodeDeleteRecordsResponse(apiVersion, topics);
+    return this.topicAdminResponseHandler.deleteRecordsResponse(
+      apiVersion, body, signal, principal, clientHost,
+    );
   }
 
-  private async createPartitionsResponse(
+  private createPartitionsResponse(
     apiVersion: number,
     body: Uint8Array,
     principal: string,
@@ -4735,123 +3232,12 @@ export class KafkaBrokerServer {
     clientId: string | null,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array> {
-    const logManager = this.requireLogManager();
-    const request = decodeCreatePartitionsRequest(apiVersion, body);
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return encodeCreatePartitionsResponse(apiVersion, request.topics.map((topic) => ({
-        name: topic.name,
-        errorCode: notController,
-        errorMessage: 'This node is not the active Kafka controller.',
-      })));
-    }
-
-    const totalAdditionalPartitions = request.topics.reduce((total, topic) => {
-      const currentCount = logManager.getTopicPartitionMetadata(topic.name).length;
-      return currentCount > 0 && topic.count > currentCount ? total + topic.count - currentCount : total;
-    }, 0);
-    if (totalAdditionalPartitions > maxPartitionsPerRequest) {
-      return encodeCreatePartitionsResponse(apiVersion, request.topics.map((topic) => ({
-        name: topic.name,
-        errorCode: policyViolation,
-        errorMessage: 'The request exceeds the maximum of 10,000 additional partitions.',
-      })));
-    }
-
-    const deadline = Date.now() + request.timeoutMs;
-    const topics = [];
-    const seenNames = new Set<string>();
-    for (const topic of request.topics) {
-      let errorCode = 0;
-      let errorMessage: string | null = null;
-      const fail = (code: number, message: string): void => {
-        errorCode = code;
-        errorMessage = message;
-      };
-
-      if (!isValidTopicName(topic.name)) {
-        fail(invalidTopic, `Topic name '${topic.name}' is invalid.`);
-      } else if (seenNames.has(topic.name)) {
-        fail(invalidRequest, `Topic '${topic.name}' appears more than once in this request.`);
-      } else if (!this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        topic.name,
-        kafkaAclOperations.alter,
-      )) {
-        fail(topicAuthorizationFailed, 'The authenticated principal is not authorized to alter topic ' +
-          '\'' + topic.name + '\'.');
-      } else {
-        seenNames.add(topic.name);
-        const currentCount = logManager.getTopicPartitionMetadata(topic.name).length;
-        if (currentCount === 0) {
-          fail(unknownTopicOrPartition, `Topic '${topic.name}' does not exist.`);
-        } else if (!Number.isSafeInteger(topic.count) || topic.count < 1 || topic.count > 0x7fff_ffff ||
-          topic.count <= currentCount) {
-          fail(invalidPartitions, `The requested partition count must increase the current count of ${currentCount}.`);
-        } else if (topic.assignments !== null && topic.assignments.length !== topic.count - currentCount) {
-          fail(invalidReplicaAssignment,
-            `Partition assignments must specify ${topic.count - currentCount} additional partitions.`);
-        } else {
-          const quotaResult = request.validateOnly
-            ? { exceeded: false, throttleTimeMs: 0 }
-            : this.clientQuotaManager.recordControllerMutation(
-              principal,
-              clientId,
-              topic.count - currentCount,
-              apiVersion >= 3,
-            );
-          quotaContext.throttleTimeMs = Math.max(quotaContext.throttleTimeMs, quotaResult.throttleTimeMs);
-          if (quotaResult.exceeded) {
-            fail(throttlingQuotaExceeded, 'The controller mutation quota has been exceeded.');
-          } else {
-            try {
-              const result = await logManager.createPartitions(
-                topic.name,
-                topic.count,
-                Math.max(0, deadline - Date.now()),
-                topic.assignments?.map((assignment) => assignment.brokerIds) ?? null,
-                request.validateOnly,
-              );
-              switch (result.status) {
-                case 'missing':
-                  fail(unknownTopicOrPartition, `Topic '${topic.name}' does not exist.`);
-                  break;
-                case 'invalid-count':
-                  fail(invalidPartitions,
-                    `The requested partition count must increase the current count of ${result.currentCount}.`);
-                  break;
-                case 'invalid-assignment':
-                  fail(invalidReplicaAssignment, result.message);
-                  break;
-                case 'too-many':
-                  fail(policyViolation, 'The request exceeds the maximum of 10,000 additional partitions.');
-                  break;
-                case 'timeout':
-                  fail(requestTimedOut, `Timed out waiting for partitions for topic '${topic.name}' to commit.`);
-                  break;
-                case 'expanded':
-                case 'validated':
-                  break;
-              }
-            } catch (cause) {
-              if (cause instanceof KafkaProtocolError && cause.message.includes('topic name')) {
-                fail(invalidTopic, cause.message);
-              } else {
-                fail(kafkaStorageError, cause instanceof Error ? cause.message : 'Kafka partition creation failed.');
-              }
-            }
-          }
-        }
-      }
-
-      topics.push({ name: topic.name, errorCode, errorMessage });
-    }
-    return encodeCreatePartitionsResponse(apiVersion, topics, quotaContext.throttleTimeMs);
+    return this.topicAdminResponseHandler.createPartitionsResponse(
+      apiVersion, body, principal, clientHost, clientId, quotaContext,
+    );
   }
 
-  private async produceResponse(
+  private produceResponse(
     apiVersion: number,
     body: Uint8Array,
     signal: AbortSignal,
@@ -4860,293 +3246,16 @@ export class KafkaBrokerServer {
     clientId: string | null,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array | null> {
-    const logManager = this.requireLogManager();
-    const request = decodeProduceRequest(apiVersion, body);
-    const transactionalId = request.transactionalId ?? null;
-    const transactionalIdAuthorized = transactionalId === null || this.isAuthorized(
+    return produceApiResponse(
+      this.produceApiContext,
+      apiVersion,
+      body,
+      signal,
       principal,
       clientHost,
-      kafkaAclResourceTypes.transactionalId,
-      transactionalId,
-      kafkaAclOperations.write,
+      clientId,
+      quotaContext,
     );
-    const deadline = Date.now() + request.timeoutMs;
-    const topics: KafkaProduceTopicResponse[] = [];
-    const leaderIds = new Set<number>();
-    let producedBytes = 0;
-    const partitionFailure = (
-      partitionIndex: number,
-      errorCode: number,
-      metadata?: KafkaTopicPartitionMetadata,
-      partitionLog?: KafkaPartitionLog,
-    ): KafkaProducePartitionResponse => {
-      const currentLeader = apiVersion >= 10 && errorCode === notLeaderOrFollower && metadata !== undefined
-        ? { leaderId: metadata.leaderId, leaderEpoch: metadata.leaderEpoch ?? -1 }
-        : undefined;
-      if (currentLeader && currentLeader.leaderId >= 0) {
-        leaderIds.add(currentLeader.leaderId);
-      }
-      return {
-        partitionIndex,
-        errorCode,
-        baseOffset: -1n,
-        logAppendTimeMs: -1n,
-        logStartOffset: partitionLog?.logStartOffset ?? -1n,
-        ...(currentLeader === undefined ? {} : { currentLeader }),
-      };
-    };
-    for (const topic of request.topics) {
-      const topicName = apiVersion >= 13
-        ? logManager.getTopicName(topic.topicId ?? '') ?? null
-        : topic.name;
-      if (topicName === null) {
-        topics.push({
-          name: null,
-          ...(topic.topicId === undefined ? {} : { topicId: topic.topicId }),
-          partitions: topic.partitions.map(({ partitionIndex }) =>
-            partitionFailure(partitionIndex, unknownTopicId)),
-        });
-        continue;
-      }
-      const topicId = logManager.getTopicId(topicName) ?? topic.topicId;
-      if (topicName === internalOffsetsTopic) {
-        topics.push({
-          name: topicName,
-          ...(apiVersion >= 13 ? { topicId } : {}),
-          partitions: topic.partitions.map(({ partitionIndex }) => partitionFailure(partitionIndex, invalidTopic)),
-        });
-        continue;
-      }
-      const topicAuthorized = this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        topicName,
-        kafkaAclOperations.write,
-      );
-      if (!transactionalIdAuthorized || !topicAuthorized) {
-        topics.push({
-          name: topicName,
-          ...(apiVersion >= 13 ? { topicId } : {}),
-          partitions: topic.partitions.map(({ partitionIndex }) => partitionFailure(
-            partitionIndex,
-            transactionalIdAuthorized ? topicAuthorizationFailed : transactionalIdAuthorizationFailed,
-          )),
-        });
-        continue;
-      }
-      let topicLogs = logManager.getTopic(topicName);
-      let topicError = unknownTopicOrPartition;
-      if (!topicLogs && this.autoCreateTopics && this.requireController().hasCurrentMetadataLeader) {
-        const canCreateTopic = this.isAuthorized(
-          principal,
-          clientHost,
-          kafkaAclResourceTypes.cluster,
-          clusterResourceName,
-          kafkaAclOperations.create,
-        ) || this.isAuthorized(
-          principal,
-          clientHost,
-          kafkaAclResourceTypes.topic,
-          topicName,
-          kafkaAclOperations.create,
-        );
-        if (!canCreateTopic) {
-          topics.push({
-            name: topicName,
-            ...(apiVersion >= 13 ? { topicId } : {}),
-            partitions: topic.partitions.map(({ partitionIndex }) =>
-              partitionFailure(partitionIndex, topicAuthorizationFailed)),
-          });
-          continue;
-        }
-        const quotaResult = this.clientQuotaManager.recordControllerMutation(
-          principal,
-          clientId,
-          this.defaultPartitions,
-          false,
-        );
-        quotaContext.throttleTimeMs = Math.max(quotaContext.throttleTimeMs, quotaResult.throttleTimeMs);
-        try {
-          const remainingTimeoutMs = Math.max(0, deadline - Date.now());
-          topicLogs = await logManager.ensureTopic(topicName, this.defaultPartitions, remainingTimeoutMs);
-        } catch (cause) {
-          if (!(cause instanceof KafkaMetadataCommitTimeoutError)) {
-            throw cause;
-          }
-          topicError = requestTimedOut;
-        }
-      }
-      const topicMetadata = logManager.getTopicPartitionMetadata(topicName);
-      const partitions: KafkaProducePartitionResponse[] = [];
-      for (const requested of topic.partitions) {
-        let partitionMetadata = topicMetadata[requested.partitionIndex];
-        const partitionLog = topicLogs?.[requested.partitionIndex];
-        if (!this.requireController().hasCurrentMetadataLeader || !partitionMetadata || partitionMetadata.leaderId < 0 ||
-          partitionMetadata.leaderId !== this.nodeId || !partitionLog) {
-          const errorCode = !this.requireController().hasCurrentMetadataLeader
-              ? notLeaderOrFollower
-              : !partitionMetadata
-              ? topicError
-              : partitionMetadata.leaderId < 0
-                ? leaderNotAvailable
-                : partitionMetadata.leaderId !== this.nodeId
-                  ? notLeaderOrFollower
-                  : leaderNotAvailable;
-          partitions.push(partitionFailure(requested.partitionIndex, errorCode, partitionMetadata, partitionLog));
-          continue;
-        }
-        if (requested.recordSet === null || requested.recordSet === undefined) {
-          partitions.push(partitionFailure(requested.partitionIndex, invalidRecord, partitionMetadata, partitionLog));
-          continue;
-        }
-        try {
-          await this.refreshInSyncReplicas(
-            topicName,
-            requested.partitionIndex,
-            partitionMetadata,
-            partitionLog,
-            logManager,
-          );
-          partitionMetadata = logManager.getTopicPartitionMetadata(topicName)[requested.partitionIndex] ?? partitionMetadata;
-          if (!this.requireController().hasCurrentMetadataLeader || partitionMetadata.leaderId !== this.nodeId) {
-            partitions.push(partitionFailure(
-              requested.partitionIndex,
-              notLeaderOrFollower,
-              partitionMetadata,
-              partitionLog,
-            ));
-            continue;
-          }
-          const configuredMinimumIsr = Number(logManager.getTopicConfigValues(topicName)
-            .get('min.insync.replicas') ?? this.minInSyncReplicas);
-          const minimumIsr = Math.min(configuredMinimumIsr, partitionMetadata.replicas.length);
-          if (request.acks === -1 && partitionMetadata.isr.length < minimumIsr) {
-            partitions.push(partitionFailure(
-              requested.partitionIndex,
-              notEnoughReplicas,
-              partitionMetadata,
-              partitionLog,
-            ));
-            continue;
-          }
-          const recordSet = requested.recordSet;
-          if (recordSet === null || recordSet === undefined) {
-            partitions.push(partitionFailure(requested.partitionIndex, invalidRecord, partitionMetadata, partitionLog));
-            continue;
-          }
-          const baseOffset = transactionalId === null
-            ? await partitionLog.append(recordSet, partitionMetadata.leaderEpoch)
-            : await this.requireTransactionManager().appendTransactional(
-              transactionalId,
-              topicName,
-              requested.partitionIndex,
-              recordSet,
-              partitionMetadata.leaderEpoch,
-            );
-          producedBytes += recordSet.byteLength;
-          if (partitionMetadata.isr.length === 1 && partitionMetadata.isr[0] === this.nodeId &&
-            partitionMetadata.isr.length >= minimumIsr) {
-            await partitionLog.advanceHighWatermark(partitionLog.logEndOffset);
-          }
-          logManager.notifyRecordsAppended();
-          let replicated = true;
-          if (request.acks === -1) {
-            const waitStartedAt = performance.now();
-            try {
-              replicated = await this.waitForHighWatermark(
-                logManager,
-                partitionLog,
-                partitionLog.logEndOffset,
-                Math.max(0, deadline - Date.now()),
-                signal,
-              );
-            } finally {
-              quotaContext.awaitedWaitMs += performance.now() - waitStartedAt;
-            }
-          }
-          const afterAppendMetadata = logManager.getTopicPartitionMetadata(topicName)[requested.partitionIndex] ??
-            partitionMetadata;
-          const afterAppendMinimumIsr = Math.min(configuredMinimumIsr, afterAppendMetadata.replicas.length);
-          const errorCode = request.acks === -1 && afterAppendMetadata.isr.length < afterAppendMinimumIsr
-            ? notEnoughReplicasAfterAppend
-            : replicated ? 0 : requestTimedOut;
-          partitions.push({
-            partitionIndex: requested.partitionIndex,
-            errorCode,
-            baseOffset: errorCode === 0 ? baseOffset : -1n,
-            logAppendTimeMs: -1n,
-            logStartOffset: partitionLog.logStartOffset,
-          });
-        } catch (cause) {
-          if (cause instanceof KafkaProduceError) {
-            if (cause.errorCode === duplicateSequenceNumber && request.acks === -1 &&
-              cause.baseOffset !== undefined && cause.endOffset !== undefined) {
-              const waitStartedAt = performance.now();
-              let replicated: boolean;
-              try {
-                replicated = await this.waitForHighWatermark(
-                  logManager,
-                  partitionLog,
-                  cause.endOffset,
-                  Math.max(0, deadline - Date.now()),
-                  signal,
-                );
-              } finally {
-                quotaContext.awaitedWaitMs += performance.now() - waitStartedAt;
-              }
-              partitions.push({
-                partitionIndex: requested.partitionIndex,
-                errorCode: replicated ? duplicateSequenceNumber : requestTimedOut,
-                baseOffset: replicated ? cause.baseOffset : -1n,
-                logAppendTimeMs: -1n,
-                logStartOffset: partitionLog.logStartOffset,
-              });
-              continue;
-            }
-            partitions.push({
-              partitionIndex: requested.partitionIndex,
-              errorCode: cause.errorCode,
-              baseOffset: cause.baseOffset ?? -1n,
-              logAppendTimeMs: -1n,
-              logStartOffset: partitionLog.logStartOffset,
-            });
-          } else {
-            partitions.push(partitionFailure(
-              requested.partitionIndex,
-              cause instanceof KafkaCorruptMessageError
-                ? corruptMessage
-                : cause instanceof KafkaProtocolError ? invalidRecord : kafkaStorageError,
-              partitionMetadata,
-              partitionLog,
-            ));
-          }
-        }
-      }
-      topics.push({
-        name: topicName,
-        ...(apiVersion >= 13 ? { topicId } : {}),
-        partitions,
-      });
-    }
-    quotaContext.throttleTimeMs = Math.max(
-      quotaContext.throttleTimeMs,
-      this.clientQuotaManager.recordProducerBytes(principal, clientId, producedBytes),
-    );
-    if (request.acks === 0) {
-      if (topics.some((topic) => topic.partitions.some((partition) => partition.errorCode !== 0))) {
-        throw new KafkaProtocolError('Produce request with acks=0 failed');
-      }
-      return null;
-    }
-    const endpoints = this.brokerMetadata().filter((broker) => leaderIds.has(broker.nodeId));
-    return encodeProduceResponse(apiVersion, {
-      topics,
-      throttleTimeMs: 0,
-      ...(apiVersion >= 10 && endpoints.length > 0
-        ? { nodeEndpoints: endpoints.map(({ nodeId, host, port }) => ({ nodeId, host, port, rack: null })) }
-        : {}),
-    });
   }
 
   private async waitForHighWatermark(
@@ -5404,6 +3513,17 @@ export class KafkaBrokerServer {
     const offsets = metadata.isr.map((brokerId) => brokerId === this.nodeId
       ? partitionLog.logEndOffset
       : replicaOffsets?.get(brokerId) ?? 0n);
+    const now = Date.now();
+    for (const replicaId of metadata.replicas) {
+      if (metadata.isr.includes(replicaId) ||
+        !this.canReplicaRejoinIsr(replicaId, key, metadata, partitionLog, logManager, now)) {
+        continue;
+      }
+      const fetchOffset = replicaOffsets?.get(replicaId);
+      if (fetchOffset !== undefined) {
+        offsets.push(fetchOffset);
+      }
+    }
     const highWatermark = offsets.reduce((minimum, offset) => offset < minimum ? offset : minimum);
     const configuredMinimumIsr = Number(logManager.getTopicConfigValues(topic)
       .get('min.insync.replicas') ?? this.minInSyncReplicas);
@@ -5436,7 +3556,6 @@ export class KafkaBrokerServer {
     const firstSeenAt = this.partitionFirstSeenAt.get(key) ?? now;
     this.partitionFirstSeenAt.set(key, firstSeenAt);
     const offsets = this.replicaFetchOffsets.get(key);
-    const contactTimes = this.replicaFetchContactTimes.get(key);
     const caughtUpTimes = this.replicaLastCaughtUpTimes.get(key);
     const desired = new Set<number>([this.nodeId]);
     for (const replicaId of metadata.isr) {
@@ -5454,12 +3573,9 @@ export class KafkaBrokerServer {
       if (desired.has(replicaId)) {
         continue;
       }
-      const lastContactAt = contactTimes?.get(replicaId);
       const fetchOffset = offsets?.get(replicaId);
-      const lastCaughtUpAt = caughtUpTimes?.get(replicaId);
-      if (lastContactAt !== undefined && now - lastContactAt <= this.replicaLagTimeMaxMs &&
-        fetchOffset !== undefined && fetchOffset >= partitionLog.logEndOffset &&
-        lastCaughtUpAt !== undefined && now - lastCaughtUpAt <= this.replicaLagTimeMaxMs) {
+      if (fetchOffset !== undefined && fetchOffset >= partitionLog.highWatermark &&
+        this.canReplicaRejoinIsr(replicaId, key, metadata, partitionLog, logManager, now)) {
         desired.add(replicaId);
       }
     }
@@ -5484,283 +3600,80 @@ export class KafkaBrokerServer {
     }
   }
 
+  private canReplicaRejoinIsr(
+    replicaId: number,
+    key: string,
+    metadata: KafkaTopicPartitionMetadata,
+    partitionLog: KafkaPartitionLog,
+    logManager: KafkaLogManager,
+    now: number,
+  ): boolean {
+    if (metadata.isr.includes(replicaId) || metadata.removingReplicas?.includes(replicaId)) {
+      return false;
+    }
+    const registration = logManager.getBrokerRegistration(replicaId);
+    if (!registration || registration.fenced || registration.inControlledShutdown) {
+      return false;
+    }
+    const fetchOffset = this.replicaFetchOffsets.get(key)?.get(replicaId);
+    const lastContactAt = this.replicaFetchContactTimes.get(key)?.get(replicaId);
+    const lastCaughtUpAt = this.replicaLastCaughtUpTimes.get(key)?.get(replicaId);
+    if (fetchOffset === undefined || lastContactAt === undefined ||
+      now - lastContactAt > this.replicaLagTimeMaxMs || lastCaughtUpAt === undefined ||
+      now - lastCaughtUpAt > this.replicaLagTimeMaxMs) {
+      return false;
+    }
+    const currentLeaderEpochStartOffset = metadata.leaderEpoch > 0
+      ? partitionLog.endOffsetForLeaderEpoch(metadata.leaderEpoch - 1, metadata.leaderEpoch)?.endOffset
+      : undefined;
+    return fetchOffset >= (currentLeaderEpochStartOffset ?? partitionLog.logStartOffset);
+  }
+
   private brokerLifecycleEndpoints(
     controller: KafkaRaftController,
     logManager: KafkaLogManager,
   ): readonly { readonly name: string; readonly host: string; readonly port: number }[] {
-    const identity = logManager.storageIdentity;
-    const endpoints: { name: string; host: string; port: number }[] = [];
-    const seen = new Set<string>();
-    const add = (endpoint: { readonly name: string; readonly host: string; readonly port: number } | undefined): void => {
-      if (!endpoint) {
-        return;
-      }
-      const key = `${endpoint.host}\u0000${endpoint.port}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        endpoints.push(endpoint);
-      }
-    };
-    add(controller.leaderEndpoint);
-    for (const voter of identity.controllerVoters) {
-      const endpoint = voter.endpoints.find(({ name }) => name === identity.controllerEndpoint.name) ??
-        voter.endpoints[0];
-      add(endpoint);
-    }
-    return endpoints;
+    return getBrokerLifecycleEndpoints(controller, logManager);
   }
 
-  private async registerBrokerWithController(
+  private registerBrokerWithController(
     logManager: KafkaLogManager,
     controller: KafkaRaftController,
   ): Promise<{ readonly brokerEpoch: bigint }> {
-    const address = this.address;
-    if (!address) {
-      throw new KafkaProtocolError('Kafka broker failed to acquire a listening address');
-    }
-    const incarnationId = generateKafkaUuid();
-    const localBroker = this.brokers.find((broker) => broker.nodeId === this.nodeId);
-    const previousBrokerEpoch = logManager.getBrokerRegistration(this.nodeId)?.brokerEpoch ?? -1n;
-    const securityProtocol = this.saslMechanisms.length > 0
-      ? this.brokerTls === undefined ? 2 : 3
-      : this.brokerTls === undefined ? 0 : 1;
-    const request: KafkaBrokerRegistrationRequest = {
-      brokerId: this.nodeId,
-      clusterId: logManager.clusterId,
-      incarnationId,
-      listeners: [{
-        name: 'BROKER',
-        host: address.host,
-        port: address.port,
-        securityProtocol,
-      }],
-      features: kafka44FeatureCapabilities,
-      rack: localBroker?.rack ?? null,
-      isMigratingZkBroker: false,
-      logDirs: logManager.getLogDirectoryViews().map(({ directoryId }) => directoryId),
-      previousBrokerEpoch,
-    };
-    const deadline = Date.now() + brokerLifecycleTimeoutMs;
-    let lastError: unknown;
-    while (!this.closing && Date.now() < deadline) {
-      for (const endpoint of this.brokerLifecycleEndpoints(controller, logManager)) {
-        try {
-          const response = await new KafkaRaftPeerClient({
-            endpoint,
-            requestTimeoutMs: 1_000,
-            ...(this.controllerTls === undefined ? {} : { tls: this.controllerTls }),
-          }).registerBroker(brokerRegistrationApiVersion, request);
-          if (response.errorCode === 0 && response.brokerEpoch >= 0n) {
-            return { brokerEpoch: response.brokerEpoch };
-          }
-          brokerStartupDebug(
-            'broker %d registration via %s:%d returned error %d',
-            this.nodeId,
-            endpoint.host,
-            endpoint.port,
-            response.errorCode,
-          );
-          if (response.errorCode === notController || response.errorCode === brokerNotAvailable ||
-            response.errorCode === duplicateBrokerRegistration) {
-            lastError = new KafkaBrokerError(response.errorCode,
-              `Controller ${endpoint.host}:${endpoint.port} could not register broker ${this.nodeId}`);
-            continue;
-          }
-          throw new KafkaBrokerError(response.errorCode,
-            `Kafka controller rejected broker registration for broker ${this.nodeId}`);
-        } catch (cause) {
-          if (cause instanceof KafkaBrokerError && cause.errorCode !== notController &&
-            cause.errorCode !== brokerNotAvailable && cause.errorCode !== duplicateBrokerRegistration) {
-            throw cause;
-          }
-          lastError = cause;
-          brokerStartupDebug(
-            'broker %d registration via %s:%d failed: %O',
-            this.nodeId,
-            endpoint.host,
-            endpoint.port,
-            cause,
-          );
-        }
-      }
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
-    }
-    throw new KafkaProtocolError(`Timed out waiting for broker ${this.nodeId} registration`, { cause: lastError });
+    return this.brokerLifecycle.registerBrokerWithController(logManager, controller);
   }
 
-  private async sendBrokerHeartbeat(
+  private sendBrokerHeartbeat(
     logManager: KafkaLogManager,
     controller: KafkaRaftController,
-    wantFence = !this.brokerReadyToUnfence,
-    wantShutDown = false,
+    wantFence?: boolean,
+    wantShutDown?: boolean,
   ): Promise<KafkaBrokerHeartbeatResponse | undefined> {
-    const brokerEpoch = this.brokerEpochValue;
-    if (brokerEpoch === undefined) {
-      return undefined;
-    }
-    const request: KafkaBrokerHeartbeatRequest = {
-      brokerId: this.nodeId,
-      brokerEpoch,
-      currentMetadataOffset: logManager.metadataLogHighWatermark,
-      wantFence,
-      wantShutDown,
-      offlineLogDirs: [],
-      cordonedLogDirs: null,
-    };
-    if (controller.isLeader) {
-      const response = decodeBrokerHeartbeatResponse(await controller.handleBrokerHeartbeatRequest(
-        brokerHeartbeatApiVersion,
-        encodeBrokerHeartbeatRequest(brokerHeartbeatApiVersion, request),
-        true,
-      ));
-      if (response.errorCode === 0) {
-        return response;
-      }
-      if (response.errorCode !== notController && response.errorCode !== brokerNotAvailable) {
-        throw new KafkaBrokerError(response.errorCode,
-          `Kafka controller rejected broker heartbeat for broker ${this.nodeId}`);
-      }
-    }
-    for (const endpoint of this.brokerLifecycleEndpoints(controller, logManager)) {
-      try {
-        const response = await new KafkaRaftPeerClient({
-          endpoint,
-          requestTimeoutMs: 1_000,
-          ...(this.controllerTls === undefined ? {} : { tls: this.controllerTls }),
-        }).brokerHeartbeat(brokerHeartbeatApiVersion, request);
-        if (response.errorCode === 0) {
-          return response;
-        }
-        if (response.errorCode === notController || response.errorCode === brokerNotAvailable) {
-          continue;
-        }
-        throw new KafkaBrokerError(response.errorCode,
-          `Kafka controller rejected broker heartbeat for broker ${this.nodeId}`);
-      } catch (cause) {
-        if (cause instanceof KafkaBrokerError && cause.errorCode !== notController &&
-          cause.errorCode !== brokerNotAvailable) {
-          throw cause;
-        }
-      }
-    }
-    return undefined;
+    return this.brokerLifecycle.sendBrokerHeartbeat(logManager, controller, wantFence, wantShutDown);
   }
 
-  private async waitForBrokerUnfenced(logManager: KafkaLogManager, controller: KafkaRaftController): Promise<void> {
-    this.brokerReadyToUnfence = true;
-    const deadline = Date.now() + brokerLifecycleTimeoutMs;
-    let lastError: unknown;
-    let lastHeartbeatState: string | undefined;
-    const registrationOffset = logManager.getBrokerRegistrationRecordOffset(this.nodeId);
-    while (!this.closing && Date.now() < deadline) {
-      try {
-        const response = await this.sendBrokerHeartbeat(logManager, controller);
-        const heartbeatState = response === undefined
-          ? 'unavailable'
-          : `fenced=${response.isFenced},caughtUp=${response.isCaughtUp}`;
-        if (heartbeatState !== lastHeartbeatState) {
-          brokerStartupDebug(
-            'broker %d activation heartbeat state %s; metadata high watermark %s, registration offset %s',
-            this.nodeId,
-            heartbeatState,
-            logManager.metadataLogHighWatermark.toString(),
-            registrationOffset?.toString() ?? 'unavailable',
-          );
-          lastHeartbeatState = heartbeatState;
-        }
-        if (response) {
-          this.brokerLastSuccessfulHeartbeatAt = Date.now();
-          if (!response.isFenced && response.isCaughtUp) {
-            this.setBrokerFenced(false);
-            return;
-          }
-        }
-      } catch (cause) {
-        lastError = cause;
-        if (cause instanceof KafkaBrokerError && cause.errorCode === staleBrokerEpoch) {
-          throw cause;
-        }
-      }
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
-    }
-    throw new KafkaProtocolError(`Timed out waiting for broker ${this.nodeId} to become active`, { cause: lastError });
+  private waitForBrokerUnfenced(logManager: KafkaLogManager, controller: KafkaRaftController): Promise<void> {
+    return this.brokerLifecycle.waitForBrokerUnfenced(logManager, controller);
   }
 
   private startBrokerHeartbeats(logManager: KafkaLogManager, controller: KafkaRaftController): void {
-    this.brokerHeartbeatStopRequested = false;
-    const task = this.runBrokerHeartbeats(logManager, controller);
-    this.brokerHeartbeatTask = task;
-    void task.finally(() => {
-      if (this.brokerHeartbeatTask === task) {
-        this.brokerHeartbeatTask = undefined;
-      }
-    });
+    this.brokerLifecycle.startBrokerHeartbeats(logManager, controller);
   }
 
-  private async runBrokerHeartbeats(logManager: KafkaLogManager, controller: KafkaRaftController): Promise<void> {
-    while (!this.brokerHeartbeatStopRequested) {
-      try {
-        const response = await this.sendBrokerHeartbeat(logManager, controller);
-        if (response) {
-          this.brokerLastSuccessfulHeartbeatAt = Date.now();
-          this.setBrokerFenced(response.isFenced);
-          if (response.shouldShutDown) {
-            return;
-          }
-        } else if (Date.now() - this.brokerLastSuccessfulHeartbeatAt >= brokerSessionTimeoutMs) {
-          this.setBrokerFenced(true);
-        }
-      } catch (cause) {
-        if (cause instanceof KafkaBrokerError && cause.errorCode === staleBrokerEpoch) {
-          this.setBrokerFenced(true);
-          return;
-        }
-        if (Date.now() - this.brokerLastSuccessfulHeartbeatAt >= brokerSessionTimeoutMs) {
-          this.setBrokerFenced(true);
-        }
-      }
-      if (this.brokerHeartbeatStopRequested) {
-        return;
-      }
-      await new Promise<void>((resolveDelay) => {
-        const timer = setTimeout(() => {
-          this.brokerHeartbeatStopWake = undefined;
-          resolveDelay();
-        }, brokerHeartbeatIntervalMs);
-        this.brokerHeartbeatStopWake = () => {
-          clearTimeout(timer);
-          this.brokerHeartbeatStopWake = undefined;
-          resolveDelay();
-        };
-      });
-    }
+  private runBrokerHeartbeats(logManager: KafkaLogManager, controller: KafkaRaftController): Promise<void> {
+    return this.brokerLifecycle.runBrokerHeartbeats(logManager, controller);
   }
 
-  private async stopBrokerLifecycle(): Promise<void> {
-    await this.stopBrokerHeartbeats();
-    const controller = this.controller;
-    const logManager = this.logManager;
-    if (controller && logManager && this.brokerEpochValue !== undefined) {
-      await this.sendBrokerHeartbeat(logManager, controller, true, true).catch(() => undefined);
-    }
-    this.brokerEpochValue = undefined;
-    this.setBrokerFenced(true);
+  private stopBrokerLifecycle(): Promise<void> {
+    return this.brokerLifecycle.stopBrokerLifecycle(this.logManager, this.controller);
   }
 
-  private async stopBrokerHeartbeats(): Promise<void> {
-    this.brokerHeartbeatStopRequested = true;
-    this.brokerHeartbeatStopWake?.();
-    await this.brokerHeartbeatTask?.catch(() => undefined);
-    this.brokerHeartbeatTask = undefined;
+  private stopBrokerHeartbeats(): Promise<void> {
+    return this.brokerLifecycle.stopBrokerHeartbeats();
   }
 
   private setBrokerFenced(fenced: boolean): void {
-    if (fenced && !this.brokerFenced) {
-      for (const socket of this.brokerSockets) {
-        socket.destroy();
-      }
-    }
-    this.brokerFenced = fenced;
+    this.brokerLifecycle.setBrokerFenced(fenced);
   }
 
   private async allocateProducerIdRange(): Promise<{ readonly producerIdStart: bigint; readonly producerIdLen: number }> {
@@ -5839,7 +3752,7 @@ export class KafkaBrokerServer {
     }
   }
 
-  private async fetchResponse(
+  private fetchResponse(
     body: Uint8Array,
     signal: AbortSignal,
     apiVersion: number,
@@ -5848,230 +3761,16 @@ export class KafkaBrokerServer {
     clientId: string | null,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array | null> {
-    const logManager = this.requireLogManager();
-    const request = decodeFetchRequest(apiVersion, body);
-    if (request.clusterId !== null && request.clusterId !== logManager.clusterId) {
-      return encodeFetchResponse(apiVersion, [], { errorCode: rebootstrapRequired });
-    }
-    if (request.sessionId !== 0) {
-      return encodeFetchResponse(apiVersion, [], { errorCode: fetchSessionIdNotFound });
-    }
-    const replicaFetch = request.replicaId >= 0;
-    const replicaFetchAuthorized = !replicaFetch || this.isAuthorized(
+    return fetchApiResponse(
+      this.fetchApiContext,
+      body,
+      signal,
+      apiVersion,
       principal,
       clientHost,
-      kafkaAclResourceTypes.cluster,
-      clusterResourceName,
-      kafkaAclOperations.clusterAction,
+      clientId,
+      quotaContext,
     );
-    const responseDataBytesLimit = this.fetchResponseDataBytesLimit();
-    const responseReservationBytes = this.fetchResponseReservationBytes();
-    const startedAt = Date.now();
-    while (true) {
-      if (signal.aborted) {
-        return null;
-      }
-      await quotaContext.reserveResponseBytes?.(responseReservationBytes);
-      const generation = logManager.dataGeneration;
-      const topics: KafkaFetchResponseTopic[] = [];
-      let totalBytes = 0;
-      let hasError = false;
-      let hasLeaderEndpoint = false;
-      const controllerAvailable = this.requireController().hasCurrentMetadataLeader;
-      for (const topic of request.topics) {
-        const topicName = topic.topicId === undefined ? topic.name : logManager.getTopicName(topic.topicId) ?? null;
-        const topicLogs = topicName === null ? undefined : logManager.getTopic(topicName);
-        const topicMetadata = topicName === null ? [] : logManager.getTopicPartitionMetadata(topicName);
-        const partitions: KafkaFetchResponsePartition[] = [];
-        for (const requested of topic.partitions) {
-          const metadata = topicMetadata[requested.partitionIndex];
-          const partitionLog = topicLogs?.[requested.partitionIndex];
-          const partitionId = requested.partitionIndex;
-          let errorCode = 0;
-          if (replicaFetch && !replicaFetchAuthorized) {
-            errorCode = topicAuthorizationFailed;
-          } else if (topicName === null) {
-            errorCode = unknownTopicId;
-          } else if (!replicaFetch && !this.isAuthorized(
-            principal,
-            clientHost,
-            kafkaAclResourceTypes.topic,
-            topicName,
-            kafkaAclOperations.read,
-          )) {
-            errorCode = topicAuthorizationFailed;
-          } else if (!controllerAvailable) {
-            errorCode = notLeaderOrFollower;
-          } else if (!metadata) {
-            errorCode = unknownTopicOrPartition;
-          } else if (requested.currentLeaderEpoch >= 0 && requested.currentLeaderEpoch < metadata.leaderEpoch) {
-            errorCode = fencedLeaderEpoch;
-          } else if (requested.currentLeaderEpoch > metadata.leaderEpoch) {
-            errorCode = unknownLeaderEpoch;
-          } else if (metadata.leaderId < 0) {
-            errorCode = leaderNotAvailable;
-          } else if (metadata.leaderId !== this.nodeId) {
-            errorCode = notLeaderOrFollower;
-          } else if (!partitionLog) {
-            errorCode = kafkaStorageError;
-          }
-          if (errorCode !== 0) {
-            hasError = true;
-            const includeCurrentLeader = apiVersion >= 16 && metadata &&
-              (errorCode === notLeaderOrFollower || errorCode === fencedLeaderEpoch);
-            if (includeCurrentLeader) {
-              hasLeaderEndpoint ||= metadata.leaderId >= 0;
-            }
-            partitions.push({
-              partitionIndex: partitionId,
-              errorCode: apiVersion <= 5 && errorCode === kafkaStorageError ? notLeaderOrFollower : errorCode,
-              highWatermark: 0n,
-              lastStableOffset: -1n,
-              logStartOffset: -1n,
-              abortedTransactions: null,
-              preferredReadReplica: -1,
-              records: null,
-              ...(includeCurrentLeader
-                ? { currentLeader: { leaderId: metadata.leaderId, leaderEpoch: metadata.leaderEpoch } }
-                : {}),
-            });
-            continue;
-          }
-          const currentMetadata = metadata as NonNullable<typeof metadata>;
-          const currentLog = partitionLog as NonNullable<typeof partitionLog>;
-          if (replicaFetch && (!currentMetadata.replicas.includes(request.replicaId) || request.replicaId === this.nodeId)) {
-            hasError = true;
-            partitions.push({
-              partitionIndex: partitionId,
-              errorCode: notLeaderOrFollower,
-              highWatermark: currentLog.highWatermark,
-              lastStableOffset: currentLog.lastStableOffset,
-              logStartOffset: currentLog.logStartOffset,
-              abortedTransactions: null,
-              preferredReadReplica: -1,
-              records: null,
-            });
-            continue;
-          }
-          if (requested.fetchOffset > currentLog.logEndOffset ||
-            requested.fetchOffset < currentLog.logStartOffset) {
-            hasError = true;
-            partitions.push({
-              partitionIndex: partitionId,
-              errorCode: offsetOutOfRange,
-              highWatermark: currentLog.highWatermark,
-              lastStableOffset: currentLog.lastStableOffset,
-              logStartOffset: currentLog.logStartOffset,
-              abortedTransactions: null,
-              preferredReadReplica: -1,
-              records: null,
-            });
-            continue;
-          }
-          const divergingEpoch = apiVersion >= 12 && requested.lastFetchedEpoch >= 0
-            ? currentLog.validateOffsetAndEpoch(requested.fetchOffset, requested.lastFetchedEpoch)
-            : undefined;
-          if (divergingEpoch) {
-            hasError = true;
-            partitions.push({
-              partitionIndex: partitionId,
-              errorCode: 0,
-              highWatermark: currentLog.highWatermark,
-              lastStableOffset: currentLog.lastStableOffset,
-              logStartOffset: currentLog.logStartOffset,
-              abortedTransactions: null,
-              preferredReadReplica: -1,
-              records: null,
-              divergingEpoch,
-            });
-            continue;
-          }
-          if (replicaFetch) {
-            await this.recordFollowerFetch(
-              topicName ?? '',
-              partitionId,
-              request.replicaId,
-              requested.fetchOffset,
-              requested.logStartOffset,
-              currentMetadata,
-              currentLog,
-              logManager,
-            );
-          }
-          const remainingMaxBytes = Math.max(
-            0,
-            Math.min(request.maxBytes, responseDataBytesLimit) - totalBytes,
-          );
-          const result = totalBytes > 0 && remainingMaxBytes === 0
-            ? {
-              records: null,
-              highWatermark: currentLog.highWatermark,
-              lastStableOffset: currentLog.lastStableOffset,
-              logStartOffset: currentLog.logStartOffset,
-              abortedTransactions: request.isolationLevel === 1 ? [] : null,
-            }
-            : await currentLog.fetch(
-              requested.fetchOffset,
-              Math.min(requested.maxBytes, remainingMaxBytes),
-              totalBytes === 0,
-              request.isolationLevel,
-              replicaFetch ? currentLog.logEndOffset : currentLog.highWatermark,
-              responseDataBytesLimit,
-            );
-          if ('oversizedBatch' in result && result.oversizedBatch) {
-            hasError = true;
-            partitions.push({
-              partitionIndex: partitionId,
-              errorCode: messageTooLarge,
-              highWatermark: currentLog.highWatermark,
-              lastStableOffset: currentLog.lastStableOffset,
-              logStartOffset: currentLog.logStartOffset,
-              abortedTransactions: null,
-              preferredReadReplica: -1,
-              records: null,
-            });
-            continue;
-          }
-          totalBytes += result.records?.byteLength ?? 0;
-          partitions.push({
-            partitionIndex: partitionId,
-            errorCode: 0,
-            highWatermark: result.highWatermark,
-            lastStableOffset: result.lastStableOffset,
-            logStartOffset: result.logStartOffset,
-            abortedTransactions: result.abortedTransactions,
-            preferredReadReplica: -1,
-            records: result.records,
-          });
-        }
-        topics.push({
-          name: topicName,
-          ...(topic.topicId === undefined ? {} : { topicId: topic.topicId }),
-          partitions,
-        });
-      }
-      const remainingWaitMs = request.maxWaitMs - (Date.now() - startedAt);
-      if (totalBytes >= request.minBytes || remainingWaitMs <= 0 || hasError) {
-        if (!replicaFetch) {
-          quotaContext.throttleTimeMs = Math.max(
-            quotaContext.throttleTimeMs,
-            this.clientQuotaManager.recordConsumerBytes(principal, clientId, totalBytes),
-          );
-        }
-        return encodeFetchResponse(apiVersion, topics, {
-          throttleTimeMs: quotaContext.throttleTimeMs,
-          ...(apiVersion >= 16 && hasLeaderEndpoint ? { nodeEndpoints: this.brokerMetadata() } : {}),
-        });
-      }
-      const waitStartedAt = performance.now();
-      quotaContext.releaseResponseBytes?.(responseReservationBytes);
-      topics.length = 0;
-      try {
-        await logManager.waitForDataAfter(generation, remainingWaitMs, signal);
-      } finally {
-        quotaContext.awaitedWaitMs += performance.now() - waitStartedAt;
-      }
-    }
   }
 
   private fetchResponseDataBytesLimit(): number {
@@ -6292,7 +3991,7 @@ export class KafkaBrokerServer {
     return encodeDeleteShareGroupOffsetsResponse(apiVersion, { ...response, responses });
   }
 
-  private async describeShareGroupOffsetsResponse(
+  private describeShareGroupOffsetsResponse(
     apiVersion: number,
     groups: readonly KafkaDescribeShareGroupOffsetsRequestGroup[],
     principal: string,
@@ -6300,212 +3999,19 @@ export class KafkaBrokerServer {
   ): Promise<Uint8Array> {
     const logManager = this.requireLogManager();
     const coordinator = this.requireGroupCoordinator();
-    const responseGroups = await Promise.all(groups.map(async (group): Promise<KafkaDescribeShareGroupOffsetsResponseGroup> => {
-      if (group.groupId.length === 0) {
-        return { groupId: group.groupId, topics: [], errorCode: invalidGroupId, errorMessage: null };
-      }
-      if (!this.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.group,
-        group.groupId,
-        kafkaAclOperations.describe,
-      )) {
-        return {
-          groupId: group.groupId,
-          topics: [],
-          errorCode: groupAuthorizationFailed,
-          errorMessage: 'The authenticated principal is not authorized to describe this share group.',
-        };
-      }
-
-      const requestedTopics = group.topics === null
-        ? coordinator.shareGroupInitializedPartitions(group.groupId)
-          .flatMap((topic) => {
-            const topicName = logManager.getTopicName(topic.topicId);
-            return topicName === undefined
-              ? []
-              : [{ topicName, topicId: topic.topicId, partitionIndexes: topic.partitions }];
-          })
-        : group.topics.map((topic) => ({
-          topicName: topic.topicName,
-          topicId: logManager.getTopicId(topic.topicName) ?? ZERO_TOPIC_ID,
-          partitionIndexes: topic.partitions.map((partition) => partition.partitionIndex),
-        }));
-
-      const plans = requestedTopics.map((topic) => {
-        const authorized = this.isAuthorized(
-          principal,
-          clientHost,
-          kafkaAclResourceTypes.topic,
-          topic.topicName,
-          kafkaAclOperations.describe,
-        );
-        const topicExists = topic.topicId !== ZERO_TOPIC_ID;
-        const metadata = topicExists ? logManager.getTopicPartitionMetadata(topic.topicName) : [];
-        const validPartitions: { partitionIndex: number; leaderEpoch: number }[] = [];
-        const invalidPartitions = new Map<number, KafkaDescribeShareGroupOffsetsResponsePartition>();
-        if (authorized && topicExists) {
-          for (const partitionIndex of topic.partitionIndexes) {
-            const partitionMetadata = metadata[partitionIndex];
-            if (!partitionMetadata || partitionIndex < 0) {
-              invalidPartitions.set(partitionIndex, {
-                partitionIndex,
-                startOffset: -1n,
-                leaderEpoch: 0,
-                errorCode: unknownTopicOrPartition,
-                errorMessage: null,
-                ...(apiVersion >= 1 ? { lag: -1n } : {}),
-              });
-              continue;
-            }
-            validPartitions.push({ partitionIndex, leaderEpoch: partitionMetadata.leaderEpoch });
-          }
-        }
-        return {
-          topicName: topic.topicName,
-          topicId: topic.topicId,
-          partitionIndexes: topic.partitionIndexes,
-          authorized,
-          topicExists,
-          validPartitions,
-          invalidPartitions,
-        };
-      });
-
-      const summaryTopics = plans.flatMap((plan) => plan.authorized && plan.topicExists && plan.validPartitions.length > 0
-        ? [{
-          topicId: plan.topicId,
-          partitions: plan.validPartitions.map(({ partitionIndex, leaderEpoch }) => ({
-            partition: partitionIndex,
-            leaderEpoch,
-          })),
-        }]
-        : []);
-      const summary = summaryTopics.length === 0
-        ? { results: [] }
-        : await this.createShareStateClient().readStateSummary(group.groupId, summaryTopics);
-      const summaryByIdentity = new Map<string, KafkaShareStateSummaryResponse['results'][number]['partitions'][number]>();
-      for (const topic of summary.results) {
-        for (const partition of topic.partitions) {
-          summaryByIdentity.set(shareOffsetIdentityKey(topic.topicId, partition.partition), partition);
-        }
-      }
-
-      const latestOffsetRequests: {
-        readonly topicName: string;
-        readonly partitionIndex: number;
-        readonly leaderEpoch: number;
-      }[] = [];
-      if (apiVersion >= 1) {
-        for (const topic of summary.results) {
-          const topicName = logManager.getTopicName(topic.topicId);
-          if (!topicName) {
-            continue;
-          }
-          for (const partition of topic.partitions) {
-            if (partition.errorCode === 0 && partition.startOffset !== -1n &&
-              partition.deliveryCompleteCount !== -1) {
-              latestOffsetRequests.push({
-                topicName,
-                partitionIndex: partition.partition,
-                leaderEpoch: partition.leaderEpoch,
-              });
-            }
-          }
-        }
-      }
-      const latestOffsets = apiVersion >= 1
-        ? await this.latestShareGroupPartitionOffsets(latestOffsetRequests)
-        : new Map<string, { readonly errorCode: number; readonly offset: bigint }>();
-
-      const responseTopics: KafkaDescribeShareGroupOffsetsResponseTopic[] = plans.map((plan) => ({
-        topicName: plan.topicName,
-        topicId: plan.topicId,
-        partitions: plan.partitionIndexes.map((partitionIndex) => {
-          if (!plan.authorized) {
-            return {
-              partitionIndex,
-              startOffset: -1n,
-              leaderEpoch: 0,
-              errorCode: topicAuthorizationFailed,
-              errorMessage: null,
-              ...(apiVersion >= 1 ? { lag: -1n } : {}),
-            };
-          }
-          if (!plan.topicExists) {
-            return {
-              partitionIndex,
-              startOffset: -1n,
-              leaderEpoch: 0,
-              errorCode: 0,
-              errorMessage: null,
-              ...(apiVersion >= 1 ? { lag: -1n } : {}),
-            };
-          }
-          const invalid = plan.invalidPartitions.get(partitionIndex);
-          if (invalid) {
-            return invalid;
-          }
-          const state = summaryByIdentity.get(shareOffsetIdentityKey(plan.topicId, partitionIndex));
-          if (!state) {
-            return {
-              partitionIndex,
-              startOffset: -1n,
-              leaderEpoch: 0,
-              errorCode: coordinatorNotAvailable,
-              errorMessage: null,
-              ...(apiVersion >= 1 ? { lag: -1n } : {}),
-            };
-          }
-          if (state.errorCode !== 0) {
-            return {
-              partitionIndex,
-              startOffset: -1n,
-              leaderEpoch: 0,
-              errorCode: state.errorCode,
-              errorMessage: state.errorMessage,
-              ...(apiVersion >= 1 ? { lag: -1n } : {}),
-            };
-          }
-          if (apiVersion < 1 || state.startOffset === -1n || state.deliveryCompleteCount === -1) {
-            return {
-              partitionIndex,
-              startOffset: state.startOffset,
-              leaderEpoch: state.leaderEpoch,
-              errorCode: 0,
-              errorMessage: null,
-              ...(apiVersion >= 1 ? { lag: -1n } : {}),
-            };
-          }
-          const latest = latestOffsets.get(shareOffsetIdentityKey(plan.topicId, partitionIndex));
-          if (!latest || latest.errorCode !== 0) {
-            return {
-              partitionIndex,
-              startOffset: -1n,
-              leaderEpoch: 0,
-              errorCode: latest?.errorCode ?? coordinatorNotAvailable,
-              errorMessage: null,
-              lag: -1n,
-            };
-          }
-          return {
-            partitionIndex,
-            startOffset: state.startOffset,
-            leaderEpoch: state.leaderEpoch,
-            errorCode: 0,
-            errorMessage: null,
-            lag: latest.offset - state.startOffset - BigInt(state.deliveryCompleteCount),
-          };
-        }),
-      }));
-      return { groupId: group.groupId, topics: responseTopics, errorCode: 0, errorMessage: null };
-    }));
-    return encodeDescribeShareGroupOffsetsResponse(apiVersion, { throttleTimeMs: 0, groups: responseGroups });
+    return describeShareGroupOffsetsApiResponse({
+      zeroTopicId: ZERO_TOPIC_ID,
+      logManager,
+      isAuthorized: (requestPrincipal, requestClientHost, resourceType, resourceName, operation) =>
+        this.isAuthorized(requestPrincipal, requestClientHost, resourceType, resourceName, operation),
+      shareGroupInitializedPartitions: (groupId) => coordinator.shareGroupInitializedPartitions(groupId),
+      readStateSummary: (groupId, topics) => this.createShareStateClient().readStateSummary(groupId, topics),
+      latestShareGroupPartitionOffsets: (requests) => this.latestShareGroupPartitionOffsets(requests),
+    }, apiVersion, groups, principal, clientHost);
   }
 
   private async latestShareGroupPartitionOffsets(
-    requests: readonly { readonly topicName: string; readonly partitionIndex: number; readonly leaderEpoch: number }[],
+    requests: readonly KafkaShareGroupPartitionOffsetRequest[],
   ): Promise<Map<string, { readonly errorCode: number; readonly offset: bigint }>> {
     const logManager = this.requireLogManager();
     const results = new Map<string, { readonly errorCode: number; readonly offset: bigint }>();
@@ -6592,153 +4098,24 @@ export class KafkaBrokerServer {
     return results;
   }
 
-  private async listOffsetsResponse(
+  private listOffsetsResponse(
     apiVersion: number,
     body: Uint8Array,
     principal: string,
     clientHost: string,
   ): Promise<Uint8Array> {
-    const logManager = this.requireLogManager();
-    const request = decodeListOffsetsRequest(apiVersion, body);
-    const partitionCounts = new Map<string, number>();
-    const partitionKey = (topic: string, partition: number): string => JSON.stringify([topic, partition]);
-    for (const topic of request.topics) {
-      for (const partition of topic.partitions) {
-        const key = partitionKey(topic.name, partition.partitionIndex);
-        partitionCounts.set(key, (partitionCounts.get(key) ?? 0) + 1);
-      }
-    }
-    const responsePartitions = new Map<string, KafkaListOffsetsPartitionResponse[]>();
-    const reportedDuplicates = new Set<string>();
-    const isolationLevel = request.isolationLevel ?? 0;
-    for (const topic of request.topics) {
-      const topicLogs = logManager.getTopic(topic.name);
-      const topicMetadata = logManager.getTopicPartitionMetadata(topic.name);
-      let partitions = responsePartitions.get(topic.name);
-      if (!partitions) {
-        partitions = [];
-        responsePartitions.set(topic.name, partitions);
-      }
-      for (const partition of topic.partitions) {
-        const key = partitionKey(topic.name, partition.partitionIndex);
-        if ((partitionCounts.get(key) ?? 0) > 1) {
-          if (!reportedDuplicates.has(key)) {
-            partitions.push({
-              partitionIndex: partition.partitionIndex,
-              errorCode: invalidRequest,
-              timestamp: -1n,
-              offset: -1n,
-            });
-            reportedDuplicates.add(key);
-          }
-          continue;
-        }
-        if (isUnsupportedListOffsetsTimestamp(apiVersion, partition.timestamp)) {
-          partitions.push({
-            partitionIndex: partition.partitionIndex,
-            errorCode: unsupportedVersion,
-            timestamp: -1n,
-            offset: -1n,
-          });
-          continue;
-        }
-        const metadata = topicMetadata[partition.partitionIndex];
-        const log = topicLogs?.[partition.partitionIndex];
-        const errorResponse = (errorCode: number): KafkaListOffsetsPartitionResponse => ({
-          partitionIndex: partition.partitionIndex,
-          errorCode,
-          timestamp: -1n,
-          offset: -1n,
-        });
-        if (!this.isAuthorized(
-          principal,
-          clientHost,
-          kafkaAclResourceTypes.topic,
-          topic.name,
-          kafkaAclOperations.describe,
-        )) {
-          partitions.push(errorResponse(topicAuthorizationFailed));
-          continue;
-        }
-        if (!metadata || metadata.leaderId < 0 || metadata.leaderId !== this.nodeId || !log) {
-          const errorCode = !metadata
-              ? unknownTopicOrPartition
-              : metadata.leaderId < 0
-                ? apiVersion >= 5 ? offsetNotAvailable : leaderNotAvailable
-                : metadata.leaderId !== this.nodeId
-                  ? notLeaderOrFollower
-                  : kafkaStorageError;
-          partitions.push(errorResponse(errorCode));
-          continue;
-        }
-        const leaderEpoch = metadata.leaderEpoch ?? -1;
-        const requestedLeaderEpoch = partition.currentLeaderEpoch ?? -1;
-        if (apiVersion >= 4 && requestedLeaderEpoch >= 0 && requestedLeaderEpoch < leaderEpoch) {
-          partitions.push(errorResponse(fencedLeaderEpoch));
-          continue;
-        }
-        if (apiVersion >= 4 && requestedLeaderEpoch > leaderEpoch) {
-          partitions.push(errorResponse(unknownLeaderEpoch));
-          continue;
-        }
-        const isClientRequest = (request.replicaId ?? -1) === -1;
-        const maxFetchableOffset = isClientRequest
-          ? isolationLevel === 1 ? log.lastStableOffset : log.highWatermark
-          : log.logEndOffset;
-        let match: {
-          readonly timestamp: bigint;
-          readonly offset: bigint;
-          readonly leaderEpoch?: number;
-        } | null;
-        if (partition.timestamp === listOffsetsEarliestTimestamp) {
-          const earliestLeaderEpoch = log.leaderEpochForOffset(log.logStartOffset);
-          match = {
-            timestamp: -1n,
-            offset: log.logStartOffset,
-            ...(earliestLeaderEpoch === undefined ? {} : { leaderEpoch: earliestLeaderEpoch }),
-          };
-        } else if (partition.timestamp === listOffsetsLatestTimestamp) {
-          match = {
-            timestamp: -1n,
-            offset: maxFetchableOffset,
-            leaderEpoch,
-          };
-        } else if (partition.timestamp === listOffsetsMaxTimestamp && apiVersion >= 7) {
-          match = await log.findOffsetByMaxTimestamp();
-          if (match && match.offset >= maxFetchableOffset) {
-            match = null;
-          }
-        } else if (partition.timestamp === listOffsetsEarliestLocalTimestamp && apiVersion >= 8) {
-          const localStartLeaderEpoch = log.leaderEpochForOffset(log.logStartOffset);
-          match = {
-            timestamp: -1n,
-            offset: log.logStartOffset,
-            ...(localStartLeaderEpoch === undefined ? {} : { leaderEpoch: localStartLeaderEpoch }),
-          };
-        } else if ((partition.timestamp === listOffsetsLatestTieredTimestamp && apiVersion >= 9) ||
-          (partition.timestamp === listOffsetsEarliestPendingUploadTimestamp && apiVersion >= 11)) {
-          // Return an unknown offset when remote storage is not configured.
-          match = null;
-        } else if (partition.timestamp >= 0n) {
-          match = await log.findOffsetByTimestamp(partition.timestamp, maxFetchableOffset);
-        } else {
-          partitions.push(errorResponse(invalidRequest));
-          continue;
-        }
-        partitions.push({
-          partitionIndex: partition.partitionIndex,
-          errorCode: 0,
-          timestamp: match?.timestamp ?? -1n,
-          offset: match?.offset ?? -1n,
-          ...(match?.leaderEpoch === undefined ? {} : { leaderEpoch: match.leaderEpoch }),
-        });
-      }
-    }
-    const topics: KafkaListOffsetsTopicResponse[] = [...responsePartitions].map(([name, partitions]) => ({
-      name,
-      partitions,
-    }));
-    return encodeListOffsetsResponse(apiVersion, { topics, throttleTimeMs: 0 });
+    return listOffsetsApiResponse(
+      {
+        nodeId: this.nodeId,
+        logManager: this.requireLogManager(),
+        isAuthorized: (requestPrincipal, requestClientHost, resourceType, resourceName, operation) =>
+          this.isAuthorized(requestPrincipal, requestClientHost, resourceType, resourceName, operation),
+      },
+      apiVersion,
+      body,
+      principal,
+      clientHost,
+    );
   }
 
   private brokerAddresses(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
@@ -6773,6 +4150,53 @@ export class KafkaBrokerServer {
       return { errorCode: coordinatorNotAvailable, broker: fallbackBroker };
     }
     return { errorCode: 0, broker };
+  }
+
+  private async ensureTransactionPartition(
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+    topic: string,
+    partition: number,
+  ): Promise<number> {
+    const coordinator = this.findTransactionCoordinator(transactionalId);
+    if (coordinator.errorCode !== 0) {
+      return coordinator.errorCode;
+    }
+    const transactionPartition = [{ topic, partition }];
+    if (coordinator.broker.nodeId === this.nodeId) {
+      return this.requireTransactionManager().addPartitions(
+        transactionalId,
+        producerId,
+        producerEpoch,
+        transactionPartition,
+      );
+    }
+
+    const apiVersion = addPartitionsToTxnApiMaxVersion;
+    try {
+      const body = encodeAddPartitionsToTxnRequest(apiVersion, {
+        transactionalId,
+        producerId,
+        producerEpoch,
+        topics: [{ name: topic, partitions: [partition] }],
+      });
+      const responseBody = await this.forwardBrokerRequest(
+        addPartitionsToTxnApiKey,
+        apiVersion,
+        body,
+        coordinator.broker,
+      );
+      const response = decodeAddPartitionsToTxnResponse(apiVersion, responseBody);
+      return response.topics.find((result) => result.name === topic)?.partitions
+        .find((result) => result.partitionIndex === partition)?.errorCode ?? coordinatorNotAvailable;
+    } catch (cause) {
+      if (cause instanceof KafkaBrokerError) {
+        return cause.errorCode;
+      }
+      brokerRequestDebug('implicit transaction partition registration failed: %O', cause);
+      return coordinatorNotAvailable;
+    }
   }
 
   private findTransactionCoordinator(
@@ -7145,36 +4569,11 @@ async function closeListeningServer(server: Server | undefined): Promise<void> {
   });
 }
 
-function scramMechanismId(value: number): KafkaScramMechanism | undefined {
-  return value === 1 || value === 2 ? value : undefined;
-}
 
-function validScramUsername(name: string): boolean {
-  return name.length > 0 && !name.includes('\0');
-}
 
-function createScramCredentialRecord(
-  name: string,
-  mechanism: KafkaScramMechanism,
-  salt: Uint8Array,
-  saltedPassword: Uint8Array,
-  iterations: number,
-): KafkaUserScramCredentialRecord {
-  const digest = mechanism === 1 ? 'sha256' : 'sha512';
-  const clientKey = createHmac(digest, saltedPassword).update('Client Key', 'utf8').digest();
-  const storedKey = createHash(digest).update(clientKey).digest();
-  clientKey.fill(0);
-  const serverKey = createHmac(digest, saltedPassword).update('Server Key', 'utf8').digest();
-  return {
-    type: 'user-scram-credential',
-    name,
-    mechanism,
-    salt: Uint8Array.from(salt),
-    storedKey,
-    serverKey,
-    iterations,
-  };
-}
+
+
+
 
 function validateServerTlsOptions(listener: string, options: KafkaBrokerTlsOptions | undefined): void {
   if (options !== undefined && options.pfx === undefined &&
@@ -7231,157 +4630,3 @@ function isValidKafkaTopicName(name: string): boolean {
 function compareTopicNames(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
-
-function kafkaPrincipalParts(principal: string): { readonly principalType: string; readonly principalName: string } {
-  const separator = principal.indexOf(':');
-  return separator > 0
-    ? { principalType: principal.slice(0, separator), principalName: principal.slice(separator + 1) }
-    : { principalType: 'User', principalName: principal };
-}
-
-function compareKafkaAcls(left: KafkaAccessControlEntryRecord, right: KafkaAccessControlEntryRecord): number {
-  return left.resourceType - right.resourceType || left.resourceName.localeCompare(right.resourceName) ||
-    left.patternType - right.patternType || left.principal.localeCompare(right.principal) ||
-    left.host.localeCompare(right.host) || left.operation - right.operation ||
-    left.permissionType - right.permissionType;
-}
-
-function canonicalClientQuotaEntity(
-  entity: readonly KafkaClientQuotaEntityComponent[],
-): readonly KafkaClientQuotaEntityComponent[] {
-  return [...entity].sort((left, right) => left.entityType.localeCompare(right.entityType));
-}
-
-function clientQuotaEntityKey(entity: readonly KafkaClientQuotaEntityComponent[]): string {
-  return JSON.stringify(canonicalClientQuotaEntity(entity)
-    .map(({ entityType, entityName }) => [entityType, entityName]));
-}
-
-function validateKafkaClientQuotaFilter(
-  components: readonly KafkaDescribeClientQuotasFilterComponent[],
-): string | undefined {
-  const seen = new Set<string>();
-  for (const component of components) {
-    if (!['user', 'client-id', 'ip'].includes(component.entityType)) {
-      return `Unhandled client quota entity type: ${component.entityType}`;
-    }
-    if (seen.has(component.entityType)) {
-      return `Duplicate client quota filter entity type: ${component.entityType}`;
-    }
-    seen.add(component.entityType);
-    if (component.matchType === 0) {
-      if (component.match === null) {
-        return `Exact client quota filter for ${component.entityType} requires a match value.`;
-      }
-    } else if (component.matchType === 1 || component.matchType === 2) {
-      if (component.match !== null) {
-        return `Client quota filter match value must be null for match type ${component.matchType}.`;
-      }
-    } else {
-      return `Unsupported client quota filter match type: ${component.matchType}`;
-    }
-  }
-  return undefined;
-}
-
-function clientQuotaFilterMatches(
-  components: readonly KafkaDescribeClientQuotasFilterComponent[],
-  strict: boolean,
-  entity: readonly KafkaClientQuotaEntityComponent[],
-): boolean {
-  const filters = new Map(components.map((component) => [component.entityType, component]));
-  const values = new Map(entity.map(({ entityType, entityName }) => [entityType, entityName]));
-  if (strict && entity.some(({ entityType }) => !filters.has(entityType))) {
-    return false;
-  }
-  return components.every((component) => {
-    if (!values.has(component.entityType)) {
-      return false;
-    }
-    const name = values.get(component.entityType);
-    switch (component.matchType) {
-      case 0:
-        return name === component.match;
-      case 1:
-        return name === null;
-      case 2:
-        return name !== null && name !== undefined;
-      default:
-        return false;
-    }
-  });
-}
-
-async function validateKafkaClientQuotaEntity(
-  entity: readonly KafkaClientQuotaEntityComponent[],
-): Promise<string | undefined> {
-  if (entity.length === 0 || entity.length > 2) {
-    return 'Invalid empty or oversized client quota entity.';
-  }
-  const types = new Set<string>();
-  for (const component of entity) {
-    if (!['user', 'client-id', 'ip'].includes(component.entityType)) {
-      return `Unhandled client quota entity type: ${component.entityType}`;
-    }
-    if (types.has(component.entityType)) {
-      return `Duplicate client quota entity entry: ${component.entityType}`;
-    }
-    types.add(component.entityType);
-    if (component.entityName === '') {
-      return `Empty ${component.entityType} is not supported.`;
-    }
-  }
-  const hasIp = types.has('ip');
-  if (hasIp && (types.has('user') || types.has('client-id'))) {
-    return 'IP quota entities cannot be combined with user or client-id entities.';
-  }
-  if (!hasIp && !types.has('user') && !types.has('client-id')) {
-    return 'Invalid empty client quota entity.';
-  }
-  const ipEntity = entity.find(({ entityType }) => entityType === 'ip');
-  if (ipEntity?.entityName !== null && ipEntity?.entityName !== undefined && isIP(ipEntity.entityName) === 0) {
-    try {
-      await lookup(ipEntity.entityName);
-    } catch {
-      return `${ipEntity.entityName} is not a valid IP or resolvable host.`;
-    }
-  }
-  return undefined;
-}
-
-function validateKafkaClientQuotaValue(
-  key: string,
-  value: number,
-  remove: boolean,
-  ipEntity: boolean,
-): string | undefined {
-  if (remove) {
-    return undefined;
-  }
-  const type = ipEntity
-    ? key === 'connection_creation_rate' ? 'int' : undefined
-    : key === 'producer_byte_rate' || key === 'consumer_byte_rate' ? 'long'
-      : key === 'request_percentage' || key === 'controller_mutation_rate' ? 'double'
-        : undefined;
-  if (type === undefined) {
-    return `Invalid client quota configuration key: ${key}`;
-  }
-  if (!Number.isFinite(value)) {
-    return `Quota ${key} must be a finite number.`;
-  }
-  if (value <= 0) {
-    return `Quota ${key} must be greater than 0.`;
-  }
-  if (type === 'int' && value > 0x7fff_ffff) {
-    return `Proposed value for ${key} is too large for an INT.`;
-  }
-  if (type === 'long' && value > Number(0x7fff_ffff_ffff_ffffn)) {
-    return `Proposed value for ${key} is too large for a LONG.`;
-  }
-  if ((type === 'int' || type === 'long') && Math.abs(value % 1) > 1e-6) {
-    return `${key} cannot be a fractional value.`;
-  }
-  return undefined;
-}
-
-

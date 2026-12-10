@@ -29,8 +29,10 @@ On restart, reuse those directories to recover metadata and records.
 | Controller bind address | `--controller-bind-host` | `KAFKA_CONTROLLER_BIND_HOST` |
 
 The broker binds to `0.0.0.0` by default, and the controller binds to
-`127.0.0.1`. The client port defaults to 9092. The formatter records the controller's reachable endpoint
-with `--controller-host`, `--controller-port`, and `--controller-listener`.
+`127.0.0.1`. The client port defaults to 9092. The controller listener always
+uses mutual TLS, including on loopback. The formatter records the controller's
+reachable endpoint with `--controller-host`, `--controller-port`, and
+`--controller-listener`.
 Those default to `127.0.0.1`, `9093`, and `CONTROLLER`. Set the broker's
 advertised hostname and the controller's formatted hostname to addresses
 their peers can reach. [Configure TLS](security.md#encrypt-connections-with-tls)
@@ -94,25 +96,38 @@ environment variables.
 | Aggregate in-flight data response budget | 512 MiB | `--max-buffered-response-bytes` (`KAFKA_MAX_BUFFERED_RESPONSE_BYTES`) |
 | Simultaneous connections | 10,000 total and 1,000 per IP | `--max-connections`, `--max-connections-per-ip` |
 | Idle connection timeout | 10 minutes | `--connections-max-idle-ms` (0 disables) |
+| Maximum SASL session lifetime | Disabled | `--connections-max-reauth-ms` (`KAFKA_CONNECTIONS_MAX_REAUTH_MS`; 0 disables) |
 | Incomplete request frame deadline | 5 minutes | `--request-receive-timeout-ms` (`KAFKA_REQUEST_RECEIVE_TIMEOUT_MS`; 0 disables) |
+| Response write deadline | 30 seconds | `--response-write-timeout-ms` (`KAFKA_RESPONSE_WRITE_TIMEOUT_MS`; 0 disables) |
 | Idle producer ID expiration | 1 day | `--producer-id-expiration-ms` |
 | Segment roll size | 1 GiB | `--log-segment-bytes` |
 | Segment roll age and retention age | 7 days each | `--log-segment-ms`, `--log-retention-ms` |
 | Retention size per partition | Unlimited | `--log-retention-bytes` |
 | Cleanup check interval | 5 minutes | `--log-retention-check-interval-ms` |
+| Append sync batching delay | 1 ms | `--log-append-sync-interval-ms` (`KAFKA_LOG_APPEND_SYNC_INTERVAL_MS`; 0 syncs immediately) |
 | Metadata snapshot thresholds | 20 MiB of metadata records or 1 hour | `--metadata-snapshot-max-record-bytes-between-snapshots`, `--metadata-snapshot-max-interval-ms` |
 | Share state snapshots and pruning | 500 updates; 5 minutes for idle snapshots and pruning | `--share-coordinator-snapshot-update-records-per-snapshot`, `--share-coordinator-cold-partition-snapshot-interval-ms`, `--share-coordinator-state-topic-prune-interval-ms` |
 | Share state replication wait | 5 seconds | `--share-coordinator-write-timeout-ms` |
+
+Concurrent appends can share a data sync during the configured delay. Each
+acknowledgement still waits until its record data is synced. Set the delay to
+`0` to sync each append immediately.
+
+Clean shutdowns persist CRC-protected batch indexes and segment metadata.
+Startup uses these checkpoints to restore batch, timestamp, producer, and
+transaction indexes quickly; recovery after an unclean shutdown validates the
+record batches from the segment data.
 
 The aggregate request budget accounts for buffered frame storage and 2 KiB of
 request bookkeeping for each decoded frame. This keeps memory predictable for
 both large requests and compact request bursts.
 
 The aggregate response budget limits the combined data held while Fetch,
-ShareFetch, and controller Fetch responses are prepared and written. A FIFO
-queue holds up to 1,024 requests waiting for capacity for up to five seconds.
-When a request reaches either limit, the broker releases its connection so
-clients can reconnect and retry.
+ShareFetch, and controller Fetch responses are prepared and written. Requests
+wait in FIFO order for response capacity while their connections stay paused.
+A response write that remains backpressured beyond the write deadline closes
+that client connection and releases its reserved capacity. The queue is bounded
+by the broker's simultaneous connection limit.
 
 Set a retention age or size limit to `-1` to disable that limit. Retention
 reclaims complete inactive segments at or below the high watermark. Topics
@@ -154,6 +169,7 @@ Run this example with a fresh `./data/embedded` directory and free ports
 when you call `broker.start()` again.
 
 ```js
+import { readFile } from 'node:fs/promises';
 import {
   KafkaBrokerServer,
   formatKafkaStorage,
@@ -161,6 +177,7 @@ import {
 } from 'kafka-typescript';
 
 const logDirectory = './data/embedded';
+const controllerCertificate = await readFile('./data/controller.crt');
 await formatKafkaStorage({
   clusterId: generateKafkaUuid(),
   nodeId: 1,
@@ -173,6 +190,13 @@ const broker = new KafkaBrokerServer({
   host: '127.0.0.1',
   port: 19092,
   controllerBindHost: '127.0.0.1',
+  controllerTls: {
+    cert: controllerCertificate,
+    key: await readFile('./data/controller.key'),
+    ca: controllerCertificate,
+    requestCert: true,
+    rejectUnauthorized: true,
+  },
 });
 
 const address = await broker.start();

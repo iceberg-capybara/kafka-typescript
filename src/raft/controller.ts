@@ -1,3 +1,36 @@
+import {
+  brokerIdNotRegistered,
+  brokerNotAvailable,
+  clusterAuthorizationFailed,
+  controllerIdNotRegistered,
+  duplicateBrokerRegistration,
+  duplicateVoter,
+  electionNotNeeded,
+  eligibleLeadersNotAvailable,
+  featureUpdateFailed,
+  fencedLeaderEpoch,
+  ineligibleReplica,
+  inconsistentClusterId,
+  invalidRegistration,
+  invalidReplicaAssignment,
+  invalidReplicationFactor,
+  invalidRequest,
+  invalidUpdateVersion,
+  invalidVoterKey,
+  messageTooLarge,
+  newLeaderElected,
+  noReassignmentInProgress,
+  notController,
+  notLeaderOrFollower,
+  preferredLeaderNotAvailable,
+  requestTimedOut,
+  staleBrokerEpoch,
+  unknownLeaderEpoch,
+  unknownTopicId,
+  unknownTopicOrPartition,
+  unsupportedVersion,
+  voterNotFound,
+} from '../protocol/error-codes.js';
 import { open, readFile, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { KafkaBrokerError, KafkaMetadataCommitTimeoutError, KafkaProtocolError } from '../errors.js';
@@ -123,39 +156,24 @@ import {
 
 const quorumStateFilename = 'quorum-state';
 const noDirectoryId = 'AAAAAAAAAAAAAAAAAAAAAA';
-const inconsistentClusterId = 104;
-const fencedLeaderEpoch = 74;
-const invalidRequest = 42;
-const invalidVoterKey = 125;
-const unknownLeaderEpoch = 75;
-const notLeaderOrFollower = 6;
-const messageTooLarge = 10;
-const notController = 41;
-const requestTimedOut = 7;
-const invalidUpdateVersion = 95;
-const featureUpdateFailed = 96;
-const clusterAuthorizationFailed = 31;
-const brokerNotAvailable = 8;
-const staleBrokerEpoch = 77;
-const brokerIdNotRegistered = 109;
-const invalidRegistration = 117;
-const duplicateBrokerRegistration = 121;
-const unsupportedVersion = 35;
-const unknownTopicId = 100;
-const ineligibleReplica = 107;
-const newLeaderElected = 108;
-const unknownTopicOrPartition = 3;
-const invalidReplicationFactor = 38;
-const invalidReplicaAssignment = 39;
-const noReassignmentInProgress = 85;
-const duplicateVoter = 126;
-const voterNotFound = 127;
-const controllerIdNotRegistered = 136;
-const assignReplicasBrokerIdNotRegistered = 102;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const directoryAssignmentMetadataVersion = 17;
-const preferredLeaderNotAvailable = 80;
-const eligibleLeadersNotAvailable = 83;
-const electionNotNeeded = 84;
 const electionTimeoutMs = 1_500;
 const heartbeatIntervalMs = 400;
 const partitionLeadershipCheckIntervalMs = 1_000;
@@ -614,7 +632,7 @@ export class KafkaRaftController {
       }
       const registration = logManager.getBrokerRegistration(request.brokerId);
       if (!registration) {
-        return failure(assignReplicasBrokerIdNotRegistered);
+        return failure(brokerIdNotRegistered);
       }
       if (request.brokerEpoch !== -1n && request.brokerEpoch !== registration.brokerEpoch) {
         return failure(staleBrokerEpoch);

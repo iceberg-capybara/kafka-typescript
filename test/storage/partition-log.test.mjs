@@ -50,6 +50,95 @@ function transactionMarker(producerId, producerEpoch, controlType, timestamp) {
   });
 }
 
+test('partition log batches concurrent non-idempotent appends into one durable write', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-append-batch-'));
+  const path = join(root, 'orders-0.log');
+  let syncCalls = 0;
+  const log = await KafkaPartitionLog.open(options(path, { logSegmentBytes: 1_000_000 }), async (files) => {
+    syncCalls += 1;
+    await Promise.all(files.map((file) => file.datasync()));
+  });
+  t.after(async () => {
+    await log.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const appends = ['one', 'two', 'three', 'four'].map((value, index) =>
+    log.append(batch(value, value, 100 + index), 1));
+
+  assert.deepEqual(await Promise.all(appends), [0n, 1n, 2n, 3n]);
+  assert.equal(syncCalls, 1);
+  assert.equal(log.logEndOffset, 4n);
+  const fetched = await log.fetch(0n, 1_000_000);
+  assert.deepEqual(decodeRecordSetWithPosition(fetched.records).records.map(({ offset }) => offset), [0n, 1n, 2n, 3n]);
+});
+
+test('partition log batches appends that arrive on different turns inside the configured window', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-append-window-'));
+  const path = join(root, 'orders-0.log');
+  let syncCalls = 0;
+  const log = await KafkaPartitionLog.open(options(path, {
+    logSegmentBytes: 1_000_000,
+    appendBatchWindowMs: 100,
+  }), async (files) => {
+    syncCalls += 1;
+    await Promise.all(files.map((file) => file.datasync()));
+  });
+  t.after(async () => {
+    await log.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const first = log.append(batch('first', 'value', 100), 1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const second = log.append(batch('second', 'value', 200), 1);
+
+  assert.deepEqual(await Promise.all([first, second]), [0n, 1n]);
+  assert.equal(syncCalls, 1);
+  assert.equal(log.logEndOffset, 2n);
+});
+
+test('partition log isolates a malformed append from a queued append group', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-append-batch-invalid-'));
+  const path = join(root, 'orders-0.log');
+  let syncCalls = 0;
+  const log = await KafkaPartitionLog.open(options(path, { logSegmentBytes: 1_000_000 }), async (files) => {
+    syncCalls += 1;
+    await Promise.all(files.map((file) => file.datasync()));
+  });
+  t.after(async () => {
+    await log.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const invalid = Buffer.from(batch('invalid', 'record', 200));
+  invalid[17] = (invalid[17] ?? 0) ^ 1;
+
+  const first = log.append(batch('first', 'valid', 100), 1);
+  const rejected = log.append(invalid, 1);
+  const last = log.append(batch('last', 'valid', 300), 1);
+
+  assert.equal(await first, 0n);
+  await assert.rejects(rejected, /CRC-32C validation/u);
+  assert.equal(await last, 1n);
+  assert.equal(syncCalls, 2);
+  assert.equal(log.logEndOffset, 2n);
+});
+
+test('partition log drains a queued append before closing', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-append-batch-close-'));
+  const log = await KafkaPartitionLog.open(options(join(root, 'orders-0.log')));
+  t.after(async () => {
+    await log.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const append = log.append(batch('closing', 'record', 100), 1);
+
+  await log.close();
+
+  assert.equal(await append, 0n);
+  assert.equal(log.logEndOffset, 1n);
+});
+
 test('partition log appends, fetches, indexes, retains, and recovers records', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-'));
   const path = join(root, 'orders-0.log');
@@ -340,6 +429,7 @@ test('partition log reports checkpoint persistence and combined close failures',
     activeSegment.file.sync = originalSync;
     activeSegment.file.close = originalClose;
   }
+  await assert.rejects(readFile(closePath + '.clean'), { code: 'ENOENT' });
 });
 
 test('partition log persists and uses offset and timestamp indexes for large batches', async (t) => {
@@ -435,6 +525,79 @@ test('partition log rolls back append failures and reports rollback failures', a
   assert.equal(rollbackFailureLog.closed, true);
 });
 
+test('partition log restores clean shutdowns from batch indexes without scanning segment data', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-clean-start-'));
+  const path = join(root, 'orders-0.log');
+  const logOptions = options(path, { logSegmentBytes: 1 });
+  let log = await KafkaPartitionLog.open(logOptions);
+  t.after(async () => {
+    await log?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await log.appendTransactional(transactionalBatch('pending', 'transaction', 100), 31n, 0, 1);
+  await log.append(batch('ordinary', 'record', 200), 2);
+  assert.equal(log.segments.length, 2);
+  await log.advanceHighWatermark(2n);
+  await log.close();
+
+  const cleanMarkerPath = path + '.clean';
+  const batchIndexPath = path + '.batch-index';
+  assert.equal((await readFile(cleanMarkerPath)).subarray(0, 4).toString(), 'KCL1');
+  assert.equal((await readFile(batchIndexPath)).subarray(0, 4).toString(), 'KBI1');
+
+  const originalRecover = KafkaPartitionLog.prototype.recover;
+  KafkaPartitionLog.prototype.recover = async () => {
+    throw new Error('full recovery ran during a clean start');
+  };
+  try {
+    log = await KafkaPartitionLog.open(logOptions);
+  } finally {
+    KafkaPartitionLog.prototype.recover = originalRecover;
+  }
+  assert.equal(log.logEndOffset, 2n);
+  assert.equal(log.latestLeaderEpoch, 2);
+  assert.equal(log.lastStableOffset, 0n);
+  assert.deepEqual(log.getActiveProducerStates().map((state) => state.currentTxnStartOffset), [0n]);
+  await assert.rejects(readFile(cleanMarkerPath), { code: 'ENOENT' });
+  await log.close();
+});
+
+test('partition log falls back to full recovery when a batch index is corrupt', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-clean-start-fallback-'));
+  const path = join(root, 'orders-0.log');
+  const logOptions = options(path, { logSegmentBytes: 1_000_000 });
+  let log = await KafkaPartitionLog.open(logOptions);
+  t.after(async () => {
+    await log?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await log.append(batch('recover', 'from-data', 100), 1);
+  await log.close();
+  const batchIndexPath = path + '.batch-index';
+  const damagedIndex = await readFile(batchIndexPath);
+  damagedIndex[damagedIndex.length - 1] ^= 0xff;
+  await writeFile(batchIndexPath, damagedIndex);
+
+  let recoveryCalls = 0;
+  const originalRecover = KafkaPartitionLog.prototype.recover;
+  KafkaPartitionLog.prototype.recover = async function (...args) {
+    recoveryCalls += 1;
+    return originalRecover.apply(this, args);
+  };
+  try {
+    log = await KafkaPartitionLog.open(logOptions);
+  } finally {
+    KafkaPartitionLog.prototype.recover = originalRecover;
+  }
+  assert.equal(recoveryCalls, 1);
+  assert.equal(log.logEndOffset, 1n);
+  assert.deepEqual(decodeRecordSetWithPosition((await log.fetch(0n, 1_000_000)).records)
+    .records.map(({ value }) => value?.toString()), ['from-data']);
+  await assert.rejects(readFile(path + '.clean'), { code: 'ENOENT' });
+});
+
 test('partition log removes segment indexes and tolerates missing index files', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-index-cleanup-'));
   const path = join(root, 'orders-0.log');
@@ -448,7 +611,7 @@ test('partition log removes segment indexes and tolerates missing index files', 
   const segment = log.segments[0];
   assert.ok(segment);
   await log.persistSegmentIndexes(segment);
-  assert.equal((await readdir(root)).filter((name) => name.includes('index')).length, 3);
+  assert.equal((await readdir(root)).filter((name) => name.includes('index')).length, 4);
 
   await log.deleteSegmentIndexes(segment);
   await log.deleteSegmentIndexes(segment);
@@ -464,7 +627,7 @@ test('partition log removes orphaned temporary indexes during recovery', async (
     await rm(root, { recursive: true, force: true });
   });
 
-  const orphanIndexes = ['.offset-index', '.time-index', '.transaction-index']
+  const orphanIndexes = ['.offset-index', '.time-index', '.transaction-index', '.batch-index']
     .map((suffix) => `${path}${suffix}.tmp.interrupted`);
   await Promise.all(orphanIndexes.map((orphan) => writeFile(orphan, 'incomplete index')));
 
@@ -775,6 +938,47 @@ test('partition log truncates only on batch boundaries and removes trailing segm
   await log.truncateTo(0n);
   assert.equal(log.logEndOffset, 0n);
   assert.equal((await log.fetch(0n, 1_000_000)).records, null);
+});
+
+test('partition log completes an interrupted multi-segment truncation during recovery', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-truncation-recovery-'));
+  const path = join(root, 'orders-0.log');
+  let log = await KafkaPartitionLog.open(options(path, { logSegmentBytes: 1 }));
+  t.after(async () => {
+    await log.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await log.append(batch('first', 'a', 100));
+  await log.append(batch('second', 'b', 200));
+  await log.append(batch('third', 'c', 300));
+  await log.advanceHighWatermark(3n);
+  assert.equal(log.segments.length, 3);
+
+  const target = log.segments[0];
+  assert.ok(target);
+  const originalTruncate = target.file.truncate;
+  target.file.truncate = async (position) => {
+    await originalTruncate.call(target.file, position);
+    throw new Error('simulated interruption after target truncate');
+  };
+  await assert.rejects(log.truncateTo(1n), (cause) => {
+    assert.match(cause.message, /could not be truncated/u);
+    assert.match(cause.cause.message, /simulated interruption/u);
+    return true;
+  });
+  assert.equal(log.closed, true);
+  await assert.doesNotReject(readFile(`${path}.truncate`));
+
+  log = await KafkaPartitionLog.open(options(path, { logSegmentBytes: 1 }));
+  assert.equal(log.logEndOffset, 1n);
+  assert.equal(log.highWatermark, 1n);
+  assert.equal(log.segments.length, 1);
+  assert.deepEqual(decodeRecordSetWithPosition((await log.fetch(0n, 1_000_000)).records).records
+    .map(({ offset }) => offset), [0n]);
+  await assert.rejects(readFile(`${path}.truncate`), { code: 'ENOENT' });
+  assert.equal((await readdir(root)).some((name) => name === 'orders-0.log.segment.00000000000000000001' ||
+    name === 'orders-0.log.segment.00000000000000000002'), false);
 });
 
 test('partition log appends coordinator-generated transactional batches and validates marker epochs', async (t) => {

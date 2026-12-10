@@ -209,6 +209,13 @@ export class StoredBatchIndex implements Iterable<StoredBatch> {
     return this.count;
   }
 
+  clear(): void {
+    this.columns = undefined;
+    this.inlineBatches = undefined;
+    this.capacity = 0;
+    this.count = 0;
+  }
+
   at(index: number): StoredBatch | undefined {
     const resolvedIndex = index < 0 ? this.count + index : index;
     return this.get(resolvedIndex);

@@ -2371,10 +2371,10 @@ test('Raft controller validates broker registration capabilities and heartbeat s
   );
   assert.equal((await register(registration, false)).errorCode, 31);
   assert.equal((await register({ ...registration, clusterId: 'different-cluster' })).errorCode, 104);
-  assert.equal((await register({ ...registration, brokerId: 2 })).errorCode, 109);
-  assert.equal((await register({ ...registration, isMigratingZkBroker: true })).errorCode, 117);
-  assert.equal((await register({ ...registration, logDirs: [] }, true, 1)).errorCode, 117);
-  assert.equal((await register({ ...registration, listeners: [{ ...registration.listeners[0], port: 0 }] })).errorCode, 117);
+  assert.equal((await register({ ...registration, brokerId: 2 })).errorCode, 102);
+  assert.equal((await register({ ...registration, isMigratingZkBroker: true })).errorCode, 119);
+  assert.equal((await register({ ...registration, logDirs: [] }, true, 1)).errorCode, 119);
+  assert.equal((await register({ ...registration, listeners: [{ ...registration.listeners[0], port: 0 }] })).errorCode, 119);
   assert.equal((await register({
     ...registration,
     features: registration.features.map((feature) => feature.name === 'metadata.version'
@@ -2406,7 +2406,7 @@ test('Raft controller validates broker registration capabilities and heartbeat s
     delete controller.isLeader;
   }
   const changedIncarnation = await register({ ...registration, incarnationId: clusterId });
-  assert.equal(changedIncarnation.errorCode, 121);
+  assert.equal(changedIncarnation.errorCode, 101);
 
   const originalAppendRegistration = logManager.appendBrokerRegistrationRecord;
   controller.brokerLastContactAt.delete(1);
@@ -2486,13 +2486,13 @@ test('Raft controller validates broker registration capabilities and heartbeat s
   assert.equal(decodeUnregisterBrokerResponse(await controller.handleUnregisterBrokerRequest(
     0, new Uint8Array(), true)).errorCode, 42);
   assert.equal(decodeUnregisterBrokerResponse(await controller.handleUnregisterBrokerRequest(
-    0, encodeUnregisterBrokerRequest(0, { brokerId: 2 }), true)).errorCode, 109);
+    0, encodeUnregisterBrokerRequest(0, { brokerId: 2 }), true)).errorCode, 102);
   assert.equal(decodeUnregisterBrokerResponse(await controller.handleUnregisterBrokerRequest(
     0, encodeUnregisterBrokerRequest(0, { brokerId: 1 }), true)).errorCode, 0);
   await assert.rejects(controller.handleUnregisterBrokerRequest(
     1, encodeUnregisterBrokerRequest(0, { brokerId: 1 }), true), /version/u);
   assert.equal(decodeUnregisterBrokerResponse(await controller.handleUnregisterBrokerRequest(
-    0, encodeUnregisterBrokerRequest(0, { brokerId: -1 }), true)).errorCode, 109);
+    0, encodeUnregisterBrokerRequest(0, { brokerId: -1 }), true)).errorCode, 102);
 
   const originalUnregisterBroker = logManager.unregisterBroker;
   try {

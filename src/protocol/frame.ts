@@ -143,7 +143,7 @@ const flexibleRequestHeaderMinVersions = new Map<number, number>([
   [71, 0], [72, 0],
   [73, 0],
   [48, 1], [49, 1],
-  [74, 0],
+  [74, 0], [36, 2],
 ]);
 
 export function requestHeaderVersionForApi(apiKey: number, apiVersion: number): 1 | 2 {

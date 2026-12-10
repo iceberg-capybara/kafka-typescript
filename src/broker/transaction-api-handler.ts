@@ -80,6 +80,13 @@ export interface KafkaTransactionApiContext {
   readonly requireLogManager: () => KafkaLogManager;
   readonly requireProducerIdManager: () => KafkaProducerIdManager;
   readonly requireTransactionManager: () => KafkaTransactionManager;
+  readonly ensureTransactionPartition: (
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+    topic: string,
+    partition: number,
+  ) => Promise<number>;
   readonly appendTransactionMarkerPartitions: (
     logManager: KafkaLogManager,
     marker: KafkaWriteTxnMarkersMarker,
@@ -487,9 +494,27 @@ export async function dispatchTransactionApiRequest(
         name !== null && topicAuthorization.get(name)
           ? [{ name, partitions: requestTopic.partitions }]
           : []);
+      let transactionalPartitionError = 0;
+      if (request.apiVersion >= 5 && logManager.getFeatureLevel('transaction.version') >= 2 &&
+        authorizedTopics.some((topic) => topic.partitions.length > 0)) {
+        const groupOffsetPartition = context.requireGroupCoordinator().partitionForGroup(commitRequest.groupId);
+        transactionalPartitionError = await context.ensureTransactionPartition(
+          commitRequest.transactionalId,
+          commitRequest.producerId,
+          commitRequest.producerEpoch,
+          '__consumer_offsets',
+          groupOffsetPartition,
+        );
+      }
       const committedTopics = authorizedTopics.length === 0
         ? []
-        : await context.requireGroupCoordinator().commitTransactionalOffsets(
+        : transactionalPartitionError !== 0
+          ? authorizedTopics.map((topic) => ({
+            name: topic.name,
+            partitions: topic.partitions.map(({ partitionIndex }) => ({ partitionIndex,
+              errorCode: transactionalPartitionError })),
+          }))
+          : await context.requireGroupCoordinator().commitTransactionalOffsets(
           { ...commitRequest, apiVersion: request.apiVersion, topics: authorizedTopics },
           context.requireTransactionManager(),
         );

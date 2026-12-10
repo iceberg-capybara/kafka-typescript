@@ -141,7 +141,7 @@ controller listener reads the KRaft metadata log.
 | API | Key | Broker | Controller |
 | --- | --- | --- | --- |
 | SaslHandshake | 17 | v0–v1 | v0–v1 |
-| SaslAuthenticate | 36 | v0 | v0 |
+| SaslAuthenticate | 36 | v0–v2 | v0 |
 | DescribeUserScramCredentials | 50 | v0 | v0 |
 | AlterUserScramCredentials | 51 | v0 | v0 |
 | DescribeAcls | 29 | v1–v3 | v1–v3 |
@@ -399,9 +399,11 @@ per-topic results.
 ## SASL authentication
 
 SaslHandshake v0–v1 negotiates SCRAM-SHA-256, SCRAM-SHA-512, PLAIN, or
-OAUTHBEARER on the broker listener. SaslAuthenticate v0 performs the SCRAM
+OAUTHBEARER on the broker listener. SaslAuthenticate v0–v2 performs the SCRAM
 challenge, proof verification, and server signature exchange, or passes PLAIN
 credentials or an OAUTHBEARER token to the configured authenticator callback.
+Versions 1 and 2 return the remaining SASL session lifetime and allow clients
+to re-authenticate on the same connection.
 Each callback returns the principal for an accepted identity. PLAIN and
 OAUTHBEARER require broker TLS. OAUTHBEARER uses the RFC 7628 client response
 and invalid-token challenge exchange; SASL extensions are passed to the

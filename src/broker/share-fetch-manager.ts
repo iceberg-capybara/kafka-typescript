@@ -1,3 +1,17 @@
+import {
+  coordinatorNotAvailable,
+  invalidRecordState,
+  invalidRequest,
+  invalidShareSessionEpoch,
+  leaderNotAvailable,
+  messageTooLarge,
+  notLeaderOrFollower,
+  shareSessionLimitReached,
+  shareSessionNotFound,
+  topicAuthorizationFailed,
+  unknownTopicId,
+  unknownTopicOrPartition,
+} from '../protocol/error-codes.js';
 import { KafkaProtocolError } from '../errors.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
 import type {
@@ -16,18 +30,14 @@ import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaShareCoordinatorAddress, KafkaSharePartitionIdentity } from './share-state-manager.js';
 import { KafkaShareStateClient } from './share-state-client.js';
 
-const unknownTopicOrPartition = 3;
-const leaderNotAvailable = 5;
-const notLeaderOrFollower = 6;
-const coordinatorNotAvailable = 15;
-const topicAuthorizationFailed = 29;
-const invalidRequest = 42;
-const messageTooLarge = 10;
-const unknownTopicId = 100;
-const invalidRecordState = 121;
-const shareSessionNotFound = 122;
-const invalidShareSessionEpoch = 123;
-const shareSessionLimitReached = 133;
+
+
+
+
+
+
+
+
 const initialSessionEpoch = 0;
 const finalSessionEpoch = -1;
 const defaultAcquisitionLockTimeoutMs = 30_000;

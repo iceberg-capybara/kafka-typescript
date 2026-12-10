@@ -36,19 +36,20 @@ coordinator traffic. Controller TLS applies to KRaft peer traffic.
 
 ## Authenticate controller peers
 
-The controller listener binds to `127.0.0.1` by default. For a multi-node
-cluster, configure a peer-reachable bind address and controller TLS
-certificate, private key, and trusted CA. Supplying the controller CA file
-enables verified client certificates on that listener. Each peer certificate
-common name maps to a `User:<CN>` principal for ACL checks. A TypeScript server
-can set `controllerTlsClientPrincipalMapper` to provide a custom mapping.
-For an embedded server, set `controllerTls.requestCert: true` and provide the
+The controller listener binds to `127.0.0.1` by default and requires mutual TLS
+on every bind address. Configure a controller TLS certificate, private key,
+and trusted CA. Each peer certificate common name maps to a `User:<CN>`
+principal for ACL checks. A TypeScript server can set
+`controllerTlsClientPrincipalMapper` to provide a custom mapping. For an
+embedded server, set `controllerTls.requestCert: true` and provide the
 controller CA; the CLI enables client certificate verification when its
 controller CA file is supplied.
 
-For a single-node broker that combines ACLs with SASL or broker client
-certificates, configure controller mutual TLS as well. The verified controller
-certificate gives Envelope-forwarded requests a broker identity on loopback.
+Internal broker-to-controller connections present the configured controller
+certificate, and the verified certificate supplies their controller principal.
+Use certificates issued by a shared cluster CA for multi-node deployments. The
+[local quickstart](../README.md#quickstart) includes a localhost certificate
+setup for a single-node broker.
 
 Grant the controller principals the cluster actions used by KRaft forwarding,
 or include them in the configured super users.
@@ -199,7 +200,7 @@ import { KafkaClient } from 'kafka-typescript/client';
 const kafka = new KafkaClient({
   brokers: ['broker.example.com:9092'],
   tls: { ca: await readFile('./ca.pem') },
-  sasl: { mechanism: 'oauthbearer', token: accessToken },
+  sasl: { mechanism: 'oauthbearer', tokenProvider: getAccessToken },
 });
 ```
 
@@ -207,6 +208,15 @@ The same mechanism works for inter-broker connections when each broker has a
 valid token and the `oauthBearerAuthenticator` callback is configured on every
 broker. Set `interBrokerPrincipal` to the Kafka principal representing the
 local broker for ACL checks.
+
+The client uses the broker's advertised session lifetime to re-authenticate
+before sending its next request on an expiring connection. `tokenProvider` is
+called for each OAUTHBEARER authentication. The broker option
+`connectionsMaxReauthMs` (CLI: `--connections-max-reauth-ms`, environment:
+`KAFKA_CONNECTIONS_MAX_REAUTH_MS`) caps SASL session lifetime; its default of
+`0` leaves re-authentication disabled. An OAuth authenticator may return a
+shorter lifetime with `{ principal, sessionLifetimeMs }` when credentials have
+their own expiry.
 
 SASL listeners limit unauthenticated request frames to 1 MiB by default. Set
 `maxUnauthenticatedRequestBytes` or `--max-unauthenticated-request-bytes` to

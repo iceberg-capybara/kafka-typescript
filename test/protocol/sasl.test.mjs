@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  decodeSaslAuthenticateRequest,
   decodeSaslAuthenticateRequestV0,
+  decodeSaslAuthenticateResponse,
   decodeSaslAuthenticateResponseV0,
+  encodeSaslAuthenticateRequest,
   decodeSaslHandshakeRequest,
   decodeSaslHandshakeResponse,
+  encodeSaslAuthenticateResponse,
   encodeSaslAuthenticateRequestV0,
   encodeSaslAuthenticateResponseV0,
   encodeSaslHandshakeRequest,
@@ -21,6 +25,38 @@ test('SASL handshake and authenticate codecs round trip requests and responses',
   assert.deepEqual(decodeSaslAuthenticateRequestV0(encodeSaslAuthenticateRequestV0(authRequest)), authRequest);
   const authResponse = { errorCode: 0, errorMessage: null, authBytes: Uint8Array.of(5, 6) };
   assert.deepEqual(decodeSaslAuthenticateResponseV0(encodeSaslAuthenticateResponseV0(authResponse)), authResponse);
+});
+
+test('SaslAuthenticate v1 and v2 match the Kafka wire layouts', () => {
+  const request = Uint8Array.of(1, 2);
+  assert.deepEqual(encodeSaslAuthenticateRequest(1, request),
+    Uint8Array.of(0, 0, 0, 2, 1, 2));
+  assert.deepEqual(encodeSaslAuthenticateRequest(2, request), Uint8Array.of(3, 1, 2, 0));
+  assert.deepEqual(decodeSaslAuthenticateRequest(1, Uint8Array.of(0, 0, 0, 2, 1, 2)), request);
+  assert.deepEqual(decodeSaslAuthenticateRequest(2, Uint8Array.of(3, 1, 2, 0)), request);
+
+  const response = {
+    errorCode: 0,
+    errorMessage: null,
+    authBytes: request,
+    sessionLifetimeMs: 100n,
+  };
+  assert.deepEqual(encodeSaslAuthenticateResponse(1, response), Uint8Array.of(
+    0, 0, 0xff, 0xff, 0, 0, 0, 2, 1, 2,
+    0, 0, 0, 0, 0, 0, 0, 100,
+  ));
+  assert.deepEqual(encodeSaslAuthenticateResponse(2, response), Uint8Array.of(
+    0, 0, 0, 3, 1, 2,
+    0, 0, 0, 0, 0, 0, 0, 100, 0,
+  ));
+  for (const version of [1, 2]) {
+    assert.deepEqual(decodeSaslAuthenticateResponse(version,
+      encodeSaslAuthenticateResponse(version, response)), response);
+  }
+  assert.throws(() => decodeSaslAuthenticateResponse(1, Uint8Array.of(
+    0, 0, 0xff, 0xff, 0, 0, 0, 0,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  )), /negative session lifetime/u);
 });
 
 test('SASL handshake codecs reject unsupported versions and invalid successful mechanism lists', () => {

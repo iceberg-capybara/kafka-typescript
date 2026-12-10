@@ -27,10 +27,12 @@ export interface KafkaBrokerRequestEvent {
   readonly apiKey: number;
   readonly apiVersion: number;
   readonly listener: KafkaBrokerListener;
+  readonly requestBytes: number;
   readonly durationMs: number;
   readonly throttleTimeMs: number;
   readonly responseBytes: number;
   readonly succeeded: boolean;
+  readonly failure?: unknown;
 }
 
 type KafkaBrokerRequest = ReturnType<typeof decodeBrokerRequest>;
@@ -51,6 +53,7 @@ interface KafkaBrokerConnectionManagerOptions {
   readonly maxBufferedRequestBytes: number;
   readonly maxBufferedResponseBytes: number;
   readonly maxResponseBytes: number;
+  readonly responseWriteTimeoutMs: number;
   readonly maxConnections: number;
   readonly maxConnectionsPerIp: number;
   readonly connectionsMaxIdleMs: number;
@@ -73,22 +76,29 @@ interface KafkaBrokerConnectionManagerOptions {
 
 const brokerRequestDebug = debuglog('kafka:broker-request');
 const bufferedRequestFrameOverheadBytes = 2_048;
-const maxResponseBudgetWaiters = 1_024;
-const responseBudgetWaitMs = 5_000;
 
 interface KafkaResponseBudgetWaiter {
   readonly bytes: number;
   readonly signal: AbortSignal;
   readonly resolve: () => void;
   readonly reject: (cause: Error) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
   readonly onAbort: () => void;
+}
+
+interface KafkaRequestBudgetWaiter {
+  readonly bytes: number;
+  readonly signal: AbortSignal;
+  readonly resolve: () => void;
+  readonly reject: (cause: Error) => void;
+  readonly onAbort: () => void;
+  timeout: ReturnType<typeof setTimeout> | undefined;
 }
 
 export class KafkaBrokerConnectionManager {
   private readonly sockets = new Set<Socket>();
   private bufferedRequestBytesValue = 0;
   private bufferedResponseBytesValue = 0;
+  private readonly requestBudgetWaiters: KafkaRequestBudgetWaiter[] = [];
   private readonly responseBudgetWaiters: KafkaResponseBudgetWaiter[] = [];
   readonly brokerSockets = new Set<Socket>();
   private readonly connectionAddresses = new WeakMap<Socket, string>();
@@ -154,6 +164,8 @@ export class KafkaBrokerConnectionManager {
     let queuedRequests = 0;
     let connectionBufferedRequestBytes = 0;
     let queuedRequestBytes = 0;
+    const pendingInputChunks: Uint8Array[] = [];
+    let processingInputChunks = false;
     let incompleteFrameTimer: ReturnType<typeof setTimeout> | undefined;
     const clearIncompleteFrameTimer = (): void => {
       if (incompleteFrameTimer !== undefined) {
@@ -192,17 +204,16 @@ export class KafkaBrokerConnectionManager {
         queuedRequests === 0 ? this.options.connectionsMaxIdleMs : 0);
     };
     refreshIdleTimeout();
-    socket.on('data', (chunk) => {
-      this.setConnectionIdleTimeout(socket, 0);
-      if (this.options.isClosing()) {
-        socket.destroy();
+    const processInputChunk = async (chunk: Uint8Array): Promise<void> => {
+      if (socket.destroyed || abortController.signal.aborted || this.options.isClosing()) {
         return;
       }
       const chunkReservation = chunk.byteLength * 2;
-      if (!this.reserveBufferedRequestBytes(chunkReservation)) {
-        socket.destroy();
-        return;
+      if (chunkReservation > this.options.maxBufferedRequestBytes - connectionBufferedRequestBytes) {
+        throw new Error('Kafka request exceeds the aggregate request buffer limit for one connection');
       }
+      await this.reserveBufferedRequestBytes(chunkReservation, abortController.signal,
+        this.options.requestReceiveTimeoutMs);
       connectionBufferedRequestBytes += chunkReservation;
       let frames: Uint8Array[];
       try {
@@ -211,21 +222,22 @@ export class KafkaBrokerConnectionManager {
         brokerRequestDebug('request frame decode failed: %O', cause);
         clearIncompleteFrameTimer();
         releaseUnqueuedRequestBytes();
-        socket.destroy();
-        return;
+        throw cause;
       }
       if (frames.length === 0) {
         scheduleIncompleteFrameTimer();
       } else {
         clearIncompleteFrameTimer();
       }
+      const frameOverheadBytes = frames.length * bufferedRequestFrameOverheadBytes;
+      if (!Number.isSafeInteger(frameOverheadBytes) ||
+        frameOverheadBytes > this.options.maxBufferedRequestBytes - connectionBufferedRequestBytes) {
+        throw new Error('Kafka request frames exceed the aggregate request buffer limit');
+      }
+      await this.reserveBufferedRequestBytes(frameOverheadBytes, abortController.signal,
+        this.options.requestReceiveTimeoutMs);
+      connectionBufferedRequestBytes += frameOverheadBytes;
       for (const frame of frames) {
-        if (!this.reserveBufferedRequestBytes(bufferedRequestFrameOverheadBytes)) {
-          releaseUnqueuedRequestBytes();
-          socket.destroy();
-          return;
-        }
-        connectionBufferedRequestBytes += bufferedRequestFrameOverheadBytes;
         const frameReservation = (frame.byteLength + 4) * 2 + bufferedRequestFrameOverheadBytes;
         queuedRequestBytes += frameReservation;
         queuedRequests += 1;
@@ -251,6 +263,11 @@ export class KafkaBrokerConnectionManager {
           }
           const request = decodeBrokerRequest(frame);
           requestLabel = 'Kafka API ' + request.apiKey + ' v' + request.apiVersion;
+          if (saslSession.reauthenticationDeadlineMs !== undefined &&
+            performance.now() >= saslSession.reauthenticationDeadlineMs &&
+            request.apiKey !== 17 && request.apiKey !== 36) {
+            throw new Error('Kafka SASL session expired; re-authentication is required');
+          }
           if (request.apiKey === offsetFetchApiKey) {
             brokerRequestDebug(
               'OffsetFetch header decoded: apiVersion=%d headerVersion=%d clientId=%s bodyBytes=%d',
@@ -277,8 +294,10 @@ export class KafkaBrokerConnectionManager {
               this.releaseBufferedResponseBytes(releasedBytes);
             },
           };
+          const requestBytes = request.body.byteLength;
           let responseBytes = 0;
           let succeeded = false;
+          let failure: unknown;
           try {
             const body = await this.options.dispatch(
               request,
@@ -289,6 +308,11 @@ export class KafkaBrokerConnectionManager {
               saslSession,
               quotaContext,
             );
+            if (request.apiKey === 36 && saslSession.authenticated && !saslSession.failed) {
+              saslSession.reauthenticationDeadlineMs = saslSession.sessionLifetimeMs > 0
+                ? performance.now() + saslSession.sessionLifetimeMs
+                : undefined;
+            }
             const requestThrottleTimeMs = this.options.clientQuotaManager.recordRequestTime(
               saslSession.principal,
               request.clientId,
@@ -318,6 +342,9 @@ export class KafkaBrokerConnectionManager {
                 socket.end();
               }
             }
+          } catch (cause) {
+            failure = cause;
+            throw cause;
           } finally {
             if (responseMemoryBytes > 0) {
               quotaContext.releaseResponseBytes?.(responseMemoryBytes);
@@ -328,6 +355,7 @@ export class KafkaBrokerConnectionManager {
                   apiKey: request.apiKey,
                   apiVersion: request.apiVersion,
                   listener,
+                  requestBytes,
                   durationMs: Math.max(
                     0,
                     performance.now() - requestStartedAt - quotaContext.awaitedWaitMs,
@@ -335,6 +363,7 @@ export class KafkaBrokerConnectionManager {
                   throttleTimeMs: quotaContext.throttleTimeMs,
                   responseBytes,
                   succeeded,
+                  ...(failure === undefined ? {} : { failure }),
                 })).catch((cause: unknown) => {
                   brokerRequestDebug('request observer failed: %O', cause);
                 });
@@ -361,21 +390,51 @@ export class KafkaBrokerConnectionManager {
         };
         void requestTask.then(finishRequest, finishRequest);
       }
-      if (frames.length === 0 && queuedRequests === 0 && !socket.destroyed && !this.options.isClosing()) {
-        refreshIdleTimeout();
+      if (frames.length > 0) {
+        await requestTail;
       }
-      if (frames.length > 0 && !socket.destroyed) {
-        socket.pause();
-        void requestTail.then(() => {
-          if (!socket.destroyed && !this.options.isClosing()) {
-            scheduleIncompleteFrameTimer();
-            socket.resume();
+    };
+    const processPendingInputChunks = (): void => {
+      if (processingInputChunks) {
+        return;
+      }
+      processingInputChunks = true;
+      void (async () => {
+        while (pendingInputChunks.length > 0 && !socket.destroyed && !this.options.isClosing()) {
+          const chunk = pendingInputChunks.shift();
+          if (chunk) {
+            await processInputChunk(chunk);
           }
-        });
+        }
+      })().catch((cause: unknown) => {
+        brokerRequestDebug('Kafka request buffer processing failed: %O', cause);
+        socket.destroy();
+      }).finally(() => {
+        processingInputChunks = false;
+        if (pendingInputChunks.length > 0 && !socket.destroyed && !this.options.isClosing()) {
+          processPendingInputChunks();
+          return;
+        }
+        if (!socket.destroyed && !this.options.isClosing()) {
+          scheduleIncompleteFrameTimer();
+          refreshIdleTimeout();
+          socket.resume();
+        }
+      });
+    };
+    socket.on('data', (chunk) => {
+      this.setConnectionIdleTimeout(socket, 0);
+      if (this.options.isClosing()) {
+        socket.destroy();
+        return;
       }
+      socket.pause();
+      pendingInputChunks.push(chunk);
+      processPendingInputChunks();
     });
     socket.on('close', () => {
       clearIncompleteFrameTimer();
+      pendingInputChunks.length = 0;
       releaseUnqueuedRequestBytes();
       abortController.abort();
       this.releaseConnection(socket);
@@ -384,6 +443,7 @@ export class KafkaBrokerConnectionManager {
     });
     socket.on('error', () => {
       clearIncompleteFrameTimer();
+      pendingInputChunks.length = 0;
       releaseUnqueuedRequestBytes();
       abortController.abort();
       this.releaseConnection(socket);
@@ -437,17 +497,81 @@ export class KafkaBrokerConnectionManager {
     return (mappedIpv4 ?? remoteAddress) || '<unknown>';
   }
 
-  private reserveBufferedRequestBytes(bytes: number): boolean {
-    if (!Number.isSafeInteger(bytes) || bytes < 0 ||
-      bytes > this.options.maxBufferedRequestBytes - this.bufferedRequestBytesValue) {
-      return false;
+  private reserveBufferedRequestBytes(bytes: number, signal: AbortSignal, timeoutMs: number): Promise<void> {
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.options.maxBufferedRequestBytes) {
+      return Promise.reject(new Error('Kafka request reservation exceeds the aggregate request buffer limit'));
     }
-    this.bufferedRequestBytesValue += bytes;
-    return true;
+    if (bytes === 0) {
+      return Promise.resolve();
+    }
+    if (signal.aborted) {
+      return Promise.reject(new Error('Kafka request reservation was aborted'));
+    }
+    if (this.requestBudgetWaiters.length === 0 &&
+      bytes <= this.options.maxBufferedRequestBytes - this.bufferedRequestBytesValue) {
+      this.bufferedRequestBytesValue += bytes;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const rejectWaiter = (cause: Error): void => {
+        const index = this.requestBudgetWaiters.indexOf(waiter);
+        if (index < 0) {
+          return;
+        }
+        this.requestBudgetWaiters.splice(index, 1);
+        if (waiter.timeout !== undefined) {
+          clearTimeout(waiter.timeout);
+          waiter.timeout = undefined;
+        }
+        signal.removeEventListener('abort', waiter.onAbort);
+        reject(cause);
+        this.processRequestBudgetWaiters();
+      };
+      const onAbort = (): void => rejectWaiter(new Error('Kafka request reservation was aborted'));
+      const waiter: KafkaRequestBudgetWaiter = {
+        bytes,
+        signal,
+        resolve,
+        reject,
+        onAbort,
+        timeout: undefined,
+      };
+      this.requestBudgetWaiters.push(waiter);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (timeoutMs > 0) {
+        waiter.timeout = setTimeout(() => {
+          rejectWaiter(new Error('Kafka request buffer wait timed out'));
+        }, timeoutMs);
+        waiter.timeout.unref?.();
+      }
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        this.processRequestBudgetWaiters();
+      }
+    });
   }
 
   private releaseBufferedRequestBytes(bytes: number): void {
     this.bufferedRequestBytesValue = Math.max(0, this.bufferedRequestBytesValue - bytes);
+    this.processRequestBudgetWaiters();
+  }
+
+  private processRequestBudgetWaiters(): void {
+    while (this.requestBudgetWaiters.length > 0) {
+      const waiter = this.requestBudgetWaiters[0];
+      if (!waiter || waiter.bytes > this.options.maxBufferedRequestBytes - this.bufferedRequestBytesValue) {
+        return;
+      }
+      this.requestBudgetWaiters.shift();
+      if (waiter.timeout !== undefined) {
+        clearTimeout(waiter.timeout);
+        waiter.timeout = undefined;
+      }
+      waiter.signal.removeEventListener('abort', waiter.onAbort);
+      this.bufferedRequestBytesValue += waiter.bytes;
+      waiter.resolve();
+    }
   }
 
   private reserveBufferedResponseBytes(bytes: number, signal: AbortSignal): Promise<void> {
@@ -465,25 +589,19 @@ export class KafkaBrokerConnectionManager {
       this.bufferedResponseBytesValue += bytes;
       return Promise.resolve();
     }
-    if (this.responseBudgetWaiters.length >= maxResponseBudgetWaiters) {
-      return Promise.reject(new Error('Kafka aggregate response budget queue is full'));
-    }
     return new Promise((resolve, reject) => {
       const rejectWaiter = (cause: Error): void => {
         const index = this.responseBudgetWaiters.indexOf(waiter);
-        if (index >= 0) {
-          this.responseBudgetWaiters.splice(index, 1);
+        if (index < 0) {
+          return;
         }
-        clearTimeout(waiter.timer);
+        this.responseBudgetWaiters.splice(index, 1);
         signal.removeEventListener('abort', waiter.onAbort);
         reject(cause);
         this.processResponseBudgetWaiters();
       };
-      const timer = setTimeout(() => {
-        rejectWaiter(new Error('Kafka aggregate response budget wait timed out'));
-      }, responseBudgetWaitMs);
       const onAbort = (): void => rejectWaiter(new Error('Kafka response reservation was aborted'));
-      const waiter: KafkaResponseBudgetWaiter = { bytes, signal, resolve, reject, timer, onAbort };
+      const waiter: KafkaResponseBudgetWaiter = { bytes, signal, resolve, reject, onAbort };
       this.responseBudgetWaiters.push(waiter);
       signal.addEventListener('abort', onAbort, { once: true });
       if (signal.aborted) {
@@ -506,7 +624,6 @@ export class KafkaBrokerConnectionManager {
         return;
       }
       this.responseBudgetWaiters.shift();
-      clearTimeout(waiter.timer);
       waiter.signal.removeEventListener('abort', waiter.onAbort);
       this.bufferedResponseBytesValue += waiter.bytes;
       waiter.resolve();
@@ -523,11 +640,15 @@ export class KafkaBrokerConnectionManager {
     }
     return new Promise((resolve, reject) => {
       let settled = false;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
       const finish = (action: () => void): void => {
         if (settled) {
           return;
         }
         settled = true;
+        if (timeout !== undefined) {
+          clearTimeout(timeout);
+        }
         socket.off('drain', onDrain);
         socket.off('error', onError);
         socket.off('close', onClose);
@@ -536,9 +657,16 @@ export class KafkaBrokerConnectionManager {
       const onDrain = (): void => finish(resolve);
       const onError = (error: Error): void => finish(() => reject(error));
       const onClose = (): void => finish(resolve);
+      const onTimeout = (): void => finish(() => {
+        socket.destroy();
+        reject(new Error('Kafka response write timed out'));
+      });
       socket.once('drain', onDrain);
       socket.once('error', onError);
       socket.once('close', onClose);
+      if (this.options.responseWriteTimeoutMs > 0) {
+        timeout = setTimeout(onTimeout, this.options.responseWriteTimeoutMs);
+      }
       try {
         if (socket.write(frame)) {
           finish(resolve);

@@ -39,3 +39,11 @@ test('CRC32C matches the bitwise reference across offsets and slicing boundaries
     }
   }
 });
+
+test('CRC32C supports incremental checksums across chunks', () => {
+  const bytes = Uint8Array.from({ length: 8_193 }, (_, index) => (index * 31 + 7) & 0xff);
+  const split = 4_097;
+  const firstChecksum = crc32c(bytes.subarray(0, split));
+  const checksum = crc32c(bytes.subarray(split), firstChecksum);
+  assert.equal(checksum, crc32c(bytes));
+});

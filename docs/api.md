@@ -1,11 +1,11 @@
 # TypeScript API reference
 
-The package root provides the supported client, broker, storage, and error APIs
-from `kafka-typescript`. Import wire-protocol codecs and constants from
-`kafka-typescript/protocol`.
+The package root provides the client, consumer, broker, security, and error APIs
+from `kafka-typescript`. Advanced storage and wire-protocol APIs have dedicated
+entry points at `kafka-typescript/storage` and `kafka-typescript/protocol`.
 
 ```ts
-import { KafkaBrokerServer, KafkaClient } from 'kafka-typescript';
+import { KafkaBrokerServer, KafkaClient, type KafkaAdminClient } from 'kafka-typescript';
 ```
 
 For producer and consumer applications, import the client API from
@@ -15,9 +15,9 @@ For producer and consumer applications, import the client API from
 import { KafkaClient, KafkaConsumer } from 'kafka-typescript/client';
 ```
 
-The root entry point continues to expose the full package API. The `client`
-entry point groups client classes, their option and result types, SASL options,
-and client-facing error classes.
+The `client` entry point groups client classes, their option and result types,
+SASL options, and client-facing error classes. Use the storage entry point for
+direct log-manager and partition-log access.
 
 ## Client
 
@@ -32,22 +32,60 @@ const kafka = new KafkaClient({
 });
 ```
 
-`KafkaClientOptions` also configures connection and request timeouts, frame
-size, compression, producer batching, idempotence, transactions, TLS, and SASL.
+`KafkaClientOptions` also configures connection, request, and idempotent
+delivery timeouts, the metadata refresh interval, frame size, compression,
+producer batching, idempotence, transactions, TLS, and SASL. The idempotent
+delivery timeout defaults to 120 seconds. Metadata refresh runs every 30
+seconds by default; set `metadataRefreshIntervalMs: 0` to disable it.
 The client exposes `connected`, `apiVersions`, and `metadataSnapshot` state.
 
 | Capability | Methods |
 | --- | --- |
 | Lifecycle and records | `connect()`, `disconnect()`, `send()`, `flush()` |
 | Consumers | `consumer(options)` |
-| Metadata | `fetchMetadata()`, `describeTopicPartitions()`, `describeCluster()` |
-| Producer and replica inspection | `describeProducers()`, `describeLogDirs()` |
-| Topics and offsets | `createTopics()`, `createPartitions()`, `deleteTopics()`, `deleteRecords()`, `deleteOffsets()` |
-| Transactions | `beginTransaction()`, `sendOffsetsToTransaction()`, `commitTransaction()`, `abortTransaction()` |
-| Groups | `listGroups()`, `describeGroups()`, `describeConsumerGroups()`, `describeStreamsGroups()`, `describeShareGroups()`, `deleteGroups()` |
-| Group membership and state | `consumerGroupHeartbeat()`, `shareGroupHeartbeat()`, `streamsGroupHeartbeat()`, `streamsGroupTopologyDescriptionUpdate()` |
-| Security and quotas | `describeAcls()`, `createAcls()`, `deleteAcls()`, `describeClientQuotas()`, `alterClientQuotas()`, SCRAM credential and delegation token methods |
-| Cluster control | `describeMetadataQuorum()`, `addRaftVoter()`, `removeRaftVoter()`, `electLeaders()`, `alterPartitionReassignments()`, `listPartitionReassignments()` |
+| Metadata | `fetchMetadata()` |
+| Producer transactions | `beginTransaction()`, `sendOffsetsToTransaction()`, `commitTransaction()`, `abortTransaction()` |
+| Topic administration | `admin.topics.*` for topic creation, partition changes, metadata, records, producers, replicas, and leader assignment |
+| Group administration | `admin.groups.*` for listing, descriptions, deletion, offsets, and consumer, share, and streams group protocols |
+| Security | `admin.security.*` for ACLs, SCRAM credentials, and delegation tokens |
+| Cluster administration | `admin.cluster.*` for metadata quorum, voters, broker and controller lifecycle, cluster descriptions, and feature updates |
+| Configurations and quotas | `admin.configs.*` and `admin.quotas.*` |
+| Telemetry | `admin.telemetry.*` |
+
+Common signatures:
+
+```ts
+class KafkaClient {
+  constructor(options: KafkaClientOptions);
+  readonly connected: boolean;
+  readonly apiVersions: readonly KafkaApiVersion[];
+  readonly metadataSnapshot: KafkaMetadata | undefined;
+  readonly admin: KafkaAdminClient;
+
+  consumer(options: KafkaConsumerOptions): KafkaConsumer;
+  connect(): Promise<void>;
+  disconnect(): void;
+  fetchMetadata(
+    topics?: readonly KafkaMetadataTopicInput[],
+    requestTimeoutMs?: number,
+  ): Promise<KafkaMetadata>;
+  send(options: KafkaSendOptions): Promise<readonly KafkaRecordMetadata[]>;
+  flush(): Promise<void>;
+  beginTransaction(): void;
+  sendOffsetsToTransaction(
+    groupId: string,
+    offsets: readonly KafkaTransactionalOffset[],
+    groupMetadata?: KafkaTransactionalGroupMetadata,
+  ): Promise<void>;
+  commitTransaction(): Promise<void>;
+  abortTransaction(): Promise<void>;
+}
+```
+
+Administrative operations are grouped by area. For example, create a topic
+with `kafka.admin.topics.createTopics(options)` and inspect a group with
+`kafka.admin.groups.describeGroups(options)`. `KafkaAdminClient` is available
+as a type when an application accepts the admin surface separately.
 
 See the [client guide](client.md) for producer, consumer, transaction, topic,
 group, and cluster administration examples.
@@ -55,15 +93,33 @@ group, and cluster administration examples.
 ### `KafkaConsumer`
 
 Create a consumer with `kafka.consumer(options)`. The consumer API includes
-`subscribe()`, `subscribePattern()`, `poll()`, `seek()`, `pause()`, `resume()`,
-`commit()`, and `close()`. Read `assignment` to inspect the current partition
-assignment.
+`subscribe()`, `subscribePattern()`, `poll()`, `records()`, `seek()`, `pause()`,
+`resume()`, `commit()`, and `close()`. Read `assignment` to inspect the current
+partition assignment.
 
 `KafkaConsumerOptions` selects the group ID and protocol, offset reset policy,
-fetch behavior, isolation level, static membership, and rebalance callbacks.
+fetch behavior, isolation level, static membership, rebalance callbacks, and an
+optional auto-commit interval. Auto-commit is disabled unless
+`autoCommitIntervalMs` is set. `KafkaConsumerPollOptions` carries an optional
+`AbortSignal` for polling and record iteration.
 `KafkaConsumerRecord` describes returned records. `KafkaConsumerOffsetCommit`
 describes an explicit next offset, optional leader epoch, and metadata for one
 assigned partition.
+
+```ts
+class KafkaConsumer {
+  readonly assignment: readonly KafkaConsumerPartition[];
+  subscribe(topics: readonly string[]): void;
+  subscribePattern(pattern: string): void;
+  poll(options?: KafkaConsumerPollOptions): Promise<readonly KafkaConsumerRecord[]>;
+  records(options?: KafkaConsumerPollOptions): AsyncGenerator<KafkaConsumerRecord>;
+  commit(offsets?: readonly KafkaConsumerOffsetCommit[]): Promise<void>;
+  seek(partition: KafkaConsumerPartition, offset: bigint, leaderEpoch?: number): Promise<void>;
+  pause(partitions: readonly KafkaConsumerPartition[]): void;
+  resume(partitions: readonly KafkaConsumerPartition[]): void;
+  close(): Promise<void>;
+}
+```
 
 See [Consume records](client.md#consume-records) for a complete polling example
 and the commit and seek APIs.
@@ -77,25 +133,39 @@ Create an embedded broker with `KafkaBrokerServerOptions`, then call
 its shutdown lifecycle. The required `logDirectory` identifies the formatted
 storage directory. Options cover listeners, cluster membership, storage,
 replication, quotas, telemetry, TLS, SASL, ACLs, and resource limits.
-Set `onRequest(event)` to receive request API key and version, listener, elapsed
-request duration, throttle time, encoded response size, and dispatch status.
-Set `onLog(event)` to receive structured storage warnings with their level,
-component, message, and cause. The default warning destination is the console.
+Set `onRequest(event)` to receive request API key and version, listener, request
+payload bytes, elapsed request duration, throttle time, encoded response size,
+dispatch status, and any failure cause. Use the events for request counters,
+latency distributions, and traffic volume in your metrics backend.
+Set `onLog(event)` to receive structured storage and replica warnings with their
+level, component, message, and cause. Replica fetch failures are reported once
+per continuous failure period and are reported again after the worker recovers.
+The default warning destination is the console.
+
+```ts
+class KafkaBrokerServer {
+  constructor(options: KafkaBrokerServerOptions);
+  readonly address: KafkaBrokerServerAddress | undefined;
+  readonly controllerAddress: KafkaBrokerServerAddress | undefined;
+  start(): Promise<KafkaBrokerServerAddress>;
+  close(): Promise<void>;
+}
+```
 
 See the [broker guide](broker.md) for storage setup, multi-node configuration,
 security, and embedded startup examples.
 
-## Storage and protocol
+## Advanced entry points
 
-The root also exposes storage and connection building blocks for applications
-that manage Kafka data directly:
+The storage and protocol entry points group the lower-level APIs for applications
+that manage Kafka data or work directly with wire messages:
 
 | Area | Main exports |
 | --- | --- |
-| Storage setup | `formatKafkaStorage()`, `generateKafkaUuid()` |
-| Log management | `KafkaLogManager`, `KafkaPartitionLog` |
-| Broker connections | `KafkaConnection` |
-| Access control | `KafkaAclAuthorizer` and ACL constants and validators |
+| Storage setup | `formatKafkaStorage()`, `generateKafkaUuid()` from the root or storage entry point |
+| Log management | `KafkaLogManager`, `KafkaPartitionLog` from `kafka-typescript/storage` |
+| Protocol codecs | `KafkaDecoder`, `KafkaEncoder`, and API codecs from `kafka-typescript/protocol` |
+| Access control | `KafkaAclAuthorizer` and ACL constants and validators from the root |
 
 The `kafka-typescript/protocol` entry point exposes the wire-protocol codecs,
 API version tables, request and response types, and constants. The
@@ -108,5 +178,6 @@ controller quorum, replica administration, and storage recovery.
 partition context. `KafkaProtocolError` describes invalid Kafka requests or
 messages. `KafkaTransportError` describes connection and transport failures.
 
-The main class, option, request, response, record, and error types are exported
-from the package root for TypeScript imports.
+Core client, broker, configuration, and error types are exported from the package
+root for TypeScript imports. Storage and protocol types are available from their
+matching entry points.

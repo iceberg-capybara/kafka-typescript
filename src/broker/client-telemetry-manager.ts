@@ -1,3 +1,11 @@
+import {
+  invalidRecord,
+  invalidRequest,
+  telemetryTooLarge,
+  throttlingQuotaExceeded,
+  unknownSubscriptionId,
+  unsupportedCompressionType,
+} from '../protocol/error-codes.js';
 import { randomUUID } from 'node:crypto';
 import { KafkaProtocolError } from '../errors.js';
 import { RE2JS } from 're2js';
@@ -17,12 +25,6 @@ const clientMetricsDefaultMaxBytes = 1_048_576;
 const clientMetricsCacheExpiryMs = 60_000;
 const clientMetricsMaximumInstances = 16_384;
 const clientMetricsExpirationSweepIntervalMs = 1_000;
-const invalidRequest = 42;
-const unsupportedCompressionType = 76;
-const invalidRecord = 87;
-const throttlingQuotaExceeded = 89;
-const unknownSubscriptionId = 117;
-const telemetryTooLarge = 118;
 
 export interface KafkaClientTelemetryClientContext {
   readonly clientInstanceId: string;

@@ -26,6 +26,7 @@ interface KafkaDescribeConfigsBrokerOptions {
   readonly logRetentionMs?: bigint;
   readonly logRetentionBytes?: bigint;
   readonly logRetentionCheckIntervalMs?: number;
+  readonly logAppendSyncIntervalMs?: number;
 }
 
 export interface KafkaDescribeConfigsApiContext {
@@ -64,6 +65,7 @@ export interface KafkaDescribeConfigsApiContext {
     readonly logRetentionMs: bigint;
     readonly logRetentionBytes: bigint;
     readonly logRetentionCheckIntervalMs: number;
+    readonly logAppendSyncIntervalMs: number;
     readonly options: KafkaDescribeConfigsBrokerOptions;
   };
 }
@@ -248,6 +250,11 @@ export function describeConfigsApiResponse(
             value: String(context.broker.logRetentionCheckIntervalMs), configType: 5,
             documentation: 'The interval in milliseconds between log retention checks.',
             isExplicit: context.broker.options.logRetentionCheckIntervalMs !== undefined,
+          }],
+          ['log.append.sync.interval.ms', {
+            value: String(context.broker.logAppendSyncIntervalMs), configType: 5,
+            documentation: 'The maximum delay in milliseconds for grouping concurrent appends into a durable sync.',
+            isExplicit: context.broker.options.logAppendSyncIntervalMs !== undefined,
           }],
         ]);
         const requestedNames = resource.configurationKeys ?? [...brokerConfigs.keys()];

@@ -1,5 +1,6 @@
 import { createConnection, isIP, type Socket } from 'node:net';
 import { connect as connectTls, type ConnectionOptions as TlsConnectionOptions } from 'node:tls';
+import { performance } from 'node:perf_hooks';
 import { KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { KafkaDecoder } from '../protocol/codec.js';
 import { KafkaFrameDecoder } from '../protocol/frame.js';
@@ -27,14 +28,20 @@ export interface KafkaRequestOptions {
   readonly body: Uint8Array;
   readonly requestHeaderVersion: 0 | 1 | 2;
   readonly responseHeaderVersion: ResponseHeaderVersion;
+  readonly minimumTimeoutMs?: number;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
 }
 
 interface PendingRequest {
   readonly correlationId: number;
   readonly responseHeaderVersion: ResponseHeaderVersion;
   readonly resolve: (response: KafkaResponse) => void;
-  readonly reject: (error: Error) => void;
+  readonly reject: (error: unknown) => void;
   readonly timer: ReturnType<typeof setTimeout>;
+  readonly signal: AbortSignal | undefined;
+  abortListener: (() => void) | undefined;
+  cancelled: boolean;
 }
 
 export interface KafkaResponse {
@@ -53,6 +60,9 @@ export class KafkaConnection {
   private connectTimer: ReturnType<typeof setTimeout> | undefined;
   private connectResolve: (() => void) | undefined;
   private connectReject: ((error: Error) => void) | undefined;
+  private saslReauthenticationHandler: (() => Promise<number>) | undefined;
+  private saslReauthenticationDeadlineMs = 0;
+  private saslReauthenticationTask: Promise<void> | undefined;
 
   constructor(private readonly options: KafkaConnectionOptions) {
     this.frameDecoder = new KafkaFrameDecoder(options.maxFrameBytes);
@@ -113,10 +123,46 @@ export class KafkaConnection {
     });
   }
 
+  setSaslReauthenticationHandler(handler: () => Promise<number>, sessionLifetimeMs: number): void {
+    if (typeof handler !== 'function' || !Number.isSafeInteger(sessionLifetimeMs) || sessionLifetimeMs < 0) {
+      throw new KafkaProtocolError('Kafka SASL re-authentication handler and lifetime are invalid');
+    }
+    if (sessionLifetimeMs === 0) {
+      this.saslReauthenticationHandler = undefined;
+      this.saslReauthenticationDeadlineMs = 0;
+      return;
+    }
+    this.saslReauthenticationHandler = handler;
+    this.saslReauthenticationDeadlineMs = performance.now() + sessionLifetimeMs;
+  }
+
   request(options: KafkaRequestOptions): Promise<KafkaResponse> {
+    const reauthentication = this.reauthenticateIfDue();
+    return reauthentication === undefined
+      ? this.requestRaw(options)
+      : waitForAbort(reauthentication, options.signal).then(() => this.requestRaw(options));
+  }
+
+  requestAuthentication(options: KafkaRequestOptions): Promise<KafkaResponse> {
+    return this.requestRaw(options);
+  }
+
+  private requestRaw(options: KafkaRequestOptions): Promise<KafkaResponse> {
     if (!this.connected || !this.socket) {
       return Promise.reject(new KafkaTransportError('Kafka connection is not ready'));
     }
+    const minimumTimeoutMs = options.minimumTimeoutMs ?? 0;
+    if (!Number.isSafeInteger(minimumTimeoutMs) || minimumTimeoutMs < 0 || minimumTimeoutMs > int32Max) {
+      return Promise.reject(new KafkaProtocolError('Kafka request minimum timeout must be a non-negative INT32'));
+    }
+    if (options.timeoutMs !== undefined &&
+      (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > int32Max)) {
+      return Promise.reject(new KafkaProtocolError('Kafka request timeout must be a positive INT32'));
+    }
+    if (options.signal?.aborted) {
+      return Promise.reject(options.signal.reason ?? new KafkaTransportError('Kafka request aborted'));
+    }
+    const requestTimeoutMs = options.timeoutMs ?? Math.max(this.options.requestTimeoutMs, minimumTimeoutMs);
     const correlationId = this.nextCorrelationId();
     const frame = this.encodeRequestFrame(options, correlationId);
     return new Promise((resolve, reject) => {
@@ -124,14 +170,28 @@ export class KafkaConnection {
         this.fail(new KafkaTransportError(
           `Kafka API ${options.apiKey} request timed out at ${this.address()}`,
         ));
-      }, this.options.requestTimeoutMs);
-      this.pending.set(correlationId, {
+      }, requestTimeoutMs);
+      const pending: PendingRequest = {
         correlationId,
         responseHeaderVersion: options.responseHeaderVersion,
         resolve,
         reject,
         timer,
-      });
+        signal: options.signal,
+        abortListener: undefined,
+        cancelled: false,
+      };
+      this.pending.set(correlationId, pending);
+      if (pending.signal) {
+        pending.abortListener = () => {
+          pending.cancelled = true;
+          pending.reject(pending.signal?.reason ?? new KafkaTransportError('Kafka request aborted'));
+        };
+        pending.signal.addEventListener('abort', pending.abortListener, { once: true });
+        if (pending.signal.aborted) {
+          pending.abortListener();
+        }
+      }
       try {
         this.socket!.write(frame, (error) => {
           if (error) {
@@ -145,8 +205,18 @@ export class KafkaConnection {
   }
 
   send(options: KafkaRequestOptions): Promise<void> {
+    const reauthentication = this.reauthenticateIfDue();
+    return reauthentication === undefined
+      ? this.sendRaw(options)
+      : waitForAbort(reauthentication, options.signal).then(() => this.sendRaw(options));
+  }
+
+  private sendRaw(options: KafkaRequestOptions): Promise<void> {
     if (!this.connected || !this.socket) {
       return Promise.reject(new KafkaTransportError('Kafka connection is not ready'));
+    }
+    if (options.signal?.aborted) {
+      return Promise.reject(options.signal.reason ?? new KafkaTransportError('Kafka request aborted'));
     }
     const correlationId = this.nextCorrelationId();
     const frame = this.encodeRequestFrame(options, correlationId);
@@ -168,6 +238,44 @@ export class KafkaConnection {
         reject(error);
       }
     });
+  }
+
+  private reauthenticateIfDue(): Promise<void> | undefined {
+    if (this.saslReauthenticationTask) {
+      return this.saslReauthenticationTask;
+    }
+    const handler = this.saslReauthenticationHandler;
+    if (!handler || performance.now() < this.saslReauthenticationDeadlineMs) {
+      return undefined;
+    }
+    const task = Promise.resolve().then(handler).then((sessionLifetimeMs) => {
+      if (!Number.isSafeInteger(sessionLifetimeMs) || sessionLifetimeMs < 0) {
+        throw new KafkaProtocolError('Kafka broker returned an invalid SASL session lifetime');
+      }
+      if (sessionLifetimeMs === 0) {
+        this.saslReauthenticationHandler = undefined;
+        this.saslReauthenticationDeadlineMs = 0;
+      } else {
+        this.saslReauthenticationDeadlineMs = performance.now() + sessionLifetimeMs;
+      }
+    }).catch((cause: unknown) => {
+      const error = cause instanceof Error
+        ? cause
+        : new KafkaTransportError('Kafka SASL re-authentication failed', { cause });
+      this.fail(error);
+      throw error;
+    });
+    this.saslReauthenticationTask = task;
+    void task.then(() => {
+      if (this.saslReauthenticationTask === task) {
+        this.saslReauthenticationTask = undefined;
+      }
+    }, () => {
+      if (this.saslReauthenticationTask === task) {
+        this.saslReauthenticationTask = undefined;
+      }
+    });
+    return task;
   }
 
   close(): void {
@@ -206,8 +314,10 @@ export class KafkaConnection {
           pending.responseHeaderVersion,
         );
         this.pending.delete(correlationId);
-        clearTimeout(pending.timer);
-        pending.resolve({ correlationId, body });
+        this.clearPendingRequest(pending);
+        if (!pending.cancelled) {
+          pending.resolve({ correlationId, body });
+        }
       }
     } catch (cause) {
       const error = cause instanceof Error
@@ -237,10 +347,18 @@ export class KafkaConnection {
 
   private rejectPending(error: Error): void {
     for (const request of this.pending.values()) {
-      clearTimeout(request.timer);
+      this.clearPendingRequest(request);
       request.reject(error);
     }
     this.pending.clear();
+  }
+
+  private clearPendingRequest(request: PendingRequest): void {
+    clearTimeout(request.timer);
+    if (request.abortListener) {
+      request.signal?.removeEventListener('abort', request.abortListener);
+      request.abortListener = undefined;
+    }
   }
 
   private nextCorrelationId(): number {
@@ -276,4 +394,28 @@ export class KafkaConnection {
       : this.options.host;
     return `${host}:${this.options.port}`;
   }
+}
+
+function waitForAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return operation;
+  }
+  if (signal.aborted) {
+    void operation.catch(() => undefined);
+    return Promise.reject(signal.reason ?? new KafkaTransportError('Kafka request aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      signal.removeEventListener('abort', onAbort);
+      reject(signal.reason ?? new KafkaTransportError('Kafka request aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    operation.then((value) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }, (cause: unknown) => {
+      signal.removeEventListener('abort', onAbort);
+      reject(cause);
+    });
+  });
 }

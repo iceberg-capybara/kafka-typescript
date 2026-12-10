@@ -21,6 +21,10 @@ printed by `npm pack`.
 
 Give the client one or more broker addresses to bootstrap. The client
 discovers partition leaders and group coordinators from the cluster.
+Metadata refresh uses bootstrap and known broker connections, and the client
+refreshes full metadata every 30 seconds by default. Set
+`metadataRefreshIntervalMs: 0` to disable periodic refresh; explicit
+topic-scoped refreshes retain metadata for other cached topics.
 
 ```js
 import { KafkaClient } from 'kafka-typescript/client';
@@ -72,7 +76,10 @@ By default, `send()` uses `acks: -1`, which waits for the broker's
 replication acknowledgement. Configure `idempotent: true` on `KafkaClient`
 to let the broker recognize retries of the same batch.
 The client refreshes metadata and retries eligible transient Produce errors
-within the request timeout.
+until the `deliveryTimeoutMs` deadline, which defaults to 120 seconds and can
+be set on `KafkaClient`. Each broker request remains bounded by
+`requestTimeoutMs` and the remaining delivery time. Idempotent Produce also
+reuses the same producer sequence when retrying a batch.
 
 Set `compression` on `KafkaClient` to `gzip`, `snappy`, `lz4`, or `zstd` to
 compress produced record batches. The default `none` sends uncompressed
@@ -119,6 +126,16 @@ array. Process the entire batch before calling `commit()`, which saves the
 next position for each assigned partition. A restart can replay work from
 the last committed position. Close the consumer before disconnecting its
 client to complete its group lifecycle cleanly.
+Use `consumer.records({ signal })` to iterate records one at a time. Aborting
+the signal cancels a pending broker request and stops the next poll. If a Fetch
+response has already arrived, the current records are still delivered. The
+consumer remains open, so close it when the worker stops.
+
+Set `autoCommitIntervalMs` to opt into automatic offset commits. The default is
+disabled. When the interval has elapsed, the consumer commits its current
+positions at the start of a later `poll()`. Finish processing the previous
+poll's records before polling again; with `records()`, consume the returned
+records before requesting the next item. Manual `commit()` remains available.
 When Fetch encounters a transient network, leader, epoch, or topic ID error,
 `poll()` refreshes metadata and retries that Fetch once.
 
@@ -170,7 +187,9 @@ assignment and positions are available, so it can await `consumer.commit()`.
 `onPartitionsAssigned(partitions)` runs after the new assignment is installed.
 `onPartitionsLost(partitions)` reports ownership that expired or was fenced;
 use it to clear local state without committing those offsets. The callbacks
-receive the partitions affected by each event.
+receive the partitions affected by each event. Assignment changes and their
+callbacks are delivered during `poll()`, so rebalance work runs on the same
+consumer flow as record processing.
 
 Use `shareGroupHeartbeat()` and `describeShareGroups()` for share group
 membership and inspection. For Streams group topology and task assignments,
@@ -226,7 +245,7 @@ InitProducerId v6 and a non-expiring transaction timeout.
 Create a topic with an explicit partition count and replication factor.
 
 ```js
-const result = await kafka.createTopics({
+const result = await kafka.admin.topics.createTopics({
   topics: [{ name: 'orders', numPartitions: 3, replicationFactor: 1 }],
 });
 
@@ -239,12 +258,12 @@ for (const topic of result.topics) {
 
 | Task | Methods |
 | --- | --- |
-| Inspect topics or paginate partition metadata | `fetchMetadata()`, `describeTopicPartitions()` |
-| Add partitions or delete topics | `createPartitions()`, `deleteTopics()` |
-| Inspect or update topic settings | `describeConfigs()`, `incrementalAlterConfigs()`, `alterConfigs()` |
-| Find and inspect groups | `listGroups()`, `describeGroups()`, `describeConsumerGroups()` |
-| Remove inactive groups or selected offsets | `deleteGroups()`, `deleteOffsets()` |
-| Inspect producers and transactions | `describeProducers()`, `describeTransactions()`, `listTransactions()` |
+| Inspect topics or paginate partition metadata | `fetchMetadata()`, `admin.topics.describeTopicPartitions()` |
+| Add partitions or delete topics | `admin.topics.createPartitions()`, `admin.topics.deleteTopics()` |
+| Inspect or update topic settings | `admin.configs.describeConfigs()`, `admin.configs.incrementalAlterConfigs()`, `admin.configs.alterConfigs()` |
+| Find and inspect groups | `admin.groups.listGroups()`, `admin.groups.describeGroups()`, `admin.groups.describeConsumerGroups()` |
+| Remove inactive groups or selected offsets | `admin.groups.deleteGroups()`, `admin.groups.deleteOffsets()` |
+| Inspect producers and transactions | `admin.topics.describeProducers()`, `admin.transactions.describeTransactions()`, `admin.transactions.listTransactions()` |
 
 Topic changes report a result for each requested topic. Use
 `validateOnly: true` on topic creation or partition expansion to check the

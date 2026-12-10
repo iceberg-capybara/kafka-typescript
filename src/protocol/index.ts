@@ -1,3 +1,4 @@
+export { KafkaDecoder, KafkaEncoder, type TaggedField } from './codec.js';
 export {
   KafkaFrameDecoder,
   decodeResponseBody,
@@ -1002,10 +1003,14 @@ export {
   type KafkaTransactionTopicPartitions,
 } from './transaction.js';
 export {
+  decodeSaslAuthenticateRequest,
+  decodeSaslAuthenticateResponse,
   decodeSaslAuthenticateResponseV0,
   decodeSaslAuthenticateRequestV0,
   decodeSaslHandshakeRequest,
   decodeSaslHandshakeResponse,
+  encodeSaslAuthenticateResponse,
+  encodeSaslAuthenticateRequest,
   encodeSaslAuthenticateResponseV0,
   encodeSaslAuthenticateRequestV0,
   encodeSaslHandshakeResponse,

@@ -3,8 +3,10 @@ import { createHash, createHmac, pbkdf2Sync } from 'node:crypto';
 import test from 'node:test';
 import { createKafkaSaslSession, handleSaslAuthenticate, handleSaslHandshake } from '../dist/broker/scram-authenticator.js';
 import {
+  decodeSaslAuthenticateResponse,
   decodeSaslAuthenticateResponseV0,
   decodeSaslHandshakeResponse,
+  encodeSaslAuthenticateRequest,
   encodeSaslAuthenticateRequestV0,
   encodeSaslHandshakeRequest,
 } from '../dist/protocol/sasl.js';
@@ -76,7 +78,8 @@ test('SASL sessions and handshake state report errors and allowed mechanisms', (
   assert.deepEqual(anonymous, {
     mechanisms: [], required: false, authenticated: true, principal: 'User:ANONYMOUS', failed: false,
     selectedMechanism: undefined, tokenAuthenticated: false, scramExchange: undefined, oauthBearerError: undefined,
-    clientSoftwareName: null, clientSoftwareVersion: null,
+    clientSoftwareName: null, clientSoftwareVersion: null, reauthenticating: false, sessionLifetimeMs: 0,
+    credentialSessionLifetimeMs: undefined, reauthenticationDeadlineMs: undefined,
   });
   const required = createKafkaSaslSession(['SCRAM-SHA-256']);
   assert.equal(required.required, true);
@@ -102,10 +105,10 @@ test('SASL sessions and handshake state report errors and allowed mechanisms', (
 
 test('SASL authenticate validates version, state, and request framing', () => {
   const session = createKafkaSaslSession(['SCRAM-SHA-256']);
-  assert.equal(decodeSaslAuthenticateResponseV0(handleSaslAuthenticate(
+  assert.equal(decodeSaslAuthenticateResponse(1, handleSaslAuthenticate(
     session, 1, new Uint8Array(), logManager(),
-  )).errorCode, 42);
-  assert.equal(session.failed, false);
+  )).errorCode, 34);
+  assert.equal(session.failed, true);
 
   assert.equal(auth(session, Buffer.from('n,,n=alice,r=nonce')).errorCode, 34);
   assert.equal(session.failed, true);
@@ -118,6 +121,55 @@ test('SASL authenticate validates version, state, and request framing', () => {
 
   const authenticated = createKafkaSaslSession();
   assert.equal(auth(authenticated, Buffer.from('anything')).errorCode, 34);
+});
+
+test('SaslAuthenticate reports bounded lifetimes and permits a completed re-authentication', async () => {
+  const session = sessionFor('OAUTHBEARER');
+  const clientResponse = Buffer.from('n,,\u0001auth=Bearer first.token\u0001\u0001', 'utf8');
+  const authenticate = async (maxReauthenticationMs) => decodeSaslAuthenticateResponse(2,
+    await handleSaslAuthenticate(
+      session,
+      2,
+      encodeSaslAuthenticateRequest(2, clientResponse),
+      logManager(),
+      undefined,
+      undefined,
+      '127.0.0.1',
+      async () => ({ principal: 'User:alice', sessionLifetimeMs: 250 }),
+      maxReauthenticationMs,
+    ));
+
+  const first = await authenticate(500);
+  assert.equal(first.errorCode, 0);
+  assert.equal(first.sessionLifetimeMs, 250n);
+  assert.equal(session.authenticated, true);
+
+  const handshake = decodeSaslHandshakeResponse(handleSaslHandshake(
+    session, 1, encodeSaslHandshakeRequest('OAUTHBEARER'),
+  ));
+  assert.equal(handshake.errorCode, 0);
+  assert.equal(session.authenticated, false);
+  assert.equal(session.reauthenticating, true);
+
+  const second = await authenticate(500);
+  assert.equal(second.errorCode, 0);
+  assert.equal(second.sessionLifetimeMs, 250n);
+  assert.equal(session.authenticated, true);
+  assert.equal(session.reauthenticating, false);
+
+  const capped = sessionFor('OAUTHBEARER');
+  const cappedResponse = decodeSaslAuthenticateResponse(2, await handleSaslAuthenticate(
+    capped,
+    2,
+    encodeSaslAuthenticateRequest(2, clientResponse),
+    logManager(),
+    undefined,
+    undefined,
+    '127.0.0.1',
+    async () => ({ principal: 'User:alice', sessionLifetimeMs: 250 }),
+    100,
+  ));
+  assert.equal(cappedResponse.sessionLifetimeMs, 100n);
 });
 
 test('PLAIN authenticates through the configured callback and records its principal', async () => {

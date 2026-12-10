@@ -1,3 +1,18 @@
+import {
+  concurrentTransactions,
+  coordinatorNotAvailable,
+  invalidProducerIdMapping,
+  invalidRegularExpression,
+  invalidRequest,
+  invalidTransactionState,
+  invalidTransactionTimeout,
+  notCoordinator,
+  producerFenced,
+  requestTimedOut,
+  transactionalIdAuthorizationFailed,
+  transactionalIdNotFound,
+  unsupportedVersion,
+} from '../protocol/error-codes.js';
 import { mkdir, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RE2JS } from 're2js';
@@ -21,21 +36,17 @@ const stateFilename = 'transaction-state.json';
 const transactionStateTopic = '__transaction_state';
 const transactionStateTopicPartitions = 50;
 const consumerOffsetsTopic = '__consumer_offsets';
-const invalidRequest = 42;
-const coordinatorNotAvailable = 15;
-const requestTimedOut = 7;
-const notCoordinator = 16;
-const invalidTransactionState = 48;
-const concurrentTransactions = 51;
-const invalidTransactionTimeout = 50;
-const invalidProducerIdMapping = 58;
-const producerFenced = 90;
-const unsupportedVersion = 35;
-const transactionalIdAuthorizationFailed = 53;
+
+
+
+
+
+
+
+
 const defaultMaxTransactionTimeoutMs = 900_000;
 const maxTransactionTimeoutMs = 0x7fff_ffff;
-const transactionalIdNotFound = 105;
-const invalidRegularExpression = 128;
+
 const transactionStateWriteTimeoutMs = 30_000;
 
 const transactionStateNames: Readonly<Record<KafkaTransactionStatus, string>> = {
@@ -576,8 +587,9 @@ export class KafkaTransactionManager {
     partition: number,
     recordSet: Uint8Array,
     leaderEpoch: number,
+    ensureTransactionPartition?: (producerId: bigint, producerEpoch: number) => Promise<void>,
   ): Promise<bigint> {
-    return this.enqueue(async () => {
+    const append = async (): Promise<bigint> => {
       if (this.brokerId === undefined) {
         this.assertStateTopicAvailable(transactionalId);
       } else if (transactionalId.length === 0) {
@@ -605,10 +617,19 @@ export class KafkaTransactionManager {
       if (!log) {
         throw new KafkaProduceError(3, `Kafka topic ${topic} partition ${partition} does not exist`);
       }
-      const offset = await log.appendTransactional(recordSet, producerId, producerEpoch, leaderEpoch);
+      const offset = await log.appendTransactional(
+        recordSet,
+        producerId,
+        producerEpoch,
+        leaderEpoch,
+        ensureTransactionPartition,
+      );
       this.logManager.notifyRecordsAppended();
       return offset;
-    });
+    };
+    return this.brokerId !== undefined && ensureTransactionPartition
+      ? append()
+      : this.enqueue(append);
   }
 
   appendCoordinatorGeneratedTransactionalBatch(

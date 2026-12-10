@@ -50,6 +50,44 @@ test('variable-width integers round trip across the signed wire ranges', () => {
   decoder.expectEnd();
 });
 
+test('variable-width integers match Kafka wire reference vectors', () => {
+  const intVectors = [
+    [0, [0x00]],
+    [-1, [0x01]],
+    [1, [0x02]],
+    [-64, [0x7f]],
+    [63, [0x7e]],
+    [-65, [0x81, 0x01]],
+    [64, [0x80, 0x01]],
+    [-2147483648, [0xff, 0xff, 0xff, 0xff, 0x0f]],
+    [2147483647, [0xfe, 0xff, 0xff, 0xff, 0x0f]],
+  ];
+  for (const [value, expected] of intVectors) {
+    assert.deepEqual(new KafkaEncoder().writeVarInt(value).toUint8Array(), Uint8Array.from(expected));
+    const decoder = new KafkaDecoder(Uint8Array.from(expected));
+    assert.equal(decoder.readVarInt(), value);
+    decoder.expectEnd();
+  }
+
+  const longVectors = [
+    [0n, [0x00]],
+    [-1n, [0x01]],
+    [1n, [0x02]],
+    [-64n, [0x7f]],
+    [63n, [0x7e]],
+    [-65n, [0x81, 0x01]],
+    [64n, [0x80, 0x01]],
+    [-(1n << 63n), [...Array(9).fill(0xff), 0x01]],
+    [(1n << 63n) - 1n, [0xfe, ...Array(8).fill(0xff), 0x01]],
+  ];
+  for (const [value, expected] of longVectors) {
+    assert.deepEqual(new KafkaEncoder().writeVarLong(value).toUint8Array(), Uint8Array.from(expected));
+    const decoder = new KafkaDecoder(Uint8Array.from(expected));
+    assert.equal(decoder.readVarLong(), value);
+    decoder.expectEnd();
+  }
+});
+
 test('strings, nullable fields, arrays, and tagged fields round trip', () => {
   const encoder = new KafkaEncoder()
     .writeString('München')
@@ -97,6 +135,32 @@ test('strings, nullable fields, arrays, and tagged fields round trip', () => {
   );
   assert.equal(decoder.readArray((input) => input.readInt32(), true), null);
   assert.equal(decoder.readCompactArray((input) => input.readCompactString(), true), null);
+  assert.deepEqual([...decoder.readTaggedFields()], [
+    [1, Uint8Array.of(1, 2)],
+    [3, Uint8Array.of(3)],
+  ]);
+  decoder.expectEnd();
+});
+
+test('compact strings and tagged fields match Kafka wire reference bytes', () => {
+  const expected = Uint8Array.from([
+    0x06, 0x6b, 0x61, 0x66, 0x6b, 0x61,
+    0x00,
+    0x02, 0x01, 0x02, 0x01, 0x02, 0x03, 0x01, 0x03,
+  ]);
+  const encoded = new KafkaEncoder()
+    .writeCompactString('kafka')
+    .writeCompactNullableString(null)
+    .writeTaggedFields(new Map([
+      [3, Uint8Array.of(3)],
+      [1, Uint8Array.of(1, 2)],
+    ]))
+    .toUint8Array();
+  assert.deepEqual(encoded, expected);
+
+  const decoder = new KafkaDecoder(expected);
+  assert.equal(decoder.readCompactString(), 'kafka');
+  assert.equal(decoder.readCompactNullableString(), null);
   assert.deepEqual([...decoder.readTaggedFields()], [
     [1, Uint8Array.of(1, 2)],
     [3, Uint8Array.of(3)],

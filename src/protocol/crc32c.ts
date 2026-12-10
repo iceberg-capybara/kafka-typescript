@@ -21,8 +21,8 @@ function createTables(): Uint32Array[] {
   return values;
 }
 
-export function crc32c(bytes: Uint8Array): number {
-  let crc = 0xffff_ffff;
+export function crc32c(bytes: Uint8Array, previousChecksum = 0): number {
+  let crc = (previousChecksum ^ 0xffff_ffff) >>> 0;
   let offset = 0;
   const [table0, table1, table2, table3, table4, table5, table6, table7] = tables;
   while (offset + 8 <= bytes.length) {

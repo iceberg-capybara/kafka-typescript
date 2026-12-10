@@ -28,9 +28,15 @@ jobs:
 
   kafka4-compat:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka-version: [4.0.2, 4.4.0]
+    env:
+      KAFKA_JAVA_CLIENT_IMAGE: apache/kafka:${{ matrix.kafka-version }}
     services:
       kafka:
-        image: apache/kafka:4.0.2
+        image: apache/kafka:${{ matrix.kafka-version }}
         ports:
           - 9092:9092
     steps:
@@ -42,3 +48,6 @@ jobs:
       - run: npm ci
       - run: npm run test:kafka4
       - run: npm run test:multi-broker
+        if: matrix.kafka-version == '4.4.0'
+      - run: npm run test:chaos
+        if: matrix.kafka-version == '4.4.0'

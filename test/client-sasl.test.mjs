@@ -5,7 +5,9 @@ import { authenticateKafkaConnection } from '../dist/client/sasl.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../dist/errors.js';
 import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
 import {
+  decodeSaslAuthenticateRequest,
   decodeSaslAuthenticateRequestV0,
+  encodeSaslAuthenticateResponse,
   encodeSaslAuthenticateResponseV0,
   encodeSaslHandshakeResponse,
 } from '../dist/protocol/sasl.js';
@@ -14,6 +16,10 @@ const apiVersions = [
   { apiKey: 17, minVersion: 0, maxVersion: 1 },
   { apiKey: 36, minVersion: 0, maxVersion: 0 },
 ];
+const apiVersionsV2 = [
+  { apiKey: 17, minVersion: 0, maxVersion: 1 },
+  { apiKey: 36, minVersion: 0, maxVersion: 2 },
+];
 
 function makeConnection({
   mechanisms = ['PLAIN', 'SCRAM-SHA-256', 'SCRAM-SHA-512', 'OAUTHBEARER'],
@@ -21,24 +27,37 @@ function makeConnection({
   authenticate,
   authenticationError = 0,
   authenticationMessage = null,
+  sessionLifetimeMs = 0n,
 } = {}) {
   const requests = [];
+  let reauthenticationHandler;
+  let reauthenticationLifetimeMs;
   return {
     requests,
+    get reauthenticationLifetimeMs() { return reauthenticationLifetimeMs; },
+    async reauthenticate() {
+      assert.ok(reauthenticationHandler);
+      return reauthenticationHandler();
+    },
     connection: {
+      setSaslReauthenticationHandler(handler, lifetimeMs) {
+        reauthenticationHandler = handler;
+        reauthenticationLifetimeMs = lifetimeMs;
+      },
       async request(request) {
         requests.push(request);
         if (request.apiKey === 17) {
           return { body: encodeSaslHandshakeResponse(request.apiVersion, { errorCode: handshakeError, mechanisms }) };
         }
         assert.equal(request.apiKey, 36);
-        const authBytes = decodeSaslAuthenticateRequestV0(request.body);
+        const authBytes = decodeSaslAuthenticateRequest(request.apiVersion, request.body);
         const responseBytes = authenticate ? await authenticate(authBytes, requests.length - 1) : new Uint8Array();
         return {
-          body: encodeSaslAuthenticateResponseV0({
+          body: encodeSaslAuthenticateResponse(request.apiVersion, {
             errorCode: authenticationError,
             errorMessage: authenticationMessage,
             authBytes: responseBytes,
+            sessionLifetimeMs,
           }),
         };
       },
@@ -143,6 +162,37 @@ test('OAUTHBEARER sends the RFC client response and authenticates successfully',
   assert.equal(payload.toString('utf8'),
     'n,a=User:a=2Cb=3Dc,\u0001auth=Bearer eyJhbGciOi.test-token\u0001scope=topic.read\u0001\u0001');
   assert.deepEqual(fake.requests.map(({ apiKey }) => apiKey), [17, 36]);
+});
+
+test('OAUTHBEARER refreshes its token during SaslAuthenticate v2 re-authentication', async () => {
+  const tokens = [];
+  const fake = makeConnection({
+    sessionLifetimeMs: 1_000n,
+    authenticate(bytes) {
+      tokens.push(Buffer.from(bytes).toString('utf8'));
+      return Buffer.alloc(0);
+    },
+  });
+  let tokenNumber = 0;
+  await authenticateKafkaConnection(fake.connection, apiVersionsV2, {
+    mechanism: 'oauthbearer',
+    tokenProvider: () => `fresh-token-${++tokenNumber}`,
+  });
+
+  assert.equal(fake.reauthenticationLifetimeMs, 1_000);
+  await fake.reauthenticate();
+  assert.equal(tokens.length, 2);
+  assert.match(tokens[0], /Bearer fresh-token-1/u);
+  assert.match(tokens[1], /Bearer fresh-token-2/u);
+  assert.deepEqual(fake.requests.map(({ apiKey }) => apiKey), [17, 36, 17, 36]);
+  assert.deepEqual(fake.requests.filter(({ apiKey }) => apiKey === 36).map((request) => ({
+    apiVersion: request.apiVersion,
+    requestHeaderVersion: request.requestHeaderVersion,
+    responseHeaderVersion: request.responseHeaderVersion,
+  })), [
+    { apiVersion: 2, requestHeaderVersion: 2, responseHeaderVersion: 1 },
+    { apiVersion: 2, requestHeaderVersion: 2, responseHeaderVersion: 1 },
+  ]);
 });
 
 test('OAUTHBEARER completes the failure challenge exchange', async () => {

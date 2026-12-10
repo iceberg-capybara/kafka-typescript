@@ -7,14 +7,15 @@ import {
 } from 'node:crypto';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import {
-  decodeSaslAuthenticateResponseV0,
+  decodeSaslAuthenticateResponse,
   decodeSaslHandshakeResponse,
-  encodeSaslAuthenticateRequestV0,
+  encodeSaslAuthenticateRequest,
   encodeSaslHandshakeRequest,
   saslAuthenticateApiKey,
   saslHandshakeApiKey,
 } from '../protocol/sasl.js';
 import { negotiateApiVersion, type KafkaApiVersion } from '../protocol/api-versions.js';
+import { requestHeaderVersionForApi, responseHeaderVersionForApi } from '../protocol/frame.js';
 import type { KafkaConnection } from '../network/kafka-connection.js';
 
 export type KafkaSASLOptions =
@@ -25,7 +26,8 @@ export type KafkaSASLOptions =
   }
   | {
     readonly mechanism: 'oauthbearer';
-    readonly token: string;
+    readonly token?: string;
+    readonly tokenProvider?: () => string | Promise<string>;
     readonly authorizationId?: string;
     readonly extensions?: Readonly<Record<string, string>>;
   }
@@ -62,6 +64,24 @@ export async function authenticateKafkaConnection(
   if (!options) {
     return;
   }
+  const sessionLifetimeMs = await authenticateSaslSession(connection, apiVersions, options);
+  if (sessionLifetimeMs > 0 && typeof connection.setSaslReauthenticationHandler === 'function') {
+    connection.setSaslReauthenticationHandler(async () => {
+      try {
+        return await authenticateSaslSession(connection, apiVersions, options);
+      } catch (cause) {
+        connection.close();
+        throw cause;
+      }
+    }, sessionLifetimeMs);
+  }
+}
+
+async function authenticateSaslSession(
+  connection: KafkaConnection,
+  apiVersions: readonly KafkaApiVersion[],
+  options: KafkaSASLOptions,
+): Promise<number> {
   if (options.mechanism === 'oauthbearer') {
     validateOAuthBearerOptions(options);
   } else {
@@ -80,13 +100,16 @@ export async function authenticateKafkaConnection(
     minimum: 1,
     maximum: 1,
   });
-  const handshakeResponse = await connection.request({
+  const handshakeRequest = {
     apiKey: saslHandshakeApiKey,
     apiVersion: handshakeVersion,
     body: encodeSaslHandshakeRequest(mechanism),
     requestHeaderVersion: 1,
     responseHeaderVersion: 0,
-  });
+  } as const;
+  const handshakeResponse = connection.requestAuthentication
+    ? await connection.requestAuthentication(handshakeRequest)
+    : await connection.request(handshakeRequest);
   const handshake = decodeSaslHandshakeResponse(handshakeResponse.body);
   if (handshake.errorCode !== 0) {
     throw new KafkaBrokerError(
@@ -100,7 +123,7 @@ export async function authenticateKafkaConnection(
 
   const authenticateVersion = negotiateApiVersion(apiVersions, saslAuthenticateApiKey, {
     minimum: 0,
-    maximum: 0,
+    maximum: 2,
   });
   if (options.mechanism === 'plain') {
     const authBytes = Buffer.concat([
@@ -110,22 +133,23 @@ export async function authenticateKafkaConnection(
       Buffer.from(options.password, 'utf8'),
     ]);
     try {
-      await authenticate(connection, authenticateVersion, authBytes);
+      const response = await authenticate(connection, authenticateVersion, authBytes);
+      return numberSessionLifetime(response.sessionLifetimeMs);
     } finally {
       authBytes.fill(0);
     }
-    return;
   }
   if (options.mechanism === 'oauthbearer') {
-    const authBytes = encodeOAuthBearerClientResponse(options);
-    let challenge: Uint8Array;
+    const token = await getOAuthBearerToken(options);
+    const authBytes = encodeOAuthBearerClientResponse(options, token);
+    let response: Awaited<ReturnType<typeof authenticate>>;
     try {
-      challenge = await authenticate(connection, authenticateVersion, authBytes);
+      response = await authenticate(connection, authenticateVersion, authBytes);
     } finally {
       authBytes.fill(0);
     }
-    if (challenge.byteLength === 0) {
-      return;
+    if (response.authBytes.byteLength === 0) {
+      return numberSessionLifetime(response.sessionLifetimeMs);
     }
     await authenticate(connection, authenticateVersion, Uint8Array.of(1));
     throw new KafkaProtocolError('Kafka OAUTHBEARER authentication returned an unexpected final response');
@@ -133,12 +157,12 @@ export async function authenticateKafkaConnection(
 
   const scram = scramMechanism(options.mechanism);
   const exchange = createScramClientFirst(options.username, options.tokenAuth ?? false);
-  const serverFirstBytes = await authenticate(
+  const serverFirstResponse = await authenticate(
     connection,
     authenticateVersion,
     textEncoder.encode(`n,,${exchange.clientFirstBare}`),
   );
-  const serverFirst = decodeScramMessage(serverFirstBytes, 'server-first');
+  const serverFirst = decodeScramMessage(serverFirstResponse.authBytes, 'server-first');
   const serverFirstAttributes = parseScramAttributes(serverFirst);
   const serverNonce = requiredScramAttribute(serverFirstAttributes, 'r', 'server-first');
   if (!serverNonce.startsWith(exchange.clientNonce) || serverNonce.length <= exchange.clientNonce.length) {
@@ -154,9 +178,9 @@ export async function authenticateKafkaConnection(
   const clientFinalWithoutProof = `c=biws,r=${serverNonce}`;
   const authMessage = `${exchange.clientFirstBare},${serverFirst},${clientFinalWithoutProof}`;
   const proof = await createScramProof(options.password, salt, iterations, scram, authMessage);
-  let serverFinalBytes: Uint8Array;
+  let serverFinalResponse: Awaited<ReturnType<typeof authenticate>>;
   try {
-    serverFinalBytes = await authenticate(
+    serverFinalResponse = await authenticate(
       connection,
       authenticateVersion,
       textEncoder.encode(`${clientFinalWithoutProof},p=${proof.clientProof.toString('base64')}`),
@@ -167,7 +191,7 @@ export async function authenticateKafkaConnection(
 
   let signatureMatches: boolean;
   try {
-    const serverFinal = decodeScramMessage(serverFinalBytes, 'server-final');
+    const serverFinal = decodeScramMessage(serverFinalResponse.authBytes, 'server-final');
     const serverFinalAttributes = parseScramAttributes(serverFinal);
     const serverError = serverFinalAttributes.get('e');
     if (serverError) {
@@ -184,21 +208,25 @@ export async function authenticateKafkaConnection(
   if (!signatureMatches) {
     throw new KafkaProtocolError('Kafka SCRAM server signature did not match');
   }
+  return numberSessionLifetime(serverFinalResponse.sessionLifetimeMs);
 }
 
 async function authenticate(
   connection: KafkaConnection,
   apiVersion: number,
   authBytes: Uint8Array,
-): Promise<Uint8Array> {
-  const response = await connection.request({
+): Promise<{ readonly authBytes: Uint8Array; readonly sessionLifetimeMs: bigint | undefined }> {
+  const request = {
     apiKey: saslAuthenticateApiKey,
     apiVersion,
-    body: encodeSaslAuthenticateRequestV0(authBytes),
-    requestHeaderVersion: 1,
-    responseHeaderVersion: 0,
-  });
-  const decoded = decodeSaslAuthenticateResponseV0(response.body);
+    body: encodeSaslAuthenticateRequest(apiVersion, authBytes),
+    requestHeaderVersion: requestHeaderVersionForApi(saslAuthenticateApiKey, apiVersion),
+    responseHeaderVersion: responseHeaderVersionForApi(saslAuthenticateApiKey, apiVersion),
+  } as const;
+  const response = connection.requestAuthentication
+    ? await connection.requestAuthentication(request)
+    : await connection.request(request);
+  const decoded = decodeSaslAuthenticateResponse(apiVersion, response.body);
   if (decoded.errorCode !== 0) {
     const details = decoded.errorMessage ? `: ${decoded.errorMessage}` : '';
     throw new KafkaBrokerError(
@@ -206,7 +234,15 @@ async function authenticate(
       `Kafka SASL authentication failed with error code ${decoded.errorCode}${details}`,
     );
   }
-  return decoded.authBytes;
+  return { authBytes: decoded.authBytes, sessionLifetimeMs: decoded.sessionLifetimeMs };
+}
+
+function numberSessionLifetime(sessionLifetimeMs: bigint | undefined): number {
+  if (sessionLifetimeMs === undefined) {
+    return 0;
+  }
+  const maximum = BigInt(Number.MAX_SAFE_INTEGER);
+  return Number(sessionLifetimeMs > maximum ? maximum : sessionLifetimeMs);
 }
 
 function mechanismName(options: KafkaSASLOptions): string {
@@ -220,7 +256,13 @@ function mechanismName(options: KafkaSASLOptions): string {
 }
 
 function validateOAuthBearerOptions(options: Extract<KafkaSASLOptions, { mechanism: 'oauthbearer' }>): void {
-  if (typeof options.token !== 'string' || !/^[A-Za-z0-9._~+/-]+=*$/u.test(options.token)) {
+  if (options.tokenProvider !== undefined && typeof options.tokenProvider !== 'function') {
+    throw new KafkaProtocolError('Kafka OAUTHBEARER tokenProvider must be a function');
+  }
+  if (options.tokenProvider === undefined && !isOAuthBearerToken(options.token)) {
+    throw new KafkaProtocolError('Kafka OAUTHBEARER token must use the bearer token character set');
+  }
+  if (options.token !== undefined && !isOAuthBearerToken(options.token)) {
     throw new KafkaProtocolError('Kafka OAUTHBEARER token must use the bearer token character set');
   }
   if (options.authorizationId !== undefined && !isOAuthSaslName(options.authorizationId)) {
@@ -238,6 +280,27 @@ function validateOAuthBearerOptions(options: Extract<KafkaSASLOptions, { mechani
   }
 }
 
+function isOAuthBearerToken(token: unknown): token is string {
+  return typeof token === 'string' && token.length > 0 && /^[A-Za-z0-9._~+/-]+=*$/u.test(token);
+}
+
+async function getOAuthBearerToken(
+  options: Extract<KafkaSASLOptions, { mechanism: 'oauthbearer' }>,
+): Promise<string> {
+  let token: unknown;
+  try {
+    token = options.tokenProvider === undefined
+      ? options.token
+      : await options.tokenProvider();
+  } catch (cause) {
+    throw new KafkaProtocolError('Kafka OAUTHBEARER token provider failed', { cause });
+  }
+  if (!isOAuthBearerToken(token)) {
+    throw new KafkaProtocolError('Kafka OAUTHBEARER token must use the bearer token character set');
+  }
+  return token;
+}
+
 function isOAuthSaslName(value: string): boolean {
   return [...value].every((character) => {
     const code = character.charCodeAt(0);
@@ -247,6 +310,7 @@ function isOAuthSaslName(value: string): boolean {
 
 function encodeOAuthBearerClientResponse(
   options: Extract<KafkaSASLOptions, { mechanism: 'oauthbearer' }>,
+  token: string,
 ): Uint8Array {
   const authorizationId = options.authorizationId
     ? `a=${options.authorizationId.replace(/=/gu, '=3D').replace(/,/gu, '=2C')}`
@@ -255,7 +319,7 @@ function encodeOAuthBearerClientResponse(
     .map(([name, value]) => `${name}=${value}`)
     .join('\u0001');
   return textEncoder.encode(
-    `n,${authorizationId},\u0001auth=Bearer ${options.token}` +
+    `n,${authorizationId},\u0001auth=Bearer ${token}` +
       `${extensions.length === 0 ? '' : `\u0001${extensions}`}\u0001\u0001`,
   );
 }

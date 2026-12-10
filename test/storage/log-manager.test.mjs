@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
 import { KafkaLogManager } from '../../dist/storage/log-manager.js';
+import { KafkaPartitionLog } from '../../dist/storage/partition-log.js';
 import { formatKafkaStorage, loadKafkaStorageDirectoryIdentity } from '../../dist/storage/storage-format.js';
 
 const clusterId = 'AQEBAQEBAQEBAQEBAQEBAQ';
@@ -43,6 +44,58 @@ test('log manager accounts for metadata-log bytes and rejects gaps in the offset
   ], 1_000_000);
   await assert.rejects(manager.metadataLogBytesBetween({ fetch: async () => ({ records: twoRecordBatch }) }, 0n, 1n),
     /invalid offset sequence/u);
+});
+
+test('log manager keeps healthy partitions available when one recovered log is damaged', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-partition-isolation-'));
+  const logDirectory = join(root, 'store');
+  await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+  const options = {
+    logDirectory,
+    nodeId: 1,
+    maxBatchBytes: 1_000_000,
+    defaultPartitions: 1,
+    logSegmentBytes: 1,
+    logRetentionCheckIntervalMs: 60_000,
+  };
+  let manager = await KafkaLogManager.open(options);
+  t.after(async () => {
+    await manager.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const topic = 'isolated-orders';
+  await manager.createTopicIfAbsent(topic, 2, 100);
+  const damagedPartition = manager.getTopic(topic)?.[0];
+  assert.ok(damagedPartition);
+  assert.ok(manager.getTopic(topic)?.[1]);
+  await damagedPartition.append(encodeRecordBatch([{ key: 'first', value: 'one', timestamp: 1 }], 1_000_000));
+  await damagedPartition.append(encodeRecordBatch([{ key: 'second', value: 'two', timestamp: 2 }], 1_000_000));
+  assert.equal(damagedPartition.segments.length, 2);
+  const damagedPath = damagedPartition.segments[0]?.path;
+  assert.ok(damagedPath);
+  await manager.close();
+
+  const damagedBytes = await readFile(damagedPath);
+  damagedBytes[damagedBytes.byteLength - 1] ^= 0xff;
+  await writeFile(damagedPath, damagedBytes);
+
+  const logEvents = [];
+  manager = await KafkaLogManager.open({
+    ...options,
+    onLog(event) { logEvents.push(event); },
+  });
+  const recoveredPartitions = manager.getTopic(topic);
+  assert.equal(recoveredPartitions?.length, 2);
+  assert.equal(recoveredPartitions?.[0], undefined);
+  assert.ok(recoveredPartitions?.[1]);
+  assert.equal(logEvents.length, 1);
+  assert.match(logEvents[0].message, /isolated-orders-0/u);
+  assert.match(logEvents[0].cause.message, /failed CRC-32C validation/u);
+
+  const healthyTopic = await manager.createTopicIfAbsent('healthy-orders', 1, 100);
+  assert.equal(healthyTopic.committed, true);
+  assert.equal(logEvents.length, 1);
 });
 
 async function waitForDirectoryMove(manager, topic, path) {
@@ -549,6 +602,8 @@ test('log manager validates directory, broker, retention, and snapshot configura
     [{ logRetentionMs: -2n }, /segment and retention settings are invalid/u],
     [{ logRetentionBytes: -2n }, /segment and retention settings are invalid/u],
     [{ logRetentionCheckIntervalMs: 0 }, /segment and retention settings are invalid/u],
+    [{ logAppendSyncIntervalMs: -1 }, /segment and retention settings are invalid/u],
+    [{ logAppendSyncIntervalMs: 1001 }, /segment and retention settings are invalid/u],
     [{ metadataSnapshotMaxRecordBytesBetweenSnapshots: 0n }, /segment and retention settings are invalid/u],
     [{ metadataSnapshotMaxIntervalMs: 0n }, /segment and retention settings are invalid/u],
   ];
@@ -2145,6 +2200,51 @@ test('log manager reconciles local partition logs with recovered metadata', asyn
   await manager.openLocalTopicPartitions();
   assert.equal(manager.getTopic(topic)?.[0], committedFirstLog);
   manager.topicIds.set(topic, topicId);
+});
+
+test('log manager recovers partition logs with bounded concurrency', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-parallel-recovery-'));
+  let manager = await openManager(root);
+  const topic = 'parallel-recovery';
+  await manager.createTopicIfAbsent(topic, 8, 100);
+  await manager.close();
+  t.after(async () => {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const originalOpen = KafkaPartitionLog.open;
+  let activeOpens = 0;
+  let maximumConcurrentOpens = 0;
+  KafkaPartitionLog.open = async (...args) => {
+    const [options] = args;
+    if (options.topic === topic) {
+      activeOpens += 1;
+      maximumConcurrentOpens = Math.max(maximumConcurrentOpens, activeOpens);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      try {
+        return await originalOpen(...args);
+      } finally {
+        activeOpens -= 1;
+      }
+    }
+    return originalOpen(...args);
+  };
+  try {
+    manager = await KafkaLogManager.open({
+      logDirectory: join(root, 'store'),
+      nodeId: 1,
+      maxBatchBytes: 1_000_000,
+      defaultPartitions: 1,
+      logRetentionCheckIntervalMs: 60_000,
+    });
+  } finally {
+    KafkaPartitionLog.open = originalOpen;
+  }
+
+  assert.ok(maximumConcurrentOpens > 1);
+  assert.ok(maximumConcurrentOpens <= 4);
+  assert.equal(manager.getTopic(topic)?.filter(Boolean).length, 8);
 });
 
 test('log manager preserves eligible leader replicas when a broker unregisters', async (t) => {

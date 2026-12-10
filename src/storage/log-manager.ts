@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { access, mkdir, open, readFile, readdir, realpath, rename, rm, unlink, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { debuglog } from 'node:util';
 import { KafkaBrokerError, KafkaMetadataCommitTimeoutError, KafkaProtocolError } from '../errors.js';
-import type { KafkaLogEvent, KafkaLogHandler } from '../observability.js';
+import { emitKafkaLog, type KafkaLogHandler } from '../observability.js';
+import { invalidRequest, kafkaStorageError, replicaNotAvailable, staleBrokerEpoch, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
 import {
   kafka44ApiVersionsFeatureState,
@@ -34,6 +34,7 @@ import {
 } from '../protocol/metadata-record.js';
 import { encodeRecordBatch } from '../protocol/produce.js';
 import { encodeKafkaLeaderChangeControlRecord } from '../raft/control-record.js';
+import { KafkaAppendSyncCoordinator } from './append-sync-coordinator.js';
 import {
   decodeKafkaVotersRecord,
   encodeKafkaControlRecordKey,
@@ -58,8 +59,6 @@ import {
   type KafkaStorageDirectoryIdentity,
   type KafkaStorageIdentity,
 } from './storage-format.js';
-
-const logObserverDebug = debuglog('kafka:storage-log');
 
 interface PersistedTopic {
   readonly name: string;
@@ -137,26 +136,13 @@ export interface KafkaLogManagerOptions {
   readonly logRetentionBytes?: bigint;
   readonly minInSyncReplicas?: number;
   readonly logRetentionCheckIntervalMs?: number;
+  readonly logAppendSyncIntervalMs?: number;
   readonly metadataSnapshotMaxRecordBytesBetweenSnapshots?: bigint;
   readonly metadataSnapshotMaxIntervalMs?: bigint;
   readonly defaultPartitions: number;
   readonly brokerIds?: readonly number[];
   readonly defaultReplicationFactor?: number;
   readonly onLog?: KafkaLogHandler;
-}
-
-function emitKafkaLog(options: KafkaLogManagerOptions, event: KafkaLogEvent): void {
-  if (!options.onLog) {
-    console.warn(event.message, event.cause);
-    return;
-  }
-  try {
-    void Promise.resolve(options.onLog(event)).catch((cause: unknown) => {
-      logObserverDebug('log observer failed: %O', cause);
-    });
-  } catch (cause) {
-    logObserverDebug('log observer failed: %O', cause);
-  }
 }
 
 export interface KafkaMetadataSnapshotChunk {
@@ -280,14 +266,10 @@ const defaultMaxCompactionLagMs = 0x7fff_ffff_ffff_ffffn;
 const defaultRetentionCheckIntervalMs = 300_000;
 const defaultMetadataSnapshotMaxRecordBytesBetweenSnapshots = 20n * 1024n * 1024n;
 const defaultMetadataSnapshotMaxIntervalMs = 3_600_000n;
+const maxConcurrentPartitionLogRecoveries = 4;
 const unassignedDirectoryId = 'AAAAAAAAAAAAAAAAAAAAAA';
 const directoryMoveStateFilename = 'log-directory-state.json';
 const directoryMoveCheckIntervalMs = 200;
-const unknownTopicOrPartitionErrorCode = 3;
-const replicaNotAvailableErrorCode = 9;
-const invalidRequestErrorCode = 42;
-const kafkaStorageErrorCode = 56;
-const staleBrokerEpochErrorCode = 77;
 const producerIdBlockSize = 1_000;
 const maxProducerId = 0x7fff_ffff_ffff_ffffn;
 const internalTopicsWithoutDeleteRetention = new Set([
@@ -320,12 +302,14 @@ function compactCommittedHistory<T extends { readonly endOffset: bigint }>(
 }
 
 export class KafkaLogManager {
+  private readonly appendSyncCoordinator: KafkaAppendSyncCoordinator;
   private readonly topics = new Map<string, readonly (KafkaPartitionLog | undefined)[]>();
   private readonly topicLogIds = new Map<string, string>();
   private readonly topicIds = new Map<string, string>();
   private readonly topicNamesById = new Map<string, string>();
   private readonly partitionCounts = new Map<string, number>();
   private readonly partitionMetadata = new Map<string, Map<number, KafkaPartitionRecord>>();
+  private readonly unavailablePartitionPaths = new Map<string, string>();
   private readonly topicMetadataEndOffsets = new Map<string, bigint>();
   private readonly topicConfigs = new Map<string, Map<string, string>>();
   private readonly topicMetadataHistory = new Map<string, KafkaTopicMetadataHistoryEntry[]>();
@@ -374,6 +358,7 @@ export class KafkaLogManager {
   private closed = false;
   private retentionTimer: NodeJS.Timeout | undefined;
   private retentionTask: Promise<void> | undefined;
+  private retentionWarningAt = 0;
   private metadataSnapshotValue: {
     readonly endOffset: bigint;
     readonly epoch: number;
@@ -391,6 +376,7 @@ export class KafkaLogManager {
     private readonly storageDirectories: readonly KafkaStorageDirectoryIdentity[],
   ) {
     this.controllerVotersValue = identity.controllerVoters;
+    this.appendSyncCoordinator = new KafkaAppendSyncCoordinator(options.logAppendSyncIntervalMs ?? 1);
   }
 
   static async open(options: KafkaLogManagerOptions): Promise<KafkaLogManager> {
@@ -466,6 +452,9 @@ export class KafkaLogManager {
           options.minInSyncReplicas > 0x7fff_ffff)) ||
       !Number.isSafeInteger(retentionCheckIntervalMs) || retentionCheckIntervalMs < 1 ||
       retentionCheckIntervalMs > 0x7fff_ffff ||
+      (options.logAppendSyncIntervalMs !== undefined &&
+        (!Number.isSafeInteger(options.logAppendSyncIntervalMs) || options.logAppendSyncIntervalMs < 0 ||
+          options.logAppendSyncIntervalMs > 1000)) ||
       (options.metadataSnapshotMaxRecordBytesBetweenSnapshots !== undefined &&
         (options.metadataSnapshotMaxRecordBytesBetweenSnapshots < 1n ||
           options.metadataSnapshotMaxRecordBytesBetweenSnapshots > 0x7fff_ffff_ffff_ffffn)) ||
@@ -1138,43 +1127,43 @@ export class KafkaLogManager {
     logDirectory: string,
   ): Promise<number> {
     if (this.closed) {
-      return kafkaStorageErrorCode;
+      return kafkaStorageError;
     }
     try {
       validateTopicName(topic);
     } catch {
-      return invalidRequestErrorCode;
+      return invalidRequest;
     }
     if (!Number.isSafeInteger(partition) || partition < 0 || partition > 0x7fff_ffff ||
       typeof logDirectory !== 'string' || !isAbsolute(logDirectory)) {
-      return invalidRequestErrorCode;
+      return invalidRequest;
     }
     let destinationPath: string;
     try {
       destinationPath = await realpath(logDirectory);
     } catch {
-      return kafkaStorageErrorCode;
+      return kafkaStorageError;
     }
     if (this.closed) {
-      return kafkaStorageErrorCode;
+      return kafkaStorageError;
     }
     const destination = this.storageDirectories.find((directory) => directory.path === destinationPath);
     if (!destination) {
-      return kafkaStorageErrorCode;
+      return kafkaStorageError;
     }
     const record = this.partitionMetadata.get(topic)?.get(partition);
     if (!record || !this.isTopicMetadataCommitted(topic)) {
-      return unknownTopicOrPartitionErrorCode;
+      return unknownTopicOrPartition;
     }
     const replicaIndex = record.replicas.indexOf(this.identity.nodeId);
     const currentLog = this.topics.get(topic)?.[partition];
     if (replicaIndex < 0) {
-      return replicaNotAvailableErrorCode;
+      return replicaNotAvailable;
     }
     const key = partitionDirectoryStateKey(record.topicId, partition);
     if (!currentLog) {
       if (this.closed) {
-        return kafkaStorageErrorCode;
+        return kafkaStorageError;
       }
       const previousAssignment = this.localDirectoryAssignments.get(key);
       this.localDirectoryAssignments.set(key, {
@@ -1193,9 +1182,9 @@ export class KafkaLogManager {
         } else {
           this.localDirectoryAssignments.delete(key);
         }
-        return kafkaStorageErrorCode;
+        return kafkaStorageError;
       }
-      return replicaNotAvailableErrorCode;
+      return replicaNotAvailable;
     }
     const pendingMove = this.pendingDirectoryMoves.get(key);
     if (pendingMove?.destinationDirectoryId === destination.directoryId) {
@@ -1205,20 +1194,20 @@ export class KafkaLogManager {
       try {
         await this.cancelDirectoryMove(key, pendingMove);
       } catch {
-        return kafkaStorageErrorCode;
+        return kafkaStorageError;
       }
     }
     const currentAssignment = this.localDirectoryAssignments.get(key);
     const sourceDirectoryId = currentAssignment?.directoryId ??
       this.configuredDirectoryForPartition(record, partition);
     if (!sourceDirectoryId) {
-      return replicaNotAvailableErrorCode;
+      return replicaNotAvailable;
     }
     if (sourceDirectoryId === destination.directoryId) {
       return 0;
     }
     if (this.closed) {
-      return kafkaStorageErrorCode;
+      return kafkaStorageError;
     }
     const move: KafkaPendingDirectoryMove = {
       topicId: record.topicId,
@@ -1232,7 +1221,7 @@ export class KafkaLogManager {
     try {
       await removeLogFiles(futurePath);
     } catch {
-      return kafkaStorageErrorCode;
+      return kafkaStorageError;
     }
     this.pendingDirectoryMoves.set(key, move);
     try {
@@ -1247,7 +1236,7 @@ export class KafkaLogManager {
       this.futureLogs.delete(key);
       await this.persistDirectoryState().catch(() => undefined);
       await removeLogFiles(futurePath).catch(() => undefined);
-      return kafkaStorageErrorCode;
+      return kafkaStorageError;
     }
   }
 
@@ -1701,7 +1690,7 @@ export class KafkaLogManager {
       const registration = this.getBrokerRegistration(brokerId);
       if (!registration || registration.brokerEpoch !== brokerEpoch) {
         throw new KafkaBrokerError(
-          staleBrokerEpochErrorCode,
+          staleBrokerEpoch,
           `Kafka producer ID range request used a stale epoch for broker ${brokerId}`,
         );
       }
@@ -1721,7 +1710,7 @@ export class KafkaLogManager {
         const appliedRegistration = this.getAppliedBrokerRegistration(brokerId);
         if (!appliedRegistration || appliedRegistration.brokerEpoch !== brokerEpoch) {
           throw new KafkaBrokerError(
-            staleBrokerEpochErrorCode,
+            staleBrokerEpoch,
             `Kafka producer ID range request used a stale epoch for broker ${brokerId}`,
           );
         }
@@ -2529,10 +2518,12 @@ export class KafkaLogManager {
       logs.push(this.metadataLog);
     }
     await Promise.all(logs.map((log) => log.close()));
+    await this.appendSyncCoordinator.close();
     this.topics.clear();
     this.topicLogIds.clear();
     this.topicMetadataEndOffsets.clear();
     this.topicConfigs.clear();
+    this.unavailablePartitionPaths.clear();
     this.topicMetadataHistory.clear();
     this.clientMetricsConfigHistory.clear();
     this.partitionMetadataHistory.clear();
@@ -2556,7 +2547,8 @@ export class KafkaLogManager {
       }),
       ...(this.options.logSegmentBytes === undefined ? {} : { logSegmentBytes: this.options.logSegmentBytes }),
       logSegmentMs: this.options.logSegmentMs ?? defaultLogSegmentMs,
-    });
+      appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
+    }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
     this.metadataLog = metadataLog;
     await this.replayMetadataLog(metadataLog);
 
@@ -3108,7 +3100,8 @@ export class KafkaLogManager {
       ...this.topicLogRuntimeConfig(move.topic, this.topicConfigs.get(move.topic)),
       singleReplica: true,
       initialLogStartOffset: source.logStartOffset,
-    });
+      appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
+    }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
     await source.copyRetainedStateTo(future);
     return future;
   }
@@ -3148,7 +3141,7 @@ export class KafkaLogManager {
       } catch (cause) {
         const now = Date.now();
         if (now - lastRetryWarningAt >= 10_000) {
-          emitKafkaLog(this.options, {
+          emitKafkaLog(this.options.onLog, {
             level: 'warn',
             component: 'storage',
             message: `Kafka replica directory move for ${move.topic}-${move.partition} will retry`,
@@ -3237,7 +3230,7 @@ export class KafkaLogManager {
       }
       sourceCloseStarted = true;
       await source.close().catch((cause: unknown) => {
-        emitKafkaLog(this.options, {
+        emitKafkaLog(this.options.onLog, {
           level: 'warn',
           component: 'storage',
           message: `Kafka source log for ${move.topic}-${move.partition} closed with an error`,
@@ -3268,7 +3261,7 @@ export class KafkaLogManager {
         await this.persistDirectoryState();
         stateCommitted = true;
       } catch (cause) {
-        emitKafkaLog(this.options, {
+        emitKafkaLog(this.options.onLog, {
           level: 'warn',
           component: 'storage',
           message: `Kafka log directory assignment for ${move.topic}-${move.partition} could not be saved`,
@@ -3283,7 +3276,7 @@ export class KafkaLogManager {
           sourcePathSuffix,
         );
         await removeLogFiles(sourcePath).catch((cause: unknown) => {
-          emitKafkaLog(this.options, {
+          emitKafkaLog(this.options.onLog, {
             level: 'warn',
             component: 'storage',
             message: `Kafka old log files for ${move.topic}-${move.partition} could not be removed`,
@@ -3344,6 +3337,10 @@ export class KafkaLogManager {
       const topicMetadata = this.committedTopicMetadata(name);
       let current = this.topics.get(name) ?? [];
       if (!topicMetadata) {
+        const previousTopicId = this.topicLogIds.get(name);
+        if (previousTopicId) {
+          this.clearUnavailablePartitionPaths(previousTopicId);
+        }
         await Promise.all(current.map((partition) => partition?.close()));
         this.topics.delete(name);
         this.topicLogIds.delete(name);
@@ -3377,6 +3374,10 @@ export class KafkaLogManager {
       }
 
       if (this.topicLogIds.has(name) && this.topicLogIds.get(name) !== topicId) {
+        const previousTopicId = this.topicLogIds.get(name);
+        if (previousTopicId) {
+          this.clearUnavailablePartitionPaths(previousTopicId);
+        }
         const staleLogs = (this.topics.get(name) ?? [])
           .filter((partition): partition is KafkaPartitionLog => partition !== undefined);
         await Promise.all(staleLogs.map((partition) => partition.close()));
@@ -3391,43 +3392,45 @@ export class KafkaLogManager {
       const runtimeConfig = this.topicLogRuntimeConfig(name, topicMetadata.configs);
       const opened: KafkaPartitionLog[] = [];
       const noLongerLocal: KafkaPartitionLog[] = [];
-      try {
-        for (let partition = 0; partition < partitionCount; partition += 1) {
-          const record = records.get(partition);
-          if (!record) {
-            const existing = partitions[partition];
-            if (existing) {
-              noLongerLocal.push(existing);
-              partitions[partition] = undefined;
-            }
-            continue;
+      const reconcilePartition = async (partition: number): Promise<void> => {
+        const record = records.get(partition);
+        if (!record) {
+          this.unavailablePartitionPaths.delete(partitionDirectoryStateKey(topicId, partition));
+          const existing = partitions[partition];
+          if (existing) {
+            noLongerLocal.push(existing);
+            partitions[partition] = undefined;
           }
-          const directoryKey = partitionDirectoryStateKey(record.topicId, partition);
-          const directoryAssignment = this.localDirectoryAssignments.get(directoryKey);
-          const directoryId = directoryAssignment?.directoryId ??
-            this.configuredDirectoryForPartition(record, partition);
-          if (directoryId === undefined) {
-            const existing = partitions[partition];
-            if (existing) {
-              noLongerLocal.push(existing);
-              partitions[partition] = undefined;
-            }
-            continue;
+          return;
+        }
+        const directoryKey = partitionDirectoryStateKey(record.topicId, partition);
+        const directoryAssignment = this.localDirectoryAssignments.get(directoryKey);
+        const directoryId = directoryAssignment?.directoryId ??
+          this.configuredDirectoryForPartition(record, partition);
+        if (directoryId === undefined ||
+          !this.storageDirectories.some((directory) => directory.directoryId === directoryId)) {
+          this.unavailablePartitionPaths.delete(directoryKey);
+          const existing = partitions[partition];
+          if (existing) {
+            noLongerLocal.push(existing);
+            partitions[partition] = undefined;
           }
-          if (!this.storageDirectories.some((directory) => directory.directoryId === directoryId)) {
-            const existing = partitions[partition];
-            if (existing) {
-              noLongerLocal.push(existing);
-              partitions[partition] = undefined;
-            }
-            continue;
-          }
-          if (partitions[partition]) {
-            await (partitions[partition] as KafkaPartitionLog).updateRuntimeConfig(runtimeConfig);
-            continue;
-          }
-          const log = await KafkaPartitionLog.open({
-            path: this.partitionPath(name, partition, directoryId, directoryAssignment?.pathSuffix ?? ''),
+          return;
+        }
+        const existing = partitions[partition];
+        if (existing) {
+          await existing.updateRuntimeConfig(runtimeConfig);
+          return;
+        }
+        const path = this.partitionPath(name, partition, directoryId, directoryAssignment?.pathSuffix ?? '');
+        if (this.unavailablePartitionPaths.get(directoryKey) === path) {
+          partitions[partition] = undefined;
+          return;
+        }
+        let log: KafkaPartitionLog;
+        try {
+          log = await KafkaPartitionLog.open({
+            path,
             topic: name,
             partition,
             maxBatchBytes: this.options.maxBatchBytes,
@@ -3436,9 +3439,51 @@ export class KafkaLogManager {
             }),
             ...runtimeConfig,
             singleReplica: record.replicas.length === 1,
+            appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
+          }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
+        } catch (cause) {
+          this.unavailablePartitionPaths.set(directoryKey, path);
+          partitions[partition] = undefined;
+          emitKafkaLog(this.options.onLog, {
+            level: 'warn',
+            component: 'storage',
+            message: `Kafka partition log ${name}-${partition} could not be opened; the partition will remain unavailable`,
+            cause,
           });
-          partitions[partition] = log;
-          opened.push(log);
+          return;
+        }
+        this.unavailablePartitionPaths.delete(directoryKey);
+        partitions[partition] = log;
+        opened.push(log);
+      };
+      try {
+        let nextPartition = 0;
+        let hasFailure = false;
+        let firstFailure: unknown;
+        const recoverNextPartition = async (): Promise<void> => {
+          while (!hasFailure) {
+            const partition = nextPartition;
+            nextPartition += 1;
+            if (partition >= partitionCount) {
+              return;
+            }
+            try {
+              await reconcilePartition(partition);
+            } catch (cause) {
+              if (!hasFailure) {
+                hasFailure = true;
+                firstFailure = cause;
+              }
+            }
+          }
+        };
+        const recoveryWorkers = Array.from(
+          { length: Math.min(partitionCount, maxConcurrentPartitionLogRecoveries) },
+          () => recoverNextPartition(),
+        );
+        await Promise.all(recoveryWorkers);
+        if (hasFailure) {
+          throw firstFailure;
         }
       } catch (cause) {
         await Promise.all(opened.map((partition) => partition.close()));
@@ -3448,6 +3493,15 @@ export class KafkaLogManager {
       this.topicLogIds.set(name, topicId);
       await Promise.all(noLongerLocal.map((partition) => partition.close()));
       await Promise.all(current.slice(partitionCount).map((partition) => partition?.close()));
+    }
+  }
+
+  private clearUnavailablePartitionPaths(topicId: string): void {
+    const prefix = `${topicId}\u0000`;
+    for (const key of this.unavailablePartitionPaths.keys()) {
+      if (key.startsWith(prefix)) {
+        this.unavailablePartitionPaths.delete(key);
+      }
     }
   }
 
@@ -4188,7 +4242,18 @@ export class KafkaLogManager {
       return;
     }
     this.retentionTask = this.cleanupRetentionOnce()
-      .catch(() => undefined)
+      .catch((cause: unknown) => {
+        const now = Date.now();
+        if (now - this.retentionWarningAt >= 10_000) {
+          emitKafkaLog(this.options.onLog, {
+            level: 'warn',
+            component: 'storage',
+            message: 'Kafka log retention cleanup failed; it will retry on the next interval',
+            cause,
+          });
+          this.retentionWarningAt = now;
+        }
+      })
       .finally(() => {
         this.retentionTask = undefined;
       });

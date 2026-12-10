@@ -3,9 +3,13 @@ import { createServer } from 'node:net';
 import test from 'node:test';
 import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
 import { encodeRecordBatch } from '../dist/protocol/produce.js';
-import { encodeFetchResponse, fetchApiKey } from '../dist/protocol/fetch.js';
-import { KafkaFrameDecoder, encodeFrame } from '../dist/protocol/frame.js';
+import { decodeFetchRequest, encodeFetchResponse, fetchApiKey } from '../dist/protocol/fetch.js';
+import { KafkaFrameDecoder, encodeFrame, requestHeaderVersionForApi } from '../dist/protocol/frame.js';
 import { KafkaReplicaManager } from '../dist/broker/replica-manager.js';
+
+function createReplicaManager(options) {
+  return new KafkaReplicaManager({ onLog: () => {}, ...options });
+}
 
 test('replica manager starts once, skips unavailable or ineligible replicas, and closes idempotently', async () => {
   let topicListReads = 0;
@@ -26,7 +30,7 @@ test('replica manager starts once, skips unavailable or ineligible replicas, and
       ...metadata,
     })),
   };
-  const manager = new KafkaReplicaManager({
+  const manager = createReplicaManager({
     nodeId: 1,
     brokers: [],
     logManager,
@@ -50,7 +54,7 @@ test('replica manager closes an in-flight follower connection when its leader is
     getTopic: () => [partitionLog],
     getTopicId: () => 'AQEBAQEBAQEBAQEBAQEBAQ',
   };
-  const manager = new KafkaReplicaManager({
+  const manager = createReplicaManager({
     nodeId: 1,
     brokers: [{ nodeId: 2, host: '127.0.0.1', port: 1 }],
     logManager,
@@ -70,16 +74,18 @@ test('replica worker rejects incomplete connection and Fetch responses', async (
   };
   const metadata = { partition: 0, leaderId: 2, leaderEpoch: 1, replicas: [1, 2] };
   let resolvedTopicId = topicId;
+  const warnings = [];
   const logManager = {
     getTopicPartitionMetadata: () => [metadata],
     getTopic: () => [log],
     getTopicId: () => resolvedTopicId,
   };
-  const manager = new KafkaReplicaManager({
+  const manager = createReplicaManager({
     nodeId: 1,
     brokers: [{ nodeId: 2, host: '127.0.0.1', port: 9092 }],
     logManager,
     maxBatchBytes: 1_000_000,
+    onLog: (event) => warnings.push(event),
   });
 
   const runWith = async (fetchApiVersion, response, topicIdForRun = topicId) => {
@@ -101,7 +107,13 @@ test('replica worker rejects incomplete connection and Fetch responses', async (
       connection,
       fetchApiVersion,
     };
-    await manager.runWorker(worker);
+    const task = manager.runWorker(worker);
+    const abortTimer = setTimeout(() => controller.abort(), 50);
+    try {
+      await task;
+    } finally {
+      clearTimeout(abortTimer);
+    }
     assert.equal(controller.signal.aborted, true);
     assert.equal(worker.connection, undefined);
     return requests;
@@ -123,6 +135,64 @@ test('replica worker rejects incomplete connection and Fetch responses', async (
       records: null,
     }],
   }]))).length, 1);
+  assert.equal(warnings.length, 4);
+  assert.ok(warnings.every(({ level, component }) => level === 'warn' && component === 'replica'));
+});
+
+test('replica worker reports one warning during a continuous fetch failure period', async (t) => {
+  let connectionAttempts = 0;
+  const server = createServer((socket) => {
+    connectionAttempts += 1;
+    socket.destroy();
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const warnings = [];
+  const log = { logEndOffset: 0n, highWatermark: 0n, logStartOffset: 0n };
+  const manager = new KafkaReplicaManager({
+    nodeId: 1,
+    brokers: [{ nodeId: 2, host: '127.0.0.1', port: address.port }],
+    logManager: {
+      getTopicPartitionMetadata: () => [{ partition: 0, leaderId: 2, leaderEpoch: 1, replicas: [1, 2] }],
+      getTopic: () => [log],
+      getTopicId: () => 'AQEBAQEBAQEBAQEBAQEBAQ',
+    },
+    maxBatchBytes: 1_000_000,
+    onLog: (event) => warnings.push(event),
+  });
+  const worker = {
+    topic: 'orders',
+    partition: 0,
+    leaderId: 2,
+    controller: new AbortController(),
+    connection: undefined,
+    fetchApiVersion: undefined,
+    failureReported: false,
+  };
+  const task = manager.runWorker(worker);
+  t.after(async () => {
+    worker.controller.abort();
+    await task;
+    await manager.close();
+    await new Promise((resolve) => server.close(() => resolve()));
+  });
+
+  const deadline = Date.now() + 2_000;
+  while (connectionAttempts < 2 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  worker.controller.abort();
+  await task;
+
+  assert.ok(connectionAttempts >= 2);
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0]?.component, 'replica');
 });
 
 test('replica worker exits when local partition metadata or its leader is unavailable', async () => {
@@ -132,7 +202,7 @@ test('replica worker exits when local partition metadata or its leader is unavai
       getTopicPartitionMetadata: () => metadata === undefined ? [] : [metadata],
       getTopic: () => log === null ? [] : [log],
     };
-    const manager = new KafkaReplicaManager({
+    const manager = createReplicaManager({
       nodeId: 1,
       brokers,
       logManager,
@@ -231,7 +301,7 @@ test('replica manager negotiates Fetch and applies follower records and watermar
     getTopicId: () => topicId,
     notifyRecordsAppended: () => { notified += 1; },
   };
-  const manager = new KafkaReplicaManager({
+  const manager = createReplicaManager({
     nodeId: 1,
     brokers: [{ nodeId: 2, host: '127.0.0.1', port: address.port }],
     logManager,
@@ -251,6 +321,131 @@ test('replica manager negotiates Fetch and applies follower records and watermar
   assert.equal(partitionLog.highWatermark, 1n);
   assert.deepEqual(leaderFrames.slice(0, 2), [{ apiKey: 18, apiVersion: 0 }, { apiKey: 1, apiVersion: 16 }]);
   assert.ok(notified >= 2);
+});
+
+test('replica manager fetches multiple local partitions together from one leader', async (t) => {
+  const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+  let connectionCount = 0;
+  const fetchRequests = [];
+  const server = createServer((socket) => {
+    connectionCount += 1;
+    const frames = new KafkaFrameDecoder();
+    socket.on('data', (chunk) => {
+      for (const frame of frames.push(chunk)) {
+        const request = new KafkaDecoder(frame);
+        const apiKey = request.readInt16();
+        const apiVersion = request.readInt16();
+        const correlationId = request.readInt32();
+        const headerVersion = requestHeaderVersionForApi(apiKey, apiVersion);
+        request.readNullableString();
+        if (headerVersion === 2) {
+          request.readTaggedFields();
+        }
+        let body;
+        if (apiKey === 18) {
+          body = new KafkaEncoder().writeInt16(0).writeArray([
+            { apiKey: fetchApiKey, minVersion: 12, maxVersion: 16 },
+          ], (version, output) => output.writeInt16(version.apiKey)
+            .writeInt16(version.minVersion)
+            .writeInt16(version.maxVersion)).toUint8Array();
+        } else {
+          const decodedRequest = decodeFetchRequest(apiVersion, request.readRawBytes(request.remaining));
+          const requestedPartitions = decodedRequest.topics.flatMap((topic) =>
+            topic.partitions.map(({ partitionIndex }) => partitionIndex));
+          fetchRequests.push(requestedPartitions);
+          body = encodeFetchResponse(apiVersion, [{
+            topicId,
+            partitions: requestedPartitions.map((partitionIndex) => ({
+              partitionIndex,
+              errorCode: 0,
+              highWatermark: 1n,
+              lastStableOffset: 1n,
+              logStartOffset: 0n,
+              abortedTransactions: [],
+              preferredReadReplica: -1,
+              records: encodeRecordBatch([{ key: `key-${partitionIndex}`, value: 'value' }], 1_000_000, {
+                baseOffset: 0n,
+                baseTimestamp: 1,
+                partitionLeaderEpoch: 0,
+              }),
+            })),
+          }], { throttleTimeMs: 0, errorCode: 0, sessionId: 0 });
+        }
+        const response = new KafkaEncoder().writeInt32(correlationId);
+        if (apiKey === fetchApiKey && apiVersion >= 6) {
+          response.writeTaggedFields();
+        }
+        socket.write(encodeFrame(response.writeRawBytes(body).toUint8Array()));
+      }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const makeLog = (failFirstAppend = false) => {
+    let appendAttempts = 0;
+    return {
+      logEndOffset: 0n,
+      highWatermark: 0n,
+      logStartOffset: 0n,
+      latestLeaderEpoch: undefined,
+      async appendAsFollower(records, leaderEpoch) {
+        assert.ok(records.byteLength > 0);
+        appendAttempts += 1;
+        if (failFirstAppend && appendAttempts === 1) {
+          throw new Error('partition disk failure');
+        }
+        this.logEndOffset = 1n;
+        this.latestLeaderEpoch = leaderEpoch;
+      },
+      async advanceHighWatermark(offset) {
+        this.highWatermark = offset;
+      },
+    };
+  };
+  const partitionLogs = [makeLog(true), makeLog()];
+  const metadata = partitionLogs.map((_, partition) => ({
+    partition,
+    leaderId: 2,
+    leaderEpoch: 1,
+    replicas: [1, 2],
+  }));
+  const logManager = {
+    listTopics: () => [{ name: 'orders', partitions: partitionLogs }],
+    getTopicPartitionMetadata: () => metadata,
+    getTopic: () => partitionLogs,
+    getTopicId: () => topicId,
+    notifyRecordsAppended() {},
+  };
+  const warnings = [];
+  const manager = createReplicaManager({
+    nodeId: 1,
+    brokers: [{ nodeId: 2, host: '127.0.0.1', port: address.port }],
+    logManager,
+    maxBatchBytes: 1_000_000,
+    onLog: (event) => warnings.push(event),
+  });
+  t.after(async () => {
+    await manager.close();
+    await new Promise((resolve) => server.close(() => resolve()));
+  });
+
+  manager.start();
+  const deadline = Date.now() + 2_000;
+  while (partitionLogs[1].highWatermark < 1n && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(fetchRequests[0], [0, 1]);
+  assert.equal(partitionLogs[0].logEndOffset, 0n);
+  assert.equal(partitionLogs[0].highWatermark, 0n);
+  assert.equal(partitionLogs[1].logEndOffset, 1n);
+  assert.equal(partitionLogs[1].highWatermark, 1n);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].message, /orders-0/u);
+  assert.equal(connectionCount, 1);
 });
 
 test('replica manager reconciles divergent epochs, out-of-range offsets, and failed fetch responses', async (t) => {
@@ -346,7 +541,7 @@ test('replica manager reconciles divergent epochs, out-of-range offsets, and fai
     },
     notifyRecordsAppended: () => notifications.push(fetchCount),
   };
-  const manager = new KafkaReplicaManager({
+  const manager = createReplicaManager({
     nodeId: 1,
     brokers: [{ nodeId: 2, host: '127.0.0.1', port: address.port }],
     logManager,
@@ -393,7 +588,7 @@ test('replica worker repairs diverging offsets and advances follower log waterma
       truncateReplicaFullyAndStartAt: async (...args) => afterResponse('truncate', args),
       notifyRecordsAppended: () => afterResponse('notify', []),
     };
-    const manager = new KafkaReplicaManager({
+    const manager = createReplicaManager({
       nodeId: 1,
       brokers: [{ nodeId: 2, host: '127.0.0.1', port: 9092 }],
       logManager,

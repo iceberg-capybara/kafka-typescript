@@ -112,7 +112,7 @@ const produceApiVersionsResponseMinVersion = 0;
 
 export const brokerApiVersions = [
   { apiKey: 17, minVersion: 0, maxVersion: 1 },
-  { apiKey: 36, minVersion: 0, maxVersion: 0 },
+  { apiKey: 36, minVersion: 0, maxVersion: 2 },
   // Kafka advertises Produce v0 for librdkafka compatibility; request handling starts at v3.
   { apiKey: 0, minVersion: produceApiVersionsResponseMinVersion, maxVersion: 13 },
   { apiKey: 1, minVersion: 4, maxVersion: 18 },

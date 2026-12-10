@@ -1,6 +1,7 @@
 export {
   KafkaClient,
   parseBrokerAddress,
+  type KafkaAdminClient,
   type KafkaBrokerAddress,
   type KafkaClientOptions,
   type KafkaCreatePartitionsOptions,
@@ -38,6 +39,7 @@ export {
   KafkaConsumer,
   type KafkaConsumerHeader,
   type KafkaConsumerOptions,
+  type KafkaConsumerPollOptions,
   type KafkaConsumerOffsetCommit,
   type KafkaConsumerPartition,
   type KafkaConsumerRebalanceCallback,
