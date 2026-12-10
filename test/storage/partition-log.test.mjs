@@ -525,6 +525,45 @@ test('partition log rolls back append failures and reports rollback failures', a
   assert.equal(rollbackFailureLog.closed, true);
 });
 
+test('partition log rolls back a partial segment write after ENOSPC and resumes after space returns', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-enospc-'));
+  const log = await KafkaPartitionLog.open(options(join(root, 'enospc.log'), { logSegmentBytes: 1_000_000 }));
+  t.after(async () => {
+    await log.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const segment = log.segments.at(-1);
+  assert.ok(segment);
+  const originalWrite = segment.file.writev;
+  const diskFull = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+  let writeCalls = 0;
+  segment.file.writev = async (buffers, position) => {
+    writeCalls += 1;
+    if (writeCalls === 1) {
+      const first = buffers[0];
+      assert.ok(first && first.byteLength > 8);
+      return originalWrite.call(segment.file, [first.subarray(0, 8)], position);
+    }
+    throw diskFull;
+  };
+  try {
+    await assert.rejects(log.append(batch('disk-full', 'uncommitted', 1)), (cause) => cause === diskFull);
+  } finally {
+    segment.file.writev = originalWrite;
+  }
+
+  assert.equal(writeCalls, 2);
+  assert.equal(log.logEndOffset, 0n);
+  assert.equal(segment.size, 0);
+  assert.equal(log.closed, false);
+  assert.equal((await log.fetch(0n, 1_000_000)).records, null);
+
+  assert.equal(await log.append(batch('space-restored', 'committed', 2)), 0n);
+  assert.deepEqual(decodeRecordSetWithPosition((await log.fetch(0n, 1_000_000)).records).records
+    .map(({ key, offset }) => ({ key: key?.toString(), offset })), [{ key: 'space-restored', offset: 0n }]);
+});
+
 test('partition log restores clean shutdowns from batch indexes without scanning segment data', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-clean-start-'));
   const path = join(root, 'orders-0.log');

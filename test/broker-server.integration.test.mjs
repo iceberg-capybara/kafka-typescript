@@ -2747,7 +2747,7 @@ test('Produce handler reports authorization, topic, leader, and storage outcomes
     for (const [failure, errorCode] of [
       [new KafkaProduceError(45, 'producer fenced'), 45],
       [new KafkaCorruptMessageError('record batch is corrupt'), 2],
-      [new Error('disk unavailable'), 56],
+      [Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }), 56],
     ]) {
       partitionLog.append = async () => { throw failure; };
       const failed = await invoke(9);
