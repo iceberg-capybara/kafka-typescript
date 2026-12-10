@@ -102,17 +102,20 @@ export function decodeApiVersionsResponseBody(
   }
   const decoder = new KafkaDecoder(body);
   const errorCode = decoder.readInt16();
+  const readVersion = (input: KafkaDecoder): KafkaApiVersion => {
+    const version = {
+      apiKey: input.readInt16(),
+      minVersion: input.readInt16(),
+      maxVersion: input.readInt16(),
+    };
+    if (apiVersion >= 3) {
+      input.readTaggedFields();
+    }
+    return version;
+  };
   const versions = apiVersion >= 3
-    ? decoder.readCompactArray((input) => ({
-      apiKey: input.readInt16(),
-      minVersion: input.readInt16(),
-      maxVersion: input.readInt16(),
-    }))
-    : decoder.readArray((input) => ({
-      apiKey: input.readInt16(),
-      minVersion: input.readInt16(),
-      maxVersion: input.readInt16(),
-    }));
+    ? decoder.readCompactArray(readVersion)
+    : decoder.readArray(readVersion);
   if (versions === null) {
     throw new KafkaProtocolError('ApiVersions response has a null API version list');
   }

@@ -55,6 +55,14 @@ try {
     'txn-offset-commit-response-v6',
     'fetch-response-v18',
     'describe-topic-partitions-response-v0',
+    'api-versions-v3',
+    'api-versions-response-v4',
+    'sasl-authenticate-v2',
+    'sasl-authenticate-response-v2',
+    'init-producer-id-v6',
+    'init-producer-id-response-v6',
+    'find-coordinator-v6',
+    'find-coordinator-response-v6',
   ];
   if (expectedVectors.some((name) => !/^(?:[0-9a-f]{2})+$/u.test(vectors[name] ?? ''))) {
     throw new Error('Kafka wire-vector generator omitted a reference vector');

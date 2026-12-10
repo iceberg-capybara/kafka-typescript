@@ -3,6 +3,8 @@ import java.util.List;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.message.AddOffsetsToTxnRequestData;
 import org.apache.kafka.common.message.AddOffsetsToTxnResponseData;
+import org.apache.kafka.common.message.ApiVersionsRequestData;
+import org.apache.kafka.common.message.ApiVersionsResponseData;
 import org.apache.kafka.common.message.ConsumerGroupHeartbeatRequestData;
 import org.apache.kafka.common.message.ConsumerGroupHeartbeatResponseData;
 import org.apache.kafka.common.message.CreateTopicsRequestData;
@@ -12,10 +14,16 @@ import org.apache.kafka.common.message.EndTxnRequestData;
 import org.apache.kafka.common.message.EndTxnResponseData;
 import org.apache.kafka.common.message.FetchResponseData;
 import org.apache.kafka.common.message.FetchRequestData;
+import org.apache.kafka.common.message.FindCoordinatorRequestData;
+import org.apache.kafka.common.message.FindCoordinatorResponseData;
+import org.apache.kafka.common.message.InitProducerIdRequestData;
+import org.apache.kafka.common.message.InitProducerIdResponseData;
 import org.apache.kafka.common.message.JoinGroupRequestData;
 import org.apache.kafka.common.message.MetadataRequestData;
 import org.apache.kafka.common.message.OffsetCommitRequestData;
 import org.apache.kafka.common.message.ProduceRequestData;
+import org.apache.kafka.common.message.SaslAuthenticateRequestData;
+import org.apache.kafka.common.message.SaslAuthenticateResponseData;
 import org.apache.kafka.common.message.TxnOffsetCommitRequestData;
 import org.apache.kafka.common.message.TxnOffsetCommitResponseData;
 import org.apache.kafka.common.protocol.Message;
@@ -276,5 +284,90 @@ public final class Kafka44WireVectors {
             .setPartitions(List.of(partition))
             .setTopicAuthorizedOperations(Integer.MIN_VALUE));
         print("describe-topic-partitions-response-v0", (short) 0, response);
+
+        ApiVersionsRequestData apiVersionsRequest = new ApiVersionsRequestData()
+            .setClientSoftwareName("kafka-typescript")
+            .setClientSoftwareVersion("0.1.0");
+        print("api-versions-v3", (short) 3, apiVersionsRequest);
+
+        ApiVersionsResponseData apiVersionsResponse = new ApiVersionsResponseData()
+            .setErrorCode((short) 0)
+            .setThrottleTimeMs(0)
+            .setApiKeys(new ApiVersionsResponseData.ApiVersionCollection(List.of(
+                new ApiVersionsResponseData.ApiVersion()
+                    .setApiKey((short) 0)
+                    .setMinVersion((short) 3)
+                    .setMaxVersion((short) 13),
+                new ApiVersionsResponseData.ApiVersion()
+                    .setApiKey((short) 18)
+                    .setMinVersion((short) 0)
+                    .setMaxVersion((short) 5)
+            )))
+            .setSupportedFeatures(new ApiVersionsResponseData.SupportedFeatureKeyCollection(List.of(
+                new ApiVersionsResponseData.SupportedFeatureKey()
+                    .setName("kraft.version")
+                    .setMinVersion((short) 0)
+                    .setMaxVersion((short) 1)
+            )))
+            .setFinalizedFeaturesEpoch(27)
+            .setFinalizedFeatures(new ApiVersionsResponseData.FinalizedFeatureKeyCollection(List.of(
+                new ApiVersionsResponseData.FinalizedFeatureKey()
+                    .setName("metadata.version")
+                    .setMinVersionLevel((short) 1)
+                    .setMaxVersionLevel((short) 5)
+            )))
+            .setZkMigrationReady(true);
+        print("api-versions-response-v4", (short) 4, apiVersionsResponse);
+
+        byte[] saslAuthBytes = new byte[] { 1, 2, 3, 4 };
+        print("sasl-authenticate-v2", (short) 2,
+            new SaslAuthenticateRequestData().setAuthBytes(saslAuthBytes));
+        print("sasl-authenticate-response-v2", (short) 2,
+            new SaslAuthenticateResponseData()
+                .setErrorCode((short) 0)
+                .setErrorMessage(null)
+                .setAuthBytes(new byte[] { 5, 6, 7 })
+                .setSessionLifetimeMs(123_456));
+
+        print("init-producer-id-v6", (short) 6,
+            new InitProducerIdRequestData()
+                .setTransactionalId("tx-1")
+                .setTransactionTimeoutMs(60_000)
+                .setProducerId(123)
+                .setProducerEpoch((short) 4)
+                .setEnable2Pc(true)
+                .setKeepPreparedTxn(false));
+        print("init-producer-id-response-v6", (short) 6,
+            new InitProducerIdResponseData()
+                .setThrottleTimeMs(7)
+                .setErrorCode((short) 0)
+                .setProducerId(456)
+                .setProducerEpoch((short) 5)
+                .setOngoingTxnProducerId(123)
+                .setOngoingTxnProducerEpoch((short) 4));
+
+        print("find-coordinator-v6", (short) 6,
+            new FindCoordinatorRequestData()
+                .setKeyType((byte) 2)
+                .setCoordinatorKeys(List.of("orders", "payments")));
+        print("find-coordinator-response-v6", (short) 6,
+            new FindCoordinatorResponseData()
+                .setThrottleTimeMs(9)
+                .setCoordinators(List.of(
+                    new FindCoordinatorResponseData.Coordinator()
+                        .setKey("orders")
+                        .setNodeId(3)
+                        .setHost("broker-3")
+                        .setPort(9094)
+                        .setErrorCode((short) 0)
+                        .setErrorMessage(null),
+                    new FindCoordinatorResponseData.Coordinator()
+                        .setKey("payments")
+                        .setNodeId(4)
+                        .setHost("broker-4")
+                        .setPort(9095)
+                        .setErrorCode((short) 0)
+                        .setErrorMessage(null)
+                )));
     }
 }

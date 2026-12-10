@@ -16,7 +16,8 @@ function apiVersionsBody(version, overrides = {}) {
   const encoder = new KafkaEncoder().writeInt16(overrides.errorCode ?? 0);
   if (version >= 3) {
     encoder.writeCompactArray(versions, (value, output) => {
-      output.writeInt16(value.apiKey).writeInt16(value.minVersion).writeInt16(value.maxVersion);
+      output.writeInt16(value.apiKey).writeInt16(value.minVersion).writeInt16(value.maxVersion)
+        .writeTaggedFields();
     });
   } else {
     encoder.writeArray(versions, (value, output) => {
