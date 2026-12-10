@@ -31,6 +31,7 @@ import { type KafkaStreamsGroupHeartbeatRequest, type KafkaStreamsGroupHeartbeat
 import { type KafkaAlterShareGroupOffsetsRequest, type KafkaAlterShareGroupOffsetsResponse, type KafkaDeleteShareGroupOffsetsRequest, type KafkaDeleteShareGroupOffsetsResponse } from '../protocol/share-offsets.js';
 import { type KafkaCreatePartitionsRequestTopic, type KafkaCreatePartitionsResponse, type KafkaCreateTopicsRequestTopic, type KafkaCreateTopicsResponse, type KafkaDeleteTopicsResponse } from '../protocol/admin.js';
 import { KafkaConnection, type KafkaResponse, type KafkaTLSOptions } from '../network/kafka-connection.js';
+import { emitKafkaLog, type KafkaLogHandler } from '../observability.js';
 import { type KafkaDescribeConfigsResponse, type KafkaAlterConfigsRequest, type KafkaAlterConfigsResponse, type KafkaIncrementalAlterConfigsRequest, type KafkaIncrementalAlterConfigsResponse } from '../protocol/configs.js';
 import { type KafkaListConfigResourcesRequest, type KafkaListConfigResourcesResponse } from '../protocol/config-resources.js';
 import { type KafkaGetTelemetrySubscriptionsRequest, type KafkaGetTelemetrySubscriptionsResponse, type KafkaPushTelemetryRequest, type KafkaPushTelemetryResponse } from '../protocol/telemetry.js';
@@ -152,6 +153,7 @@ export interface KafkaClientOptions {
   readonly enable2Pc?: boolean;
   readonly tls?: boolean | KafkaTLSOptions;
   readonly sasl?: KafkaSASLOptions;
+  readonly onLog?: KafkaLogHandler;
 }
 
 /** @internal */
@@ -703,6 +705,7 @@ export class KafkaClient {
   private readonly brokers: readonly KafkaBrokerAddress[];
   private readonly controllers: readonly KafkaBrokerAddress[];
   private readonly clientId: string;
+  private readonly onLog: KafkaLogHandler | undefined;
   private readonly connectionTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly deliveryTimeoutMs: number;
@@ -722,6 +725,7 @@ export class KafkaClient {
   private readonly openingNodeConnections = new Set<KafkaConnection>();
   private metadataRefreshTimer: ReturnType<typeof setInterval> | undefined;
   private metadataRefreshTask: Promise<void> | undefined;
+  private metadataRefreshFailureReported = false;
   private metadataRequestsInFlight = 0;
   private readonly producerSequences = new Map<string, number>();
   private readonly pendingIdempotentBatches = new Map<string, PendingIdempotentBatch>();
@@ -748,6 +752,7 @@ export class KafkaClient {
     this.brokers = brokers.map(parseBrokerAddress);
     this.controllers = controllers.map(parseBrokerAddress);
     this.clientId = options.clientId ?? 'kafka-typescript';
+    this.onLog = options.onLog;
     if (this.clientId.length === 0) {
       throw new KafkaProtocolError('Kafka client ID must not be empty');
     }
@@ -854,8 +859,23 @@ export class KafkaClient {
       if (this.metadataRequestsInFlight > 0 || this.metadataRefreshTask !== undefined || this.isClosed()) {
         return;
       }
-      const task = this.fetchMetadata().then(() => undefined).catch((cause: unknown) => {
-        kafkaClientDebug('periodic metadata refresh failed: %O', cause);
+      const task = this.fetchMetadata().then(() => {
+        this.metadataRefreshFailureReported = false;
+      }).catch((cause: unknown) => {
+        if (!this.onLog) {
+          kafkaClientDebug('periodic metadata refresh failed: %O', cause);
+          return;
+        }
+        if (this.metadataRefreshFailureReported) {
+          return;
+        }
+        this.metadataRefreshFailureReported = true;
+        emitKafkaLog(this.onLog, {
+          level: 'warn',
+          component: 'client',
+          message: 'Kafka client metadata refresh failed; retries will continue',
+          cause,
+        });
       }).finally(() => {
         if (this.metadataRefreshTask === task) {
           this.metadataRefreshTask = undefined;

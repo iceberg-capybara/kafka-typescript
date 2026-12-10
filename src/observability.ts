@@ -2,7 +2,7 @@ import { debuglog } from 'node:util';
 
 export interface KafkaLogEvent {
   readonly level: 'warn';
-  readonly component: 'storage' | 'replica';
+  readonly component: 'client' | 'replica' | 'storage';
   readonly message: string;
   readonly cause: unknown;
 }

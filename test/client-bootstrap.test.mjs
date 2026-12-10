@@ -282,6 +282,54 @@ test('client periodically refreshes full metadata and discovers new topics', asy
   assert.deepEqual(client.metadataSnapshot?.topics.map(({ name }) => name), ['events', 'orders']);
 });
 
+test('client reports one warning for each continuous metadata refresh failure period', async (t) => {
+  const events = [];
+  const client = new KafkaClient({
+    brokers: ['127.0.0.1:9092'],
+    metadataRefreshIntervalMs: 5,
+    onLog: (event) => events.push(event),
+  });
+  const failure = new Error('broker unavailable');
+  let refreshes = 0;
+  let mode = 'failure';
+  client.fetchMetadata = async () => {
+    refreshes += 1;
+    if (mode === 'failure') {
+      throw failure;
+    }
+    return {};
+  };
+  t.after(() => client.disconnect());
+  client.startMetadataRefreshTimer();
+
+  const waitFor = async (condition) => {
+    const deadline = Date.now() + 1_000;
+    while (!condition()) {
+      if (Date.now() >= deadline) {
+        assert.fail('Timed out waiting for the metadata refresh state');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+  };
+  await waitFor(() => events.length === 1 && refreshes >= 1);
+  await waitFor(() => refreshes >= 3);
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0], {
+    level: 'warn',
+    component: 'client',
+    message: 'Kafka client metadata refresh failed; retries will continue',
+    cause: failure,
+  });
+
+  mode = 'success';
+  const refreshesBeforeRecovery = refreshes;
+  await waitFor(() => refreshes > refreshesBeforeRecovery);
+  await new Promise((resolve) => setImmediate(resolve));
+  mode = 'failure';
+  await waitFor(() => events.length === 2);
+  assert.equal(events[1]?.cause, failure);
+});
+
 test('client refreshes metadata from a known broker after bootstrap becomes unavailable', async (t) => {
   let knownBrokerPort = 0;
   const knownBroker = metadataApiServer((correlationId, port, requestedTopics) => metadataResponse(

@@ -37,6 +37,10 @@ timeouts, the metadata refresh interval, frame size, compression, producer
 batching, idempotence, transactions, TLS, and SASL. The Produce delivery
 timeout defaults to 120 seconds. Metadata refresh runs every 30 seconds by
 default; set `metadataRefreshIntervalMs: 0` to disable it.
+Set `onLog(event)` to receive structured client warnings when periodic metadata
+refreshes fail. The client reports once during a continuous failure period and
+resumes reporting after metadata refresh succeeds. Client warnings flow through
+the supplied callback, so applications can direct them to their logging system.
 The client exposes `connected`, `apiVersions`, and `metadataSnapshot` state.
 
 | Capability | Methods |
@@ -142,7 +146,7 @@ latency distributions, and traffic volume in your metrics backend.
 Set `onLog(event)` to receive structured storage and replica warnings with their
 level, component, message, and cause. Replica fetch failures are reported once
 per continuous failure period and are reported again after the worker recovers.
-The default warning destination is the console.
+The default broker warning destination is the console.
 
 ```ts
 class KafkaBrokerServer {
