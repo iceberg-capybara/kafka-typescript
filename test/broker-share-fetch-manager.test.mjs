@@ -1009,7 +1009,10 @@ test('share fetch cancels a minimum-byte wait and omits unusable broker endpoint
     maxWaitMs: 10_000,
     minBytes: 1_000_000,
   }), 'abortable-wait', aborted.signal);
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  const waiterDeadline = Date.now() + 1_000;
+  while (manager.shareStateWaiters.size === 0 && Date.now() < waiterDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
   assert.equal(manager.shareStateWaiters.size, 1);
   aborted.abort();
   assert.equal(await waiting, null);
