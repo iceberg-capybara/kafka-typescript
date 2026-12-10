@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { KafkaConnection } from '../dist/network/kafka-connection.js';
 import { KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
@@ -131,6 +132,24 @@ test('concurrent requests wait for one shared SASL re-authentication', async (t)
 
   assert.equal(reauthenticationCalls, 1);
   assert.deepEqual(received, [3, 4]);
+});
+
+test('SASL re-authentication is scheduled within Kafka Java session jitter bounds', async () => {
+  const connection = makeConnection(1);
+  const lifetimeMs = 10_000;
+  const handler = async () => lifetimeMs;
+
+  let scheduledAt = performance.now();
+  connection.setSaslReauthenticationHandler(handler, lifetimeMs);
+  let delayMs = connection.saslReauthenticationDeadlineMs - scheduledAt;
+  assert.ok(delayMs >= 8_400 && delayMs <= 9_500, `initial re-auth delay was ${delayMs} ms`);
+
+  connection.saslReauthenticationDeadlineMs = 0;
+  await connection.reauthenticateIfDue();
+  scheduledAt = performance.now();
+  delayMs = connection.saslReauthenticationDeadlineMs - scheduledAt;
+  assert.ok(delayMs >= 8_400 && delayMs <= 9_500, `renewal re-auth delay was ${delayMs} ms`);
+  connection.close();
 });
 
 test('connection matches out-of-order classic and flexible responses', async (t) => {

@@ -5758,6 +5758,50 @@ test('broker dispatch authenticates SCRAM clients through handshake and proof re
   await assert.rejects(authenticate('incorrect-password'), /authentication failed with error code 58/u);
 });
 
+test('broker and client re-authenticate a live SCRAM connection before its session expires', async (t) => {
+  const { broker, createClient } = await startBroker(t, {
+    saslMechanisms: ['SCRAM-SHA-256'],
+    connectionsMaxReauthMs: 250,
+  });
+  const password = 'live-scram-reauth-secret';
+  const salt = Buffer.from('live SCRAM re-authentication integration salt');
+  const saltedPassword = pbkdf2Sync(password, salt, 4_096, 32, 'sha256');
+  const clientKey = createHmac('sha256', saltedPassword).update('Client Key').digest();
+  await broker.logManager.alterScramCredentialRecords([{
+    type: 'user-scram-credential',
+    name: 'live-scram-reauth-user',
+    mechanism: 1,
+    salt,
+    storedKey: createHash('sha256').update(clientKey).digest(),
+    serverKey: createHmac('sha256', saltedPassword).update('Server Key').digest(),
+    iterations: 4_096,
+  }]);
+
+  const client = createClient({
+    metadataRefreshIntervalMs: 0,
+    sasl: {
+      mechanism: 'scram-sha-256',
+      username: 'live-scram-reauth-user',
+      password,
+    },
+  });
+  await client.connect();
+  const firstTopic = await client.createTopics({ topics: [{
+    name: 'live-scram-reauth-before',
+    numPartitions: 1,
+    replicationFactor: 1,
+  }] });
+  assert.equal(firstTopic.topics[0]?.errorCode, 0);
+
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const secondTopic = await client.createTopics({ topics: [{
+    name: 'live-scram-reauth-after',
+    numPartitions: 1,
+    replicationFactor: 1,
+  }] });
+  assert.equal(secondTopic.topics[0]?.errorCode, 0);
+});
+
 test('broker creates, filters, renews, and expires delegation tokens for authenticated SCRAM sessions', async (t) => {
   const { broker } = await startBroker(t, {
     delegationTokenSecretKey: 'coverage-token-secret',

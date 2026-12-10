@@ -133,7 +133,7 @@ export class KafkaConnection {
       return;
     }
     this.saslReauthenticationHandler = handler;
-    this.saslReauthenticationDeadlineMs = performance.now() + sessionLifetimeMs;
+    this.scheduleSaslReauthentication(sessionLifetimeMs);
   }
 
   request(options: KafkaRequestOptions): Promise<KafkaResponse> {
@@ -256,7 +256,7 @@ export class KafkaConnection {
         this.saslReauthenticationHandler = undefined;
         this.saslReauthenticationDeadlineMs = 0;
       } else {
-        this.saslReauthenticationDeadlineMs = performance.now() + sessionLifetimeMs;
+        this.scheduleSaslReauthentication(sessionLifetimeMs);
       }
     }).catch((cause: unknown) => {
       const error = cause instanceof Error
@@ -276,6 +276,12 @@ export class KafkaConnection {
       }
     });
     return task;
+  }
+
+  private scheduleSaslReauthentication(sessionLifetimeMs: number): void {
+    const sessionFraction = 0.85 + Math.random() * 0.1;
+    const delayMs = Math.max(1, Math.floor(sessionLifetimeMs * sessionFraction));
+    this.saslReauthenticationDeadlineMs = performance.now() + delayMs;
   }
 
   close(): void {
