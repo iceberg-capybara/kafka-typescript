@@ -133,6 +133,12 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
     [{ maxResponseBytes: 0 }, /response size limit must be a positive INT32/u],
     [{ maxBufferedResponseBytes: 0 }, /aggregate buffered response limit must be a positive INT32/u],
     [{ maxResponseBytes: 100, maxBufferedResponseBytes: 199 }, /must fit one maximum response/u],
+    [{ maxBufferedRequestBytesPerIp: 0 }, /per-IP buffered request limit must be a positive INT32/u],
+    [{ maxBufferedRequestBytes: 10, maxBufferedRequestBytesPerIp: 11 },
+      /per-IP buffered request limit must be a positive INT32/u],
+    [{ maxBufferedResponseBytesPerIp: 0 }, /per-IP buffered response limit must be a positive INT32/u],
+    [{ maxBufferedResponseBytes: 10, maxBufferedResponseBytesPerIp: 11 },
+      /per-IP buffered response limit must be a positive INT32/u],
     [{ maxBatchBytes: 60 }, /record batch size limit must be between 61/u],
     [{ maxConnections: -1 }, /connection limits must be non-negative INT32 values/u],
     [{ maxConnectionsPerIp: 0x8000_0000 }, /connection limits must be non-negative INT32 values/u],
@@ -156,6 +162,12 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
   for (const [options, message] of invalidOptions) {
     assert.throws(() => new KafkaBrokerServer({ ...base, ...options }), message);
   }
+});
+
+test('broker derives per-IP buffer budgets to fit a maximum request and response', () => {
+  const server = new KafkaBrokerServer(base);
+  assert.equal(server.maxBufferedRequestBytesPerIp, (100 * 1024 * 1024 + 4) * 2 + 2_048);
+  assert.equal(server.maxBufferedResponseBytesPerIp, 200 * 1024 * 1024);
 });
 
 test('broker server defaults to loopback and allows authenticated remote listeners', () => {

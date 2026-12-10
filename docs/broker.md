@@ -94,7 +94,9 @@ environment variables.
 | Partitions and replicas for new topics | 1 each | `--default-partitions`, `--default-replication-factor` |
 | Request, response, and record batch limits | 100 MiB each | `--max-request-bytes`, `--max-response-bytes`, `--max-batch-bytes` |
 | Aggregate in-flight request budget | 512 MiB | `--max-buffered-request-bytes` |
+| In-flight request budget per IP | Derived from the request frame limit and aggregate budget | `--max-buffered-request-bytes-per-ip` (`KAFKA_MAX_BUFFERED_REQUEST_BYTES_PER_IP`) |
 | Aggregate in-flight data response budget | 512 MiB | `--max-buffered-response-bytes` (`KAFKA_MAX_BUFFERED_RESPONSE_BYTES`) |
+| In-flight response budget per IP | Derived from the response frame limit and aggregate budget | `--max-buffered-response-bytes-per-ip` (`KAFKA_MAX_BUFFERED_RESPONSE_BYTES_PER_IP`) |
 | Simultaneous connections | 10,000 total and 1,000 per IP | `--max-connections`, `--max-connections-per-ip` |
 | Idle connection timeout | 10 minutes | `--connections-max-idle-ms` (0 disables) |
 | Maximum SASL session lifetime | Disabled | `--connections-max-reauth-ms` (`KAFKA_CONNECTIONS_MAX_REAUTH_MS`; 0 disables) |

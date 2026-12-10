@@ -13,6 +13,7 @@ import { decodeBrokerRequest, encodeBrokerResponse } from './protocol.js';
 import type { KafkaClientQuotaManager } from './client-quota-manager.js';
 import type { KafkaClientTelemetryManager } from './client-telemetry-manager.js';
 import type { KafkaShareFetchManager } from './share-fetch-manager.js';
+import { bufferedRequestFrameOverheadBytes } from './resource-limits.js';
 
 export interface KafkaRequestQuotaContext {
   throttleTimeMs: number;
@@ -51,7 +52,9 @@ interface KafkaBrokerConnectionManagerOptions {
   readonly maxRequestBytes: number;
   readonly maxUnauthenticatedRequestBytes: number;
   readonly maxBufferedRequestBytes: number;
+  readonly maxBufferedRequestBytesPerIp: number;
   readonly maxBufferedResponseBytes: number;
+  readonly maxBufferedResponseBytesPerIp: number;
   readonly maxResponseBytes: number;
   readonly responseWriteTimeoutMs: number;
   readonly maxConnections: number;
@@ -75,10 +78,10 @@ interface KafkaBrokerConnectionManagerOptions {
 }
 
 const brokerRequestDebug = debuglog('kafka:broker-request');
-const bufferedRequestFrameOverheadBytes = 2_048;
 
 interface KafkaResponseBudgetWaiter {
   readonly bytes: number;
+  readonly address: string;
   readonly signal: AbortSignal;
   readonly resolve: () => void;
   readonly reject: (cause: Error) => void;
@@ -87,6 +90,7 @@ interface KafkaResponseBudgetWaiter {
 
 interface KafkaRequestBudgetWaiter {
   readonly bytes: number;
+  readonly address: string;
   readonly signal: AbortSignal;
   readonly resolve: () => void;
   readonly reject: (cause: Error) => void;
@@ -100,6 +104,8 @@ export class KafkaBrokerConnectionManager {
   private bufferedResponseBytesValue = 0;
   private readonly requestBudgetWaiters: KafkaRequestBudgetWaiter[] = [];
   private readonly responseBudgetWaiters: KafkaResponseBudgetWaiter[] = [];
+  private readonly bufferedRequestBytesByAddress = new Map<string, number>();
+  private readonly bufferedResponseBytesByAddress = new Map<string, number>();
   readonly brokerSockets = new Set<Socket>();
   private readonly connectionAddresses = new WeakMap<Socket, string>();
   private readonly connectionsByIp = new Map<string, number>();
@@ -150,6 +156,7 @@ export class KafkaBrokerConnectionManager {
     }
     socket.setNoDelay(true);
     const abortController = new AbortController();
+    const address = this.connectionAddresses.get(socket) ?? this.connectionAddressKey(socket.remoteAddress ?? '');
     const connectionId = (socket.remoteAddress ?? '') + ':' + String(socket.remotePort ?? 0);
     const saslSession = createKafkaSaslSession(listener === 'broker' ? this.options.saslMechanisms : []);
     if (!await this.options.applyTlsClientPrincipal(socket, saslSession, listener)) {
@@ -196,7 +203,7 @@ export class KafkaBrokerConnectionManager {
       const bytes = connectionBufferedRequestBytes - queuedRequestBytes;
       if (bytes > 0) {
         connectionBufferedRequestBytes -= bytes;
-        this.releaseBufferedRequestBytes(bytes);
+        this.releaseBufferedRequestBytes(bytes, address);
       }
     };
     const refreshIdleTimeout = (): void => {
@@ -213,7 +220,7 @@ export class KafkaBrokerConnectionManager {
         throw new Error('Kafka request exceeds the aggregate request buffer limit for one connection');
       }
       await this.reserveBufferedRequestBytes(chunkReservation, abortController.signal,
-        this.options.requestReceiveTimeoutMs);
+        this.options.requestReceiveTimeoutMs, address);
       connectionBufferedRequestBytes += chunkReservation;
       let frames: Uint8Array[];
       try {
@@ -235,7 +242,7 @@ export class KafkaBrokerConnectionManager {
         throw new Error('Kafka request frames exceed the aggregate request buffer limit');
       }
       await this.reserveBufferedRequestBytes(frameOverheadBytes, abortController.signal,
-        this.options.requestReceiveTimeoutMs);
+        this.options.requestReceiveTimeoutMs, address);
       connectionBufferedRequestBytes += frameOverheadBytes;
       for (const frame of frames) {
         const frameReservation = (frame.byteLength + 4) * 2 + bufferedRequestFrameOverheadBytes;
@@ -284,14 +291,14 @@ export class KafkaBrokerConnectionManager {
             awaitedWaitMs: 0,
             reserveResponseBytes: async (bytes) => {
               const waitStartedAt = performance.now();
-              await this.reserveBufferedResponseBytes(bytes, abortController.signal);
+              await this.reserveBufferedResponseBytes(bytes, abortController.signal, address);
               quotaContext.awaitedWaitMs += performance.now() - waitStartedAt;
               responseMemoryBytes += bytes;
             },
             releaseResponseBytes: (bytes) => {
               const releasedBytes = Math.min(responseMemoryBytes, Math.max(0, bytes));
               responseMemoryBytes -= releasedBytes;
-              this.releaseBufferedResponseBytes(releasedBytes);
+              this.releaseBufferedResponseBytes(releasedBytes, address);
             },
           };
           const requestBytes = request.body.byteLength;
@@ -383,7 +390,7 @@ export class KafkaBrokerConnectionManager {
           queuedRequests -= 1;
           queuedRequestBytes -= frameReservation;
           connectionBufferedRequestBytes -= frameReservation;
-          this.releaseBufferedRequestBytes(frameReservation);
+          this.releaseBufferedRequestBytes(frameReservation, address);
           if (queuedRequests === 0 && !socket.destroyed && !this.options.isClosing()) {
             refreshIdleTimeout();
           }
@@ -497,9 +504,17 @@ export class KafkaBrokerConnectionManager {
     return (mappedIpv4 ?? remoteAddress) || '<unknown>';
   }
 
-  private reserveBufferedRequestBytes(bytes: number, signal: AbortSignal, timeoutMs: number): Promise<void> {
+  private reserveBufferedRequestBytes(
+    bytes: number,
+    signal: AbortSignal,
+    timeoutMs: number,
+    address = '',
+  ): Promise<void> {
     if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.options.maxBufferedRequestBytes) {
       return Promise.reject(new Error('Kafka request reservation exceeds the aggregate request buffer limit'));
+    }
+    if (bytes > this.options.maxBufferedRequestBytesPerIp) {
+      return Promise.reject(new Error('Kafka request reservation exceeds the per-IP request buffer limit'));
     }
     if (bytes === 0) {
       return Promise.resolve();
@@ -507,9 +522,8 @@ export class KafkaBrokerConnectionManager {
     if (signal.aborted) {
       return Promise.reject(new Error('Kafka request reservation was aborted'));
     }
-    if (this.requestBudgetWaiters.length === 0 &&
-      bytes <= this.options.maxBufferedRequestBytes - this.bufferedRequestBytesValue) {
-      this.bufferedRequestBytesValue += bytes;
+    if (this.requestBudgetWaiters.length === 0 && this.canReserveRequestBytes(bytes, address)) {
+      this.reserveRequestBytes(bytes, address);
       return Promise.resolve();
     }
     return new Promise((resolve, reject) => {
@@ -530,6 +544,7 @@ export class KafkaBrokerConnectionManager {
       const onAbort = (): void => rejectWaiter(new Error('Kafka request reservation was aborted'));
       const waiter: KafkaRequestBudgetWaiter = {
         bytes,
+        address,
         signal,
         resolve,
         reject,
@@ -552,31 +567,66 @@ export class KafkaBrokerConnectionManager {
     });
   }
 
-  private releaseBufferedRequestBytes(bytes: number): void {
-    this.bufferedRequestBytesValue = Math.max(0, this.bufferedRequestBytesValue - bytes);
+  private releaseBufferedRequestBytes(bytes: number, address = ''): void {
+    const releasedBytes = Math.min(this.bufferedRequestBytesValue, Math.max(0, bytes));
+    this.bufferedRequestBytesValue -= releasedBytes;
+    this.releaseAddressBytes(this.bufferedRequestBytesByAddress, address, releasedBytes);
     this.processRequestBudgetWaiters();
   }
 
   private processRequestBudgetWaiters(): void {
     while (this.requestBudgetWaiters.length > 0) {
-      const waiter = this.requestBudgetWaiters[0];
-      if (!waiter || waiter.bytes > this.options.maxBufferedRequestBytes - this.bufferedRequestBytesValue) {
+      const blockedAddresses = new Set<string>();
+      let grantIndex = -1;
+      for (let index = 0; index < this.requestBudgetWaiters.length; index += 1) {
+        const waiter = this.requestBudgetWaiters[index];
+        if (!waiter || blockedAddresses.has(waiter.address)) {
+          continue;
+        }
+        if (waiter.bytes > this.options.maxBufferedRequestBytes - this.bufferedRequestBytesValue) {
+          return;
+        }
+        if (waiter.bytes > this.options.maxBufferedRequestBytesPerIp -
+          (this.bufferedRequestBytesByAddress.get(waiter.address) ?? 0)) {
+          blockedAddresses.add(waiter.address);
+          continue;
+        }
+        grantIndex = index;
+        break;
+      }
+      if (grantIndex < 0) {
         return;
       }
-      this.requestBudgetWaiters.shift();
+      const [waiter] = this.requestBudgetWaiters.splice(grantIndex, 1);
+      if (!waiter) {
+        return;
+      }
       if (waiter.timeout !== undefined) {
         clearTimeout(waiter.timeout);
         waiter.timeout = undefined;
       }
       waiter.signal.removeEventListener('abort', waiter.onAbort);
-      this.bufferedRequestBytesValue += waiter.bytes;
+      this.reserveRequestBytes(waiter.bytes, waiter.address);
       waiter.resolve();
     }
   }
 
-  private reserveBufferedResponseBytes(bytes: number, signal: AbortSignal): Promise<void> {
+  private canReserveRequestBytes(bytes: number, address: string): boolean {
+    return bytes <= this.options.maxBufferedRequestBytes - this.bufferedRequestBytesValue &&
+      bytes <= this.options.maxBufferedRequestBytesPerIp - (this.bufferedRequestBytesByAddress.get(address) ?? 0);
+  }
+
+  private reserveRequestBytes(bytes: number, address: string): void {
+    this.bufferedRequestBytesValue += bytes;
+    this.bufferedRequestBytesByAddress.set(address, (this.bufferedRequestBytesByAddress.get(address) ?? 0) + bytes);
+  }
+
+  private reserveBufferedResponseBytes(bytes: number, signal: AbortSignal, address = ''): Promise<void> {
     if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.options.maxBufferedResponseBytes) {
       return Promise.reject(new Error('Kafka response reservation exceeds the aggregate response budget'));
+    }
+    if (bytes > this.options.maxBufferedResponseBytesPerIp) {
+      return Promise.reject(new Error('Kafka response reservation exceeds the per-IP response buffer limit'));
     }
     if (bytes === 0) {
       return Promise.resolve();
@@ -584,9 +634,8 @@ export class KafkaBrokerConnectionManager {
     if (signal.aborted) {
       return Promise.reject(new Error('Kafka response reservation was aborted'));
     }
-    if (this.responseBudgetWaiters.length === 0 &&
-      bytes <= this.options.maxBufferedResponseBytes - this.bufferedResponseBytesValue) {
-      this.bufferedResponseBytesValue += bytes;
+    if (this.responseBudgetWaiters.length === 0 && this.canReserveResponseBytes(bytes, address)) {
+      this.reserveResponseBytes(bytes, address);
       return Promise.resolve();
     }
     return new Promise((resolve, reject) => {
@@ -601,7 +650,7 @@ export class KafkaBrokerConnectionManager {
         this.processResponseBudgetWaiters();
       };
       const onAbort = (): void => rejectWaiter(new Error('Kafka response reservation was aborted'));
-      const waiter: KafkaResponseBudgetWaiter = { bytes, signal, resolve, reject, onAbort };
+      const waiter: KafkaResponseBudgetWaiter = { bytes, address, signal, resolve, reject, onAbort };
       this.responseBudgetWaiters.push(waiter);
       signal.addEventListener('abort', onAbort, { once: true });
       if (signal.aborted) {
@@ -612,21 +661,62 @@ export class KafkaBrokerConnectionManager {
     });
   }
 
-  private releaseBufferedResponseBytes(bytes: number): void {
-    this.bufferedResponseBytesValue = Math.max(0, this.bufferedResponseBytesValue - bytes);
+  private releaseBufferedResponseBytes(bytes: number, address = ''): void {
+    const releasedBytes = Math.min(this.bufferedResponseBytesValue, Math.max(0, bytes));
+    this.bufferedResponseBytesValue -= releasedBytes;
+    this.releaseAddressBytes(this.bufferedResponseBytesByAddress, address, releasedBytes);
     this.processResponseBudgetWaiters();
   }
 
   private processResponseBudgetWaiters(): void {
     while (this.responseBudgetWaiters.length > 0) {
-      const waiter = this.responseBudgetWaiters[0];
-      if (!waiter || waiter.bytes > this.options.maxBufferedResponseBytes - this.bufferedResponseBytesValue) {
+      const blockedAddresses = new Set<string>();
+      let grantIndex = -1;
+      for (let index = 0; index < this.responseBudgetWaiters.length; index += 1) {
+        const waiter = this.responseBudgetWaiters[index];
+        if (!waiter || blockedAddresses.has(waiter.address)) {
+          continue;
+        }
+        if (waiter.bytes > this.options.maxBufferedResponseBytes - this.bufferedResponseBytesValue) {
+          return;
+        }
+        if (waiter.bytes > this.options.maxBufferedResponseBytesPerIp -
+          (this.bufferedResponseBytesByAddress.get(waiter.address) ?? 0)) {
+          blockedAddresses.add(waiter.address);
+          continue;
+        }
+        grantIndex = index;
+        break;
+      }
+      if (grantIndex < 0) {
         return;
       }
-      this.responseBudgetWaiters.shift();
+      const [waiter] = this.responseBudgetWaiters.splice(grantIndex, 1);
+      if (!waiter) {
+        return;
+      }
       waiter.signal.removeEventListener('abort', waiter.onAbort);
-      this.bufferedResponseBytesValue += waiter.bytes;
+      this.reserveResponseBytes(waiter.bytes, waiter.address);
       waiter.resolve();
+    }
+  }
+
+  private canReserveResponseBytes(bytes: number, address: string): boolean {
+    return bytes <= this.options.maxBufferedResponseBytes - this.bufferedResponseBytesValue &&
+      bytes <= this.options.maxBufferedResponseBytesPerIp - (this.bufferedResponseBytesByAddress.get(address) ?? 0);
+  }
+
+  private reserveResponseBytes(bytes: number, address: string): void {
+    this.bufferedResponseBytesValue += bytes;
+    this.bufferedResponseBytesByAddress.set(address, (this.bufferedResponseBytesByAddress.get(address) ?? 0) + bytes);
+  }
+
+  private releaseAddressBytes(addressBytes: Map<string, number>, address: string, bytes: number): void {
+    const currentBytes = addressBytes.get(address) ?? 0;
+    if (currentBytes <= bytes) {
+      addressBytes.delete(address);
+    } else {
+      addressBytes.set(address, currentBytes - bytes);
     }
   }
 

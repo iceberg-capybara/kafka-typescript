@@ -5,10 +5,18 @@ import test from 'node:test';
 import { KafkaBrokerConnectionManager } from '../dist/broker/connection-manager.js';
 import { encodeRequestFrame } from '../dist/protocol/frame.js';
 
-function manager(maxBufferedResponseBytes = 10, maxBufferedRequestBytes = 10, requestReceiveTimeoutMs = 0) {
+function manager(
+  maxBufferedResponseBytes = 10,
+  maxBufferedRequestBytes = 10,
+  requestReceiveTimeoutMs = 0,
+  maxBufferedRequestBytesPerIp = maxBufferedRequestBytes,
+  maxBufferedResponseBytesPerIp = maxBufferedResponseBytes,
+) {
   return new KafkaBrokerConnectionManager({
     maxBufferedResponseBytes,
+    maxBufferedResponseBytesPerIp,
     maxBufferedRequestBytes,
+    maxBufferedRequestBytesPerIp,
     requestReceiveTimeoutMs,
     responseWriteTimeoutMs: 0,
   });
@@ -48,6 +56,29 @@ test('response capacity is granted to queued requests in FIFO order', async () =
   assert.equal(secondGranted, true);
   connectionManager.releaseBufferedResponseBytes(4);
   assert.equal(connectionManager.bufferedResponseBytesValue, 0);
+});
+
+test('per-IP response limits let another address progress past a saturated address', async () => {
+  const connectionManager = manager(20, 20, 0, 20, 10);
+  const signal = new AbortController().signal;
+  await connectionManager.reserveBufferedResponseBytes(8, signal, 'client-a');
+
+  let sameAddressGranted = false;
+  const sameAddress = connectionManager.reserveBufferedResponseBytes(3, signal, 'client-a').then(() => {
+    sameAddressGranted = true;
+  });
+  const otherAddress = connectionManager.reserveBufferedResponseBytes(10, signal, 'client-b');
+  await otherAddress;
+  assert.equal(sameAddressGranted, false);
+  assert.equal(connectionManager.bufferedResponseBytesValue, 18);
+
+  connectionManager.releaseBufferedResponseBytes(10, 'client-b');
+  connectionManager.releaseBufferedResponseBytes(8, 'client-a');
+  await sameAddress;
+  assert.equal(connectionManager.bufferedResponseBytesValue, 3);
+  connectionManager.releaseBufferedResponseBytes(3, 'client-a');
+  assert.equal(connectionManager.bufferedResponseBytesValue, 0);
+  assert.equal(connectionManager.bufferedResponseBytesByAddress.size, 0);
 });
 
 test('aborted response waiters leave the queue without changing reservations', async () => {
@@ -90,6 +121,43 @@ test('request capacity is granted to paused connections in FIFO order', async ()
   assert.equal(secondGranted, true);
   connectionManager.releaseBufferedRequestBytes(4);
   assert.equal(connectionManager.bufferedRequestBytesValue, 0);
+});
+
+test('per-IP request limits backpressure one address while another can use shared capacity', async () => {
+  const connectionManager = manager(20, 20, 0, 10, 20);
+  const signal = new AbortController().signal;
+  await connectionManager.reserveBufferedRequestBytes(8, signal, 0, 'client-a');
+
+  let sameAddressGranted = false;
+  const sameAddress = connectionManager.reserveBufferedRequestBytes(3, signal, 0, 'client-a').then(() => {
+    sameAddressGranted = true;
+  });
+  const otherAddress = connectionManager.reserveBufferedRequestBytes(10, signal, 0, 'client-b');
+  await otherAddress;
+  assert.equal(sameAddressGranted, false);
+  assert.equal(connectionManager.bufferedRequestBytesValue, 18);
+
+  connectionManager.releaseBufferedRequestBytes(10, 'client-b');
+  connectionManager.releaseBufferedRequestBytes(8, 'client-a');
+  await sameAddress;
+  assert.equal(connectionManager.bufferedRequestBytesValue, 3);
+  connectionManager.releaseBufferedRequestBytes(3, 'client-a');
+  assert.equal(connectionManager.bufferedRequestBytesValue, 0);
+  assert.equal(connectionManager.bufferedRequestBytesByAddress.size, 0);
+});
+
+test('reservations larger than a per-IP budget are rejected immediately', async () => {
+  const connectionManager = manager(10, 10, 0, 5, 5);
+  await assert.rejects(
+    connectionManager.reserveBufferedRequestBytes(6, new AbortController().signal, 0, 'client-a'),
+    /per-IP request buffer limit/u,
+  );
+  await assert.rejects(
+    connectionManager.reserveBufferedResponseBytes(6, new AbortController().signal, 'client-a'),
+    /per-IP response buffer limit/u,
+  );
+  assert.equal(connectionManager.bufferedRequestBytesValue, 0);
+  assert.equal(connectionManager.bufferedResponseBytesValue, 0);
 });
 
 test('aborted and timed out request budget waiters leave the queue', async () => {
@@ -138,7 +206,9 @@ test('a connection pauses for shared request capacity and resumes when it is rel
     maxRequestBytes: 1024,
     maxUnauthenticatedRequestBytes: 1024,
     maxBufferedRequestBytes: 2_500,
+    maxBufferedRequestBytesPerIp: 2_500,
     maxBufferedResponseBytes: 4_096,
+    maxBufferedResponseBytesPerIp: 4_096,
     maxResponseBytes: 4_096,
     responseWriteTimeoutMs: 100,
     maxConnections: 4,

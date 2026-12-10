@@ -105,9 +105,21 @@ const parsed = parseArgs({
       type: 'string',
       default: process.env.KAFKA_MAX_BUFFERED_REQUEST_BYTES ?? `${512 * 1024 * 1024}`,
     },
+    'max-buffered-request-bytes-per-ip': {
+      type: 'string',
+      ...(process.env.KAFKA_MAX_BUFFERED_REQUEST_BYTES_PER_IP === undefined ? {} : {
+        default: process.env.KAFKA_MAX_BUFFERED_REQUEST_BYTES_PER_IP,
+      }),
+    },
     'max-buffered-response-bytes': {
       type: 'string',
       default: process.env.KAFKA_MAX_BUFFERED_RESPONSE_BYTES ?? `${512 * 1024 * 1024}`,
+    },
+    'max-buffered-response-bytes-per-ip': {
+      type: 'string',
+      ...(process.env.KAFKA_MAX_BUFFERED_RESPONSE_BYTES_PER_IP === undefined ? {} : {
+        default: process.env.KAFKA_MAX_BUFFERED_RESPONSE_BYTES_PER_IP,
+      }),
     },
     'max-response-bytes': {
       type: 'string',
@@ -309,7 +321,9 @@ async function main(): Promise<void> {
       '  --max-request-bytes <number>     Maximum request frame size\n' +
       '  --max-unauthenticated-request-bytes <number> Maximum request size before SASL authentication (default: 1048576)\n' +
       '  --max-buffered-request-bytes <number> Aggregate in-flight request budget (default: 536870912)\n' +
+      '  --max-buffered-request-bytes-per-ip <number> Per-IP in-flight request budget (default: derived)\n' +
       '  --max-buffered-response-bytes <number> Aggregate in-flight response budget (default: 536870912)\n' +
+      '  --max-buffered-response-bytes-per-ip <number> Per-IP in-flight response budget (default: derived)\n' +
       '  --max-response-bytes <number>    Maximum response frame size\n' +
       '  --max-batch-bytes <number>       Maximum record batch size\n' +
       '  --max-connections <number>       Maximum simultaneous connections (default: 10000)\n' +
@@ -389,7 +403,19 @@ async function main(): Promise<void> {
       ),
     }),
     maxBufferedRequestBytes: integerOption('max-buffered-request-bytes', values['max-buffered-request-bytes']),
+    ...(values['max-buffered-request-bytes-per-ip'] === undefined ? {} : {
+      maxBufferedRequestBytesPerIp: integerOption(
+        'max-buffered-request-bytes-per-ip',
+        values['max-buffered-request-bytes-per-ip'],
+      ),
+    }),
     maxBufferedResponseBytes: integerOption('max-buffered-response-bytes', values['max-buffered-response-bytes']),
+    ...(values['max-buffered-response-bytes-per-ip'] === undefined ? {} : {
+      maxBufferedResponseBytesPerIp: integerOption(
+        'max-buffered-response-bytes-per-ip',
+        values['max-buffered-response-bytes-per-ip'],
+      ),
+    }),
     maxResponseBytes: integerOption('max-response-bytes', values['max-response-bytes']),
     maxBatchBytes: integerOption('max-batch-bytes', values['max-batch-bytes']),
     maxConnections: integerOption('max-connections', values['max-connections']),

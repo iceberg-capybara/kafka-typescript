@@ -88,6 +88,7 @@ import { KafkaLogManager, type KafkaTopicPartitionMetadata } from '../storage/lo
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import { emitKafkaLog, type KafkaLogHandler } from '../observability.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
+import { defaultPerIpRequestBufferBytes, defaultPerIpResponseBufferBytes } from './resource-limits.js';
 import { KafkaProducerIdManager } from '../storage/producer-id-manager.js';
 import { KafkaTransactionManager, type KafkaTransactionMarkerDispatch } from '../storage/transaction-manager.js';
 import { transactionStatePartition } from '../protocol/transaction-state.js';
@@ -371,7 +372,9 @@ export interface KafkaBrokerServerOptions {
   readonly maxRequestBytes?: number;
   readonly maxUnauthenticatedRequestBytes?: number;
   readonly maxBufferedRequestBytes?: number;
+  readonly maxBufferedRequestBytesPerIp?: number;
   readonly maxBufferedResponseBytes?: number;
+  readonly maxBufferedResponseBytesPerIp?: number;
   readonly maxResponseBytes?: number;
   readonly maxBatchBytes?: number;
   readonly maxConnections?: number;
@@ -603,7 +606,9 @@ export class KafkaBrokerServer {
   private readonly maxRequestBytes: number;
   private readonly maxUnauthenticatedRequestBytes: number;
   private readonly maxBufferedRequestBytes: number;
+  private readonly maxBufferedRequestBytesPerIp: number;
   private readonly maxBufferedResponseBytes: number;
+  private readonly maxBufferedResponseBytesPerIp: number;
   private readonly maxResponseBytes: number;
   private readonly maxBatchBytes: number;
   private readonly maxConnections: number;
@@ -719,8 +724,12 @@ export class KafkaBrokerServer {
     this.maxUnauthenticatedRequestBytes = options.maxUnauthenticatedRequestBytes ??
       Math.min(defaultMaxUnauthenticatedRequestBytes, this.maxRequestBytes);
     this.maxBufferedRequestBytes = options.maxBufferedRequestBytes ?? defaultMaxBufferedRequestBytes;
+    this.maxBufferedRequestBytesPerIp = options.maxBufferedRequestBytesPerIp ??
+      defaultPerIpRequestBufferBytes(this.maxBufferedRequestBytes, this.maxRequestBytes);
     this.maxBufferedResponseBytes = options.maxBufferedResponseBytes ?? defaultMaxBufferedResponseBytes;
     this.maxResponseBytes = options.maxResponseBytes ?? defaultMaxResponseBytes;
+    this.maxBufferedResponseBytesPerIp = options.maxBufferedResponseBytesPerIp ??
+      defaultPerIpResponseBufferBytes(this.maxBufferedResponseBytes, this.fetchResponseReservationBytes());
     this.maxBatchBytes = options.maxBatchBytes ?? defaultMaxRequestBytes;
     this.maxConnections = options.maxConnections ?? defaultMaxConnections;
     this.maxConnectionsPerIp = options.maxConnectionsPerIp ?? defaultMaxConnectionsPerIp;
@@ -954,9 +963,21 @@ export class KafkaBrokerServer {
       this.maxBufferedRequestBytes > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka aggregate buffered request limit must be a positive INT32');
     }
+    if (!Number.isSafeInteger(this.maxBufferedRequestBytesPerIp) || this.maxBufferedRequestBytesPerIp < 1 ||
+      this.maxBufferedRequestBytesPerIp > this.maxBufferedRequestBytes) {
+      throw new KafkaProtocolError(
+        'Kafka per-IP buffered request limit must be a positive INT32 no greater than the aggregate limit',
+      );
+    }
     if (!Number.isSafeInteger(this.maxBufferedResponseBytes) || this.maxBufferedResponseBytes < 1 ||
       this.maxBufferedResponseBytes > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka aggregate buffered response limit must be a positive INT32');
+    }
+    if (!Number.isSafeInteger(this.maxBufferedResponseBytesPerIp) || this.maxBufferedResponseBytesPerIp < 1 ||
+      this.maxBufferedResponseBytesPerIp > this.maxBufferedResponseBytes) {
+      throw new KafkaProtocolError(
+        'Kafka per-IP buffered response limit must be a positive INT32 no greater than the aggregate limit',
+      );
     }
     if (!Number.isSafeInteger(this.maxResponseBytes) || this.maxResponseBytes < 1 ||
       this.maxResponseBytes > 0x7fff_ffff) {
@@ -1039,7 +1060,9 @@ export class KafkaBrokerServer {
       maxRequestBytes: this.maxRequestBytes,
       maxUnauthenticatedRequestBytes: this.maxUnauthenticatedRequestBytes,
       maxBufferedRequestBytes: this.maxBufferedRequestBytes,
+      maxBufferedRequestBytesPerIp: this.maxBufferedRequestBytesPerIp,
       maxBufferedResponseBytes: this.maxBufferedResponseBytes,
+      maxBufferedResponseBytesPerIp: this.maxBufferedResponseBytesPerIp,
       maxResponseBytes: this.maxResponseBytes,
       maxConnections: this.maxConnections,
       maxConnectionsPerIp: this.maxConnectionsPerIp,
