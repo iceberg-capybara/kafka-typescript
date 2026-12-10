@@ -112,9 +112,10 @@ environment variables.
 
 Small concurrent appends can share a data sync during the configured delay.
 With the default 1 ms setting, record sets of 8 KiB or larger bypass that delay
-for lower latency. Acknowledgements wait until their record data is synced.
-Set the delay to `0` to sync each append immediately, or choose a longer delay
-to extend batching across larger record sets.
+for lower latency, while appends arriving together can still share one write
+and sync. Acknowledgements wait until their record data is synced. Set the
+delay to `0` to sync each append immediately, or choose a longer delay to
+extend batching across larger record sets.
 
 Clean shutdowns persist CRC-protected batch indexes and segment metadata.
 Startup uses these checkpoints to restore batch, timestamp, producer, and

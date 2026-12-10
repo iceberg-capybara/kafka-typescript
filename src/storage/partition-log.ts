@@ -127,6 +127,7 @@ interface PendingAppendRequest {
 
 interface PendingAppendGroup {
   readonly leaderEpoch: number | undefined;
+  readonly windowMs: number;
   readonly requests: PendingAppendRequest[];
   byteLength: number;
   sealed: boolean;
@@ -1465,10 +1466,10 @@ export class KafkaPartitionLog {
     if (offsetSpan !== undefined) {
       if (recordSet.byteLength >= appendBatchWindowBypassBytes &&
         (this.options.appendBatchWindowMs ?? 0) <= 1) {
-        this.sealPendingAppendGroup();
-        const operation = this.appendTail.then(() => this.appendBatches(recordSet, true, leaderEpoch, false, true));
-        this.appendTail = operation.then(() => undefined, () => undefined);
-        return operation;
+        if (this.pendingAppendGroup?.windowMs !== 0) {
+          this.sealPendingAppendGroup();
+        }
+        return this.enqueueBatchedAppend(recordSet, leaderEpoch, offsetSpan, 0);
       }
       return this.enqueueBatchedAppend(recordSet, leaderEpoch, offsetSpan);
     }
@@ -1526,6 +1527,7 @@ export class KafkaPartitionLog {
     recordSet: Uint8Array,
     leaderEpoch: number | undefined,
     offsetSpan: bigint,
+    windowMs = this.options.appendBatchWindowMs ?? 0,
   ): Promise<bigint> {
     let group = this.pendingAppendGroup;
     if (!group || group.sealed || group.leaderEpoch !== leaderEpoch ||
@@ -1534,6 +1536,7 @@ export class KafkaPartitionLog {
       this.sealPendingAppendGroup();
       group = {
         leaderEpoch,
+        windowMs,
         requests: [],
         byteLength: 0,
         sealed: false,
@@ -1541,12 +1544,11 @@ export class KafkaPartitionLog {
       const createdGroup = group;
       this.pendingAppendGroup = createdGroup;
       const operation = this.appendTail.then(async () => {
-        const windowMs = this.options.appendBatchWindowMs ?? 0;
         await new Promise<void>((resolve) => {
-          if (windowMs === 0) {
+          if (createdGroup.windowMs === 0) {
             setImmediate(resolve);
           } else {
-            setTimeout(resolve, windowMs);
+            setTimeout(resolve, createdGroup.windowMs);
           }
         });
         createdGroup.sealed = true;

@@ -98,7 +98,7 @@ test('partition log batches appends that arrive on different turns inside the co
   assert.equal(log.logEndOffset, 2n);
 });
 
-test('partition log bypasses the default append window for large record sets', async (t) => {
+test('partition log coalesces large record sets without the default append delay', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-large-append-'));
   const logs = [];
   t.after(async () => {
@@ -113,25 +113,28 @@ test('partition log bypasses the default append window for large record sets', a
   })), 1_000_000);
   assert.ok(recordSet.byteLength >= 8 * 1024);
 
-  for (const { appendBatchWindowMs, shouldBypassWindow } of [
-    { appendBatchWindowMs: 1, shouldBypassWindow: true },
-    { appendBatchWindowMs: 100, shouldBypassWindow: false },
+  for (const { appendBatchWindowMs, effectiveWindowMs } of [
+    { appendBatchWindowMs: 1, effectiveWindowMs: 0 },
+    { appendBatchWindowMs: 100, effectiveWindowMs: 100 },
   ]) {
+    let syncCalls = 0;
     let appendWindowElapsed;
     const log = await KafkaPartitionLog.open(options(join(root, `window-${appendBatchWindowMs}.log`), {
       logSegmentBytes: 1_000_000,
       appendBatchWindowMs,
     }), async (files, windowElapsed) => {
+      syncCalls += 1;
       appendWindowElapsed = windowElapsed;
       await Promise.all(files.map((file) => file.datasync()));
     });
     logs.push(log);
 
-    const operation = log.append(recordSet);
-    assert.equal(log.pendingAppendGroup === undefined, shouldBypassWindow);
-    assert.equal(await operation, 0n);
+    const appends = [log.append(recordSet), log.append(recordSet)];
+    assert.equal(log.pendingAppendGroup?.windowMs, effectiveWindowMs);
+    assert.deepEqual(await Promise.all(appends), [0n, 100n]);
+    assert.equal(syncCalls, 1);
     assert.equal(appendWindowElapsed, true);
-    assert.equal(log.logEndOffset, 100n);
+    assert.equal(log.logEndOffset, 200n);
   }
 });
 
