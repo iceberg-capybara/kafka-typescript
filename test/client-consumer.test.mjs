@@ -1723,6 +1723,14 @@ test('consumer skips missing partition positions and ignores reset results after
 });
 
 test('consumer retries transient coordinator lookup errors within the session timeout', async (t) => {
+  let clockMs = 0;
+  t.mock.method(Date, 'now', () => clockMs);
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+    clockMs += Number(delay ?? 0);
+    queueMicrotask(() => callback(...args));
+    return {};
+  });
+
   let attempts = 0;
   const consumer = new KafkaConsumer({
     async requestBootstrapBroker() {
@@ -1743,13 +1751,6 @@ test('consumer retries transient coordinator lookup errors within the session ti
     },
   }, { groupId: 'missing-coordinator', sessionTimeoutMs: 30, heartbeatIntervalMs: 10 });
 
-  let clockMs = 0;
-  t.mock.method(Date, 'now', () => clockMs);
-  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
-    clockMs += Number(delay ?? 0);
-    queueMicrotask(() => callback(...args));
-    return {};
-  });
   const unavailableLookup = unavailable.findCoordinator();
   await assert.rejects(unavailableLookup,
     (error) => error instanceof KafkaBrokerError && error.errorCode === 15);
