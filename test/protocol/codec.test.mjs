@@ -168,6 +168,18 @@ test('compact strings and tagged fields match Kafka wire reference bytes', () =>
   decoder.expectEnd();
 });
 
+test('raw byte reads preserve copies and expose an explicit input-backed view', () => {
+  const bytes = Uint8Array.of(1, 2, 3, 4);
+  const copied = new KafkaDecoder(bytes).readRawBytes(2);
+  const viewed = new KafkaDecoder(bytes).readRawBytesView(2);
+
+  bytes[0] = 9;
+  assert.deepEqual(copied, Uint8Array.of(1, 2));
+  assert.deepEqual(viewed, Uint8Array.of(9, 2));
+  assert.throws(() => new KafkaDecoder(bytes).readRawBytesView(-1), KafkaProtocolError);
+  assert.throws(() => new KafkaDecoder(bytes).readRawBytesView(5), KafkaProtocolError);
+});
+
 test('decoder rejects truncated and invalid fields with protocol errors', () => {
   assert.throws(() => new KafkaDecoder(Uint8Array.of(0, 0)).readInt32(), KafkaProtocolError);
   assert.throws(() => new KafkaDecoder(Uint8Array.of(0xff, 0xff)).readString(), KafkaProtocolError);

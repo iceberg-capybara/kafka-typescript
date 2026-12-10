@@ -248,7 +248,7 @@ export function decodeRecordSetWithPosition(
       }
       throw new KafkaProtocolError(`Kafka record batch has invalid length ${batchLength}`);
     }
-    const batchBytes = decoder.readRawBytes(batchLength);
+    const batchBytes = decoder.readRawBytesView(batchLength);
     const batch = new KafkaDecoder(batchBytes);
     const leaderEpoch = batch.readInt32();
     const magic = batch.readInt8();
@@ -301,13 +301,12 @@ export function decodeRecordSetWithPosition(
           `Kafka record batch uses unsupported compression codec ${compressionType}`,
         );
       }
-      batch.readRawBytes(batch.remaining);
-      batch.expectEnd('Kafka record batch');
       batches.push(decodedBatch);
       continue;
     }
-    const recordBytes = decompressRecords(compressionType, batch.readRawBytes(batch.remaining));
-    batch.expectEnd('Kafka record batch');
+    const recordPayloadStart = batchBytes.byteLength - batch.remaining;
+    const recordPayload = batchBytes.subarray(recordPayloadStart);
+    const recordBytes = decompressRecords(compressionType, recordPayload);
     const recordDecoder = new KafkaDecoder(recordBytes);
     const logAppendTime = (attributes & 0x08) !== 0;
     let controlRecordType: number | undefined;
@@ -318,7 +317,7 @@ export function decodeRecordSetWithPosition(
         throw new KafkaProtocolError('Kafka record has a negative length');
       }
       const record = decodeRecord(
-        recordDecoder.readRawBytes(recordLength),
+        recordDecoder.readRawBytesView(recordLength),
         baseOffset,
         baseTimestamp,
         maxTimestamp,

@@ -417,6 +417,17 @@ export class KafkaDecoder {
     return value;
   }
 
+  /** Returns bytes backed by the decoder input instead of copying them. */
+  readRawBytesView(length: number): Uint8Array {
+    if (!Number.isSafeInteger(length) || length < 0) {
+      throw new KafkaProtocolError('Byte length must be a non-negative integer');
+    }
+    this.ensureReadable(length);
+    const value = this.bytes.subarray(this.position, this.position + length);
+    this.position += length;
+    return value;
+  }
+
   readBytes(): Uint8Array {
     const length = this.readInt32();
     if (length < 0) {
