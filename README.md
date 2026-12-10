@@ -6,6 +6,17 @@ Run a Kafka broker in Node.js, or use the TypeScript client to produce and
 consume records on an existing Kafka cluster. The broker stores records on
 disk and manages cluster metadata with Kafka's KRaft protocol.
 
+## Install
+
+Install the published v0.1.0 package in a Node.js project:
+
+```sh
+npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.1.0/kafka-typescript-0.1.0.tgz
+```
+
+The package includes the broker and storage commands, client APIs, and protocol
+codecs. The quickstart below starts a broker from this checkout.
+
 ## Quickstart
 
 Use Node.js 22.15 or later. From this repository, install the dependencies,

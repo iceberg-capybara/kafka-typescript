@@ -14,10 +14,15 @@ On this page
 
 ## Connect to a broker
 
-To use this checkout in another Node.js project, run `npm ci` and `npm pack`
-here. In your application, run
-`npm install /path/to/kafka-typescript-0.1.0.tgz` with the path to the archive
-printed by `npm pack`.
+Install the published v0.1.0 package in your application with:
+
+```sh
+npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.1.0/kafka-typescript-0.1.0.tgz
+```
+
+To install from this checkout, run `npm ci` and `npm pack` here. In your
+application, run `npm install /path/to/kafka-typescript-0.1.0.tgz` with the
+path to the archive printed by `npm pack`.
 
 Give the client one or more broker addresses to bootstrap. The client
 discovers partition leaders and group coordinators from the cluster.
