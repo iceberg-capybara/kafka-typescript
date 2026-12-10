@@ -36,6 +36,11 @@ import { encodeRecordBatch } from '../protocol/produce.js';
 import { encodeKafkaLeaderChangeControlRecord } from '../raft/control-record.js';
 import { KafkaAppendSyncCoordinator } from './append-sync-coordinator.js';
 import {
+  compactCommittedHistory,
+  KafkaTopicPartitionMetadataHistory,
+} from './metadata-history.js';
+import type { KafkaCommittedTopicMetadata } from './metadata-history.js';
+import {
   decodeKafkaVotersRecord,
   encodeKafkaControlRecordKey,
   encodeKafkaVotersRecord,
@@ -237,23 +242,6 @@ interface KafkaDelegationTokenHistoryEntry {
   readonly endOffset: bigint;
 }
 
-interface KafkaTopicMetadataHistoryEntry {
-  readonly topicId: string | null;
-  readonly configs: ReadonlyMap<string, string>;
-  readonly endOffset: bigint;
-}
-
-interface KafkaCommittedTopicMetadata {
-  readonly topicId: string;
-  readonly configs: ReadonlyMap<string, string>;
-  readonly endOffset: bigint;
-}
-
-interface KafkaPartitionMetadataHistoryEntry {
-  readonly record: KafkaPartitionRecord;
-  readonly endOffset: bigint;
-}
-
 const legacyMetadataFile = 'metadata.json';
 const defaultLogSegmentBytes = 1024 * 1024 * 1024;
 const defaultLogSegmentMs = 604_800_000n;
@@ -282,25 +270,6 @@ const internalTopicsWithDefaultCompaction = new Set([
   '__transaction_state',
 ]);
 
-function compactCommittedHistory<T extends { readonly endOffset: bigint }>(
-  history: T[],
-  committedOffset: bigint,
-): T[] {
-  let low = 0;
-  let high = history.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    const entry = history[middle];
-    if (entry && entry.endOffset <= committedOffset) {
-      low = middle + 1;
-    } else {
-      high = middle;
-    }
-  }
-  const latestCommittedIndex = low - 1;
-  return latestCommittedIndex > 0 ? history.slice(latestCommittedIndex) : history;
-}
-
 export class KafkaLogManager {
   private readonly appendSyncCoordinator: KafkaAppendSyncCoordinator;
   private readonly topics = new Map<string, readonly (KafkaPartitionLog | undefined)[]>();
@@ -312,14 +281,10 @@ export class KafkaLogManager {
   private readonly unavailablePartitionPaths = new Map<string, string>();
   private readonly topicMetadataEndOffsets = new Map<string, bigint>();
   private readonly topicConfigs = new Map<string, Map<string, string>>();
-  private readonly topicMetadataHistory = new Map<string, KafkaTopicMetadataHistoryEntry[]>();
+  private readonly topicPartitionMetadataHistory = new KafkaTopicPartitionMetadataHistory();
   private readonly clientMetricsConfigHistory = new Map<
     string,
     Map<string, KafkaClientMetricsConfigHistoryEntry[]>
-  >();
-  private readonly partitionMetadataHistory = new Map<
-    string,
-    Map<number, KafkaPartitionMetadataHistoryEntry[]>
   >();
   private readonly scramCredentialHistory = new Map<string, KafkaScramCredentialHistoryEntry[]>();
   private readonly aclHistory = new Map<string, KafkaAclHistoryEntry[]>();
@@ -478,7 +443,7 @@ export class KafkaLogManager {
   }
 
   listTopics(): readonly { readonly name: string; readonly partitions: readonly (KafkaPartitionLog | undefined)[] }[] {
-    return [...this.topicMetadataHistory.keys()]
+    return [...this.topicPartitionMetadataHistory.topicNames()]
       .filter((name) => this.isTopicMetadataCommitted(name))
       .sort((left, right) => left.localeCompare(right))
       .map((name) => ({ name, partitions: this.getTopic(name) ?? [] }));
@@ -1001,7 +966,7 @@ export class KafkaLogManager {
   }
 
   getTopicName(topicId: string): string | undefined {
-    for (const name of this.topicMetadataHistory.keys()) {
+    for (const name of this.topicPartitionMetadataHistory.topicNames()) {
       if (this.committedTopicMetadata(name)?.topicId === topicId) {
         return name;
       }
@@ -1011,7 +976,7 @@ export class KafkaLogManager {
 
   getCommittedPartitionRecords(): readonly KafkaPartitionRecord[] {
     const records: KafkaPartitionRecord[] = [];
-    for (const [name] of this.topicMetadataHistory) {
+    for (const name of this.topicPartitionMetadataHistory.topicNames()) {
       const topicMetadata = this.committedTopicMetadata(name);
       if (topicMetadata) {
         for (const record of this.committedPartitionRecordsForTopic(name, topicMetadata.topicId)) {
@@ -2524,9 +2489,8 @@ export class KafkaLogManager {
     this.topicMetadataEndOffsets.clear();
     this.topicConfigs.clear();
     this.unavailablePartitionPaths.clear();
-    this.topicMetadataHistory.clear();
+    this.topicPartitionMetadataHistory.clear();
     this.clientMetricsConfigHistory.clear();
-    this.partitionMetadataHistory.clear();
     this.pendingTopicDeletes.clear();
     this.pendingDirectoryMoves.clear();
     this.futureLogs.clear();
@@ -2664,7 +2628,8 @@ export class KafkaLogManager {
         yield registration;
       }
     }
-    for (const name of [...this.topicMetadataHistory.keys()].sort((left, right) => left.localeCompare(right))) {
+    for (const name of [...this.topicPartitionMetadataHistory.topicNames()]
+      .sort((left, right) => left.localeCompare(right))) {
       const metadata = this.committedTopicMetadata(name);
       if (!metadata) {
         continue;
@@ -2762,7 +2727,7 @@ export class KafkaLogManager {
     for (const record of snapshot.records) {
       this.applyMetadataRecord(record, candidate.endOffset);
     }
-    for (const name of this.topicMetadataHistory.keys()) {
+    for (const name of this.topicPartitionMetadataHistory.topicNames()) {
       if (this.committedTopicMetadata(name)) {
         this.topicMetadataEndOffsets.set(name, candidate.endOffset);
       }
@@ -3332,7 +3297,7 @@ export class KafkaLogManager {
   }
 
   private async openLocalTopicPartitions(): Promise<void> {
-    const topicNames = new Set([...this.topicMetadataHistory.keys(), ...this.topics.keys()]);
+    const topicNames = new Set([...this.topicPartitionMetadataHistory.topicNames(), ...this.topics.keys()]);
     for (const name of topicNames) {
       const topicMetadata = this.committedTopicMetadata(name);
       let current = this.topics.get(name) ?? [];
@@ -4105,25 +4070,11 @@ export class KafkaLogManager {
   }
 
   private committedTopicMetadata(name: string): KafkaCommittedTopicMetadata | undefined {
-    const history = this.topicMetadataHistory.get(name);
-    if (!history) {
+    if ([...this.pendingTopicDeletes.values()].some((deletion) =>
+      deletion.name === name && deletion.offset > this.metadataLogHighWatermarkValue)) {
       return undefined;
     }
-    for (let index = history.length - 1; index >= 0; index -= 1) {
-      const entry = history[index];
-      if (!entry || entry.endOffset > this.committedMetadataViewOffset) {
-        continue;
-      }
-      if (entry.topicId === null) {
-        return undefined;
-      }
-      if ([...this.pendingTopicDeletes.values()].some((deletion) =>
-        deletion.name === name && deletion.offset > this.metadataLogHighWatermarkValue)) {
-        return undefined;
-      }
-      return { topicId: entry.topicId, configs: entry.configs, endOffset: entry.endOffset };
-    }
-    return undefined;
+    return this.topicPartitionMetadataHistory.getCommittedTopic(name, this.committedMetadataViewOffset);
   }
 
   private committedPartitionRecord(
@@ -4131,57 +4082,34 @@ export class KafkaLogManager {
     partitionId: number,
     topicId: string,
   ): KafkaPartitionRecord | undefined {
-    const history = this.partitionMetadataHistory.get(name)?.get(partitionId);
-    if (!history) {
-      return undefined;
-    }
-    for (let index = history.length - 1; index >= 0; index -= 1) {
-      const entry = history[index];
-      if (entry && entry.endOffset <= this.committedMetadataViewOffset && entry.record.topicId === topicId) {
-        return entry.record;
-      }
-    }
-    return undefined;
+    return this.topicPartitionMetadataHistory.getCommittedPartition(
+      name,
+      partitionId,
+      topicId,
+      this.committedMetadataViewOffset,
+    );
   }
 
   private committedPartitionRecordsForTopic(name: string, topicId: string): KafkaPartitionRecord[] {
-    const partitions = this.partitionMetadataHistory.get(name);
-    if (!partitions) {
-      return [];
-    }
-    return [...partitions.keys()]
-      .sort((left, right) => left - right)
-      .flatMap((partitionId) => {
-        const record = this.committedPartitionRecord(name, partitionId, topicId);
-        return record === undefined ? [] : [record];
-      });
+    return this.topicPartitionMetadataHistory.getCommittedPartitions(
+      name,
+      topicId,
+      this.committedMetadataViewOffset,
+    );
   }
 
   private *committedPartitionRecordsForTopicInOrder(name: string, topicId: string): Generator<KafkaPartitionRecord> {
-    const partitions = this.partitionMetadataHistory.get(name);
-    if (!partitions) {
-      return;
-    }
-    for (const partitionId of [...partitions.keys()].sort((left, right) => left - right)) {
-      const record = this.committedPartitionRecord(name, partitionId, topicId);
-      if (record) {
-        yield record;
-      }
-    }
+    yield* this.committedPartitionRecordsForTopic(name, topicId);
   }
 
   private recordTopicMetadata(name: string, endOffset: bigint, topicId = this.topicIds.get(name) ?? null): void {
-    let history = this.topicMetadataHistory.get(name);
-    if (!history) {
-      history = [];
-      this.topicMetadataHistory.set(name, history);
-    }
-    history.push({
+    this.topicPartitionMetadataHistory.recordTopic(
+      name,
       topicId,
-      configs: new Map(this.topicConfigs.get(name)),
+      this.topicConfigs.get(name),
       endOffset,
-    });
-    this.topicMetadataHistory.set(name, compactCommittedHistory(history, this.committedMetadataViewOffset));
+      this.committedMetadataViewOffset,
+    );
   }
 
   private recordPartitionMetadata(record: KafkaPartitionRecord, endOffset: bigint): void {
@@ -4189,29 +4117,16 @@ export class KafkaLogManager {
     if (name === undefined) {
       throw new KafkaProtocolError(`Kafka partition metadata references unknown topic ID ${record.topicId}`);
     }
-    let partitions = this.partitionMetadataHistory.get(name);
-    if (!partitions) {
-      partitions = new Map();
-      this.partitionMetadataHistory.set(name, partitions);
-    }
-    let history = partitions.get(record.partitionId);
-    if (!history) {
-      history = [];
-      partitions.set(record.partitionId, history);
-    }
-    history.push({ record, endOffset });
-    partitions.set(record.partitionId, compactCommittedHistory(history, this.committedMetadataViewOffset));
+    this.topicPartitionMetadataHistory.recordPartition(
+      name,
+      record,
+      endOffset,
+      this.committedMetadataViewOffset,
+    );
   }
 
   private compactCommittedMetadataHistories(): void {
-    for (const [name, history] of this.topicMetadataHistory) {
-      this.topicMetadataHistory.set(name, compactCommittedHistory(history, this.committedMetadataViewOffset));
-    }
-    for (const partitions of this.partitionMetadataHistory.values()) {
-      for (const [partitionId, history] of partitions) {
-        partitions.set(partitionId, compactCommittedHistory(history, this.committedMetadataViewOffset));
-      }
-    }
+    this.topicPartitionMetadataHistory.compact(this.committedMetadataViewOffset);
     for (const [name, history] of this.featureLevelHistory) {
       this.featureLevelHistory.set(name, compactCommittedHistory(history, this.committedMetadataViewOffset));
     }
