@@ -123,6 +123,33 @@ test('Record batches decode values, headers, tombstones, positions, and producer
   assert.equal(logAppendTime.records[0]?.timestamp, 110n);
 });
 
+test('Record batch encoder writes exact record lengths across varint boundaries', () => {
+  const bytes127 = new Uint8Array(127).fill(0x7f);
+  const bytes128 = new Uint8Array(128).fill(0x80);
+  const recordSet = encodeRecordBatch([
+    {
+      key: bytes127,
+      value: bytes128,
+      timestamp: Number.MIN_SAFE_INTEGER,
+      headers: [{ key: '€'.repeat(43), value: bytes127 }],
+    },
+    { key: null, value: bytes128, timestamp: Number.MAX_SAFE_INTEGER },
+  ], 100_000, { baseTimestamp: Number.MIN_SAFE_INTEGER });
+
+  const records = decodeRecordSetWithPosition(recordSet).records;
+  assert.equal(records.length, 2);
+  assert.equal(records[0]?.timestamp, BigInt(Number.MIN_SAFE_INTEGER));
+  assert.equal(records[0]?.key?.byteLength, 127);
+  assert.deepEqual(records[0]?.key, bytes127);
+  assert.equal(records[0]?.value?.byteLength, 128);
+  assert.deepEqual(records[0]?.value, bytes128);
+  assert.equal(records[0]?.headers[0]?.key, '€'.repeat(43));
+  assert.equal(records[0]?.headers[0]?.value?.byteLength, 127);
+  assert.equal(records[1]?.timestamp, BigInt(Number.MAX_SAFE_INTEGER));
+  assert.equal(records[1]?.key, null);
+  assert.equal(records[1]?.value?.byteLength, 128);
+});
+
 test('record sets keep complete batches before an incomplete final fetch batch', () => {
   const completeBatch = batch();
   const incompleteBatch = batch({ baseOffset: 13n, baseTimestamp: 120 });

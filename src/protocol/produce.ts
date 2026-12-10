@@ -123,12 +123,39 @@ function writeNullableVarBytes(output: KafkaEncoder, value: Uint8Array | null): 
   output.writeVarInt(value.byteLength).writeRawBytes(value);
 }
 
+function encodedVarIntLength(value: number): number {
+  if (!Number.isInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff) {
+    throw new KafkaProtocolError('VARINT is outside its valid range');
+  }
+  let remaining = ((value << 1) ^ (value >> 31)) >>> 0;
+  let length = 1;
+  while (remaining > 0x7f) {
+    remaining = Math.floor(remaining / 0x80);
+    length += 1;
+  }
+  return length;
+}
+
+function encodedVarLongLength(value: bigint): number {
+  let remaining = BigInt.asUintN(64, (value << 1n) ^ (value >> 63n));
+  let length = 1;
+  while (remaining > 0x7fn) {
+    remaining >>= 7n;
+    length += 1;
+  }
+  return length;
+}
+
+function nullableVarBytesLength(value: Uint8Array | null): number {
+  return value === null ? 1 : encodedVarIntLength(value.byteLength) + value.byteLength;
+}
+
 function encodeRecordBody(
+  output: KafkaEncoder,
   message: KafkaProduceMessage,
   offsetDelta: number,
   baseTimestamp: number,
-  maxBytes: number,
-): Uint8Array {
+): void {
   if (message.value === undefined) {
     throw new KafkaProtocolError('Kafka record value must be provided; use null for a tombstone');
   }
@@ -138,18 +165,29 @@ function encodeRecordBody(
   }
   const timestampDelta = BigInt(timestamp) - BigInt(baseTimestamp);
   const headers = message.headers ?? [];
-  const body = new KafkaEncoder(maxBytes).writeInt8(0)
+  const key = toBytes(message.key);
+  const value = toBytes(message.value);
+  const encodedHeaders = headers.map((header) => ({
+    key: textEncoder.encode(header.key),
+    value: toBytes(header.value),
+  }));
+  let bodyLength = 1 + encodedVarLongLength(timestampDelta) + encodedVarIntLength(offsetDelta) +
+    nullableVarBytesLength(key) + nullableVarBytesLength(value) + encodedVarIntLength(encodedHeaders.length);
+  for (const header of encodedHeaders) {
+    bodyLength += encodedVarIntLength(header.key.byteLength) + header.key.byteLength +
+      nullableVarBytesLength(header.value);
+  }
+  output.writeVarInt(bodyLength)
+    .writeInt8(0)
     .writeVarLong(timestampDelta)
     .writeVarInt(offsetDelta);
-  writeNullableVarBytes(body, toBytes(message.key));
-  writeNullableVarBytes(body, toBytes(message.value));
-  body.writeVarInt(headers.length);
-  for (const header of headers) {
-    const key = textEncoder.encode(header.key);
-    body.writeVarInt(key.byteLength).writeRawBytes(key);
-    writeNullableVarBytes(body, toBytes(header.value));
+  writeNullableVarBytes(output, key);
+  writeNullableVarBytes(output, value);
+  output.writeVarInt(encodedHeaders.length);
+  for (const header of encodedHeaders) {
+    output.writeVarInt(header.key.byteLength).writeRawBytes(header.key);
+    writeNullableVarBytes(output, header.value);
   }
-  return body.toUint8Array();
 }
 
 export function encodeRecordBatch(
@@ -207,8 +245,7 @@ export function encodeRecordBatch(
   }
   const records = new KafkaEncoder(maxBytes);
   messages.forEach((message, offsetDelta) => {
-    const body = encodeRecordBody(message, offsetDelta, baseTimestamp, maxBytes);
-    records.writeVarInt(body.byteLength).writeRawBytes(body);
+    encodeRecordBody(records, message, offsetDelta, baseTimestamp);
   });
   const encodedRecords = compressRecords(compressionType, records.toUint8Array());
 
