@@ -3,7 +3,6 @@ import {
   clusterAuthorizationFailed,
   coordinatorNotAvailable,
   featureUpdateFailed,
-  fencedLeaderEpoch,
   groupAuthorizationFailed,
   inconsistentGroupProtocol,
   invalidConfig,
@@ -13,13 +12,11 @@ import {
   kafkaStorageError,
   leaderNotAvailable,
   notController,
-  notLeaderOrFollower,
   rebootstrapRequired,
   requestTimedOut,
   resourceNotFound,
   topicAuthorizationFailed,
   transactionalIdAuthorizationFailed,
-  unknownLeaderEpoch,
   unknownTopicId,
   unknownTopicOrPartition,
   unsupportedVersion,
@@ -62,7 +59,10 @@ import {
   incrementalAlterConfigsApiResponse,
 } from './config-api-handler.js';
 import { dispatchClusterManagementApiRequest as dispatchKafkaClusterManagementApiRequest } from './cluster-management-api-handler.js';
-import { dispatchRecordAndOffsetApiRequest as dispatchKafkaRecordAndOffsetApiRequest } from './record-offset-api-handler.js';
+import {
+  dispatchRecordAndOffsetApiRequest as dispatchKafkaRecordAndOffsetApiRequest,
+  offsetForLeaderEpochApiResponse,
+} from './record-offset-api-handler.js';
 import { dispatchTopicAdministrationApiRequest as dispatchKafkaTopicAdministrationApiRequest } from './topic-administration-api-handler.js';
 import { KafkaTopicAdminResponseHandler } from './topic-admin-response-handler.js';
 import { KafkaDescribeApiHandler } from './describe-api-handler.js';
@@ -170,10 +170,7 @@ import {
   type KafkaDescribeShareGroupOffsetsRequestGroup,
 } from '../protocol/share-offsets.js';
 import {
-  decodeOffsetForLeaderEpochRequest,
-  encodeOffsetForLeaderEpochResponse,
   offsetForLeaderEpochApiKey,
-  type KafkaOffsetForLeaderEpochResponseTopic,
 } from '../protocol/leader-epoch.js';
 import {
   describeTopicPartitionsApiKey,
@@ -3179,76 +3176,13 @@ export class KafkaBrokerServer {
     principal: string,
     clientHost: string,
   ): Uint8Array {
-    const logManager = this.requireLogManager();
-    const request = decodeOffsetForLeaderEpochRequest(apiVersion, body);
-    const clusterAuthorized = this.isAuthorized(
-      principal,
-      clientHost,
-      kafkaAclResourceTypes.cluster,
+    return offsetForLeaderEpochApiResponse({
+      nodeId: this.nodeId,
       clusterResourceName,
-      kafkaAclOperations.clusterAction,
-    );
-    const topicAuthorization = new Map<string, boolean>();
-    if (!clusterAuthorized) {
-      for (const topic of request.topics) {
-        if (!topicAuthorization.has(topic.name)) {
-          topicAuthorization.set(topic.name, this.isAuthorized(
-            principal,
-            clientHost,
-            kafkaAclResourceTypes.topic,
-            topic.name,
-            kafkaAclOperations.describe,
-          ));
-        }
-      }
-    }
-    const responseTopic = (topicName: string, partitions: KafkaOffsetForLeaderEpochResponseTopic['partitions']):
-      KafkaOffsetForLeaderEpochResponseTopic => ({ name: topicName, partitions });
-    const topics: KafkaOffsetForLeaderEpochResponseTopic[] = request.topics.map((topic) => {
-      const topicLogs = logManager.getTopic(topic.name);
-      const topicMetadata = logManager.getTopicPartitionMetadata(topic.name);
-      const partitions = topic.partitions.map((partition) => {
-        const emptyResponse = (errorCode: number) => ({
-          partitionIndex: partition.partitionIndex,
-          errorCode,
-          leaderEpoch: -1,
-          endOffset: -1n,
-        });
-        if (!clusterAuthorized && !topicAuthorization.get(topic.name)) {
-          return emptyResponse(topicAuthorizationFailed);
-        }
-        const metadata = topicMetadata[partition.partitionIndex];
-        if (!metadata) {
-          return emptyResponse(unknownTopicOrPartition);
-        }
-        if (!metadata.replicas.includes(this.nodeId)) {
-          return emptyResponse(notLeaderOrFollower);
-        }
-        const log = topicLogs?.[partition.partitionIndex];
-        if (!log) {
-          return emptyResponse(kafkaStorageError);
-        }
-        const requestedCurrentLeaderEpoch = partition.currentLeaderEpoch ?? -1;
-        if (requestedCurrentLeaderEpoch >= 0 && requestedCurrentLeaderEpoch < metadata.leaderEpoch) {
-          return emptyResponse(fencedLeaderEpoch);
-        }
-        if (requestedCurrentLeaderEpoch > metadata.leaderEpoch) {
-          return emptyResponse(unknownLeaderEpoch);
-        }
-        if (metadata.leaderId !== this.nodeId) {
-          return emptyResponse(notLeaderOrFollower);
-        }
-        const epochEndOffset = log.endOffsetForLeaderEpoch(partition.leaderEpoch, metadata.leaderEpoch);
-        return {
-          partitionIndex: partition.partitionIndex,
-          errorCode: 0,
-          leaderEpoch: epochEndOffset?.epoch ?? -1,
-          endOffset: epochEndOffset?.endOffset ?? -1n,
-        };
-      });
-      return responseTopic(topic.name, partitions);
-    });
-    return encodeOffsetForLeaderEpochResponse(apiVersion, { throttleTimeMs: 0, topics });
+      isAuthorized: (requestPrincipal, requestClientHost, resourceType, resourceName, operation) =>
+        this.isAuthorized(requestPrincipal, requestClientHost, resourceType, resourceName, operation),
+      requireLogManager: () => this.requireLogManager(),
+    }, apiVersion, body, principal, clientHost);
   }
 
   private async alterShareGroupOffsetsResponse(

@@ -1,9 +1,24 @@
 import { KafkaProtocolError } from '../errors.js';
+import {
+  fencedLeaderEpoch,
+  kafkaStorageError,
+  notLeaderOrFollower,
+  topicAuthorizationFailed,
+  unknownLeaderEpoch,
+  unknownTopicOrPartition,
+} from '../protocol/error-codes.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
 import { type KafkaRequestQuotaContext } from './connection-manager.js';
 import { produceApiKey } from '../protocol/produce.js';
 import { listOffsetsApiKey } from '../protocol/list-offsets.js';
-import { offsetForLeaderEpochApiKey, offsetForLeaderEpochApiMaxVersion, offsetForLeaderEpochApiMinVersion } from '../protocol/leader-epoch.js';
+import {
+  decodeOffsetForLeaderEpochRequest,
+  encodeOffsetForLeaderEpochResponse,
+  offsetForLeaderEpochApiKey,
+  offsetForLeaderEpochApiMaxVersion,
+  offsetForLeaderEpochApiMinVersion,
+  type KafkaOffsetForLeaderEpochResponseTopic,
+} from '../protocol/leader-epoch.js';
 import { type KafkaSaslSession } from './scram-authenticator.js';
 import { offsetCommitApiKey, offsetFetchApiKey } from '../protocol/consumer.js';
 import { decodeRaftFetchRequestV12, encodeRaftFetchResponseV12 } from '../raft/fetch-protocol.js';
@@ -34,6 +49,13 @@ export interface KafkaRecordOffsetApiHandlerContext {
   readonly requireController: () => KafkaRaftController;
   readonly requireGroupCoordinator: () => KafkaGroupCoordinator;
   readonly requireLogManager: () => KafkaLogManager;
+}
+
+interface KafkaOffsetForLeaderEpochApiContext {
+  readonly nodeId: number;
+  readonly clusterResourceName: string;
+  readonly isAuthorized: KafkaRecordOffsetApiHandlerContext['isAuthorized'];
+  readonly requireLogManager: KafkaRecordOffsetApiHandlerContext['requireLogManager'];
 }
 
 export async function dispatchRecordAndOffsetApiRequest(
@@ -348,4 +370,83 @@ export async function dispatchRecordAndOffsetApiRequest(
     default:
       throw new KafkaProtocolError('Kafka record and offset API handler did not match the request');
   }
+}
+
+export function offsetForLeaderEpochApiResponse(
+  context: KafkaOffsetForLeaderEpochApiContext,
+  apiVersion: number,
+  body: Uint8Array,
+  principal: string,
+  clientHost: string,
+): Uint8Array {
+  const logManager = context.requireLogManager();
+  const request = decodeOffsetForLeaderEpochRequest(apiVersion, body);
+  const clusterAuthorized = context.isAuthorized(
+    principal,
+    clientHost,
+    kafkaAclResourceTypes.cluster,
+    context.clusterResourceName,
+    kafkaAclOperations.clusterAction,
+  );
+  const topicAuthorization = new Map<string, boolean>();
+  if (!clusterAuthorized) {
+    for (const topic of request.topics) {
+      if (!topicAuthorization.has(topic.name)) {
+        topicAuthorization.set(topic.name, context.isAuthorized(
+          principal,
+          clientHost,
+          kafkaAclResourceTypes.topic,
+          topic.name,
+          kafkaAclOperations.describe,
+        ));
+      }
+    }
+  }
+  const responseTopic = (topicName: string, partitions: KafkaOffsetForLeaderEpochResponseTopic['partitions']):
+    KafkaOffsetForLeaderEpochResponseTopic => ({ name: topicName, partitions });
+  const topics: KafkaOffsetForLeaderEpochResponseTopic[] = request.topics.map((topic) => {
+    const topicLogs = logManager.getTopic(topic.name);
+    const topicMetadata = logManager.getTopicPartitionMetadata(topic.name);
+    const partitions = topic.partitions.map((partition) => {
+      const emptyResponse = (errorCode: number) => ({
+        partitionIndex: partition.partitionIndex,
+        errorCode,
+        leaderEpoch: -1,
+        endOffset: -1n,
+      });
+      if (!clusterAuthorized && !topicAuthorization.get(topic.name)) {
+        return emptyResponse(topicAuthorizationFailed);
+      }
+      const metadata = topicMetadata[partition.partitionIndex];
+      if (!metadata) {
+        return emptyResponse(unknownTopicOrPartition);
+      }
+      if (!metadata.replicas.includes(context.nodeId)) {
+        return emptyResponse(notLeaderOrFollower);
+      }
+      const log = topicLogs?.[partition.partitionIndex];
+      if (!log) {
+        return emptyResponse(kafkaStorageError);
+      }
+      const requestedCurrentLeaderEpoch = partition.currentLeaderEpoch ?? -1;
+      if (requestedCurrentLeaderEpoch >= 0 && requestedCurrentLeaderEpoch < metadata.leaderEpoch) {
+        return emptyResponse(fencedLeaderEpoch);
+      }
+      if (requestedCurrentLeaderEpoch > metadata.leaderEpoch) {
+        return emptyResponse(unknownLeaderEpoch);
+      }
+      if (metadata.leaderId !== context.nodeId) {
+        return emptyResponse(notLeaderOrFollower);
+      }
+      const epochEndOffset = log.endOffsetForLeaderEpoch(partition.leaderEpoch, metadata.leaderEpoch);
+      return {
+        partitionIndex: partition.partitionIndex,
+        errorCode: 0,
+        leaderEpoch: epochEndOffset?.epoch ?? -1,
+        endOffset: epochEndOffset?.endOffset ?? -1n,
+      };
+    });
+    return responseTopic(topic.name, partitions);
+  });
+  return encodeOffsetForLeaderEpochResponse(apiVersion, { throttleTimeMs: 0, topics });
 }
