@@ -1241,14 +1241,19 @@ test('broker quota throttle wait handles an abort during listener registration',
 });
 
 test('broker background refresh workers contain failures and gate token sweeps by leadership', async (t) => {
-  const { broker } = await startBroker(t, { delegationTokenSecretKey: 'worker-coverage-secret' });
+  const warnings = [];
+  const { broker } = await startBroker(t, {
+    delegationTokenSecretKey: 'worker-coverage-secret',
+    onLog: (event) => warnings.push(event),
+  });
   const logManager = broker.logManager;
   const controller = broker.controller;
   assert.ok(logManager && controller);
 
-  const refreshReplicas = broker.refreshAllInSyncReplicas;
+  const progressTracker = broker.replicaProgressTracker;
+  const refreshReplicas = progressTracker.refreshAllInSyncReplicas;
   await broker.stopReplicaIsrRefresh();
-  broker.refreshAllInSyncReplicas = async () => { throw new Error('replica refresh failed'); };
+  progressTracker.refreshAllInSyncReplicas = async () => { throw new Error('replica refresh failed'); };
   const originalSetInterval = globalThis.setInterval;
   let refreshTick;
   try {
@@ -1262,10 +1267,12 @@ test('broker background refresh workers contain failures and gate token sweeps b
     refreshTick?.();
     broker.startReplicaIsrRefresh(logManager);
     await broker.replicaIsrRefreshTask;
+    assert.ok(warnings.some((event) => event.component === 'replica' &&
+      event.message.includes('in-sync replica refresh failed')));
   } finally {
     globalThis.setInterval = originalSetInterval;
     await broker.stopReplicaIsrRefresh();
-    broker.refreshAllInSyncReplicas = refreshReplicas;
+    progressTracker.refreshAllInSyncReplicas = refreshReplicas;
   }
 
   const getDelegationTokens = logManager.getDelegationTokens;
@@ -1274,6 +1281,8 @@ test('broker background refresh workers contain failures and gate token sweeps b
   try {
     broker.startDelegationTokenExpirySweep(logManager, controller);
     await broker.delegationTokenExpiryTask;
+    assert.ok(warnings.some((event) => event.component === 'broker' &&
+      event.message.includes('delegation token expiry sweep failed')));
     await broker.stopDelegationTokenExpirySweep();
 
     const serializeMutation = broker.serializeDelegationTokenMutation;

@@ -85,7 +85,7 @@ import {
 } from '../protocol/configs.js';
 import { KafkaLogManager, type KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
-import type { KafkaLogHandler } from '../observability.js';
+import { emitKafkaLog, type KafkaLogHandler } from '../observability.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
 import { KafkaProducerIdManager } from '../storage/producer-id-manager.js';
 import { KafkaTransactionManager, type KafkaTransactionMarkerDispatch } from '../storage/transaction-manager.js';
@@ -1093,7 +1093,12 @@ export class KafkaBrokerServer {
       minInSyncReplicas: this.minInSyncReplicas,
       replicaLagTimeMaxMs: this.replicaLagTimeMaxMs,
       isClosing: () => this.closing,
-      reportRefreshError: (cause) => brokerRequestDebug('replica ISR refresh failed: %O', cause),
+      reportRefreshError: (cause) => emitKafkaLog(this.options.onLog, {
+        level: 'warn',
+        component: 'replica',
+        message: 'Kafka in-sync replica refresh failed; it will be retried',
+        cause,
+      }),
       logStartOffsetLowWatermark: (topic, partition, metadata, partitionLog, logManager) =>
         this.logStartOffsetLowWatermark(topic, partition, metadata, partitionLog, logManager),
       refreshInSyncReplicas: (topic, partition, metadata, partitionLog, logManager) =>
@@ -2843,7 +2848,12 @@ export class KafkaBrokerServer {
         return;
       }
       const task = this.sweepExpiredDelegationTokens(logManager, controller).catch((cause: unknown) => {
-        brokerRequestDebug('delegation token expiry sweep failed: %O', cause);
+        emitKafkaLog(this.options.onLog, {
+          level: 'warn',
+          component: 'broker',
+          message: 'Kafka delegation token expiry sweep failed; it will retry at the next interval',
+          cause,
+        });
       }).finally(() => {
         if (this.delegationTokenExpiryTask === task) {
           this.delegationTokenExpiryTask = undefined;

@@ -151,9 +151,10 @@ Set `onRequest(event)` to receive request API key and version, listener, request
 payload bytes, elapsed request duration, throttle time, encoded response size,
 dispatch status, and any failure cause. Use the events for request counters,
 latency distributions, and traffic volume in your metrics backend.
-Set `onLog(event)` to receive structured storage and replica warnings with their
-level, component, message, and cause. Replica fetch failures are reported once
-per continuous failure period and are reported again after the worker recovers.
+Set `onLog(event)` to receive structured broker, storage, and replica warnings
+with their level, component, message, and cause. Replica fetch failures are
+reported once per continuous failure period and are reported again after the
+worker recovers.
 The default broker warning destination is the console.
 
 ```ts
