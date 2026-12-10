@@ -2,6 +2,7 @@ import {
   clusterAuthorizationFailed,
   invalidRequest,
   invalidTopic,
+  kafkaStorageError,
   mismatchedEndpointType,
   notLeaderOrFollower,
   topicAuthorizationFailed,
@@ -33,6 +34,18 @@ import {
   encodeDescribeTopicPartitionsResponse,
   type KafkaDescribeTopicPartitionsTopic,
 } from '../protocol/topic-partitions.js';
+import { statfs } from 'node:fs/promises';
+import {
+  decodeDescribeLogDirsRequest,
+  encodeDescribeLogDirsResponse,
+  type KafkaDescribeLogDirResult,
+  type KafkaDescribeLogDirsTopic,
+} from '../protocol/log-dirs.js';
+import {
+  decodeAlterReplicaLogDirsRequest,
+  encodeAlterReplicaLogDirsResponse,
+  type KafkaAlterReplicaLogDirsTopicResult,
+} from '../protocol/alter-replica-log-dirs.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 
 interface KafkaDescribeApiContext {
@@ -312,6 +325,167 @@ export class KafkaDescribeApiHandler {
     });
     const response: KafkaDescribeProducersResponse = { throttleTimeMs: 0, topics };
     return encodeDescribeProducersResponse(apiVersion, response);
+  }
+
+  async describeLogDirsResponse(
+    apiVersion: number,
+    body: Uint8Array,
+    principal: string,
+    clientHost: string,
+  ): Promise<Uint8Array> {
+    const request = decodeDescribeLogDirsRequest(apiVersion, body);
+    if (!this.context.isAuthorized(
+      principal,
+      clientHost,
+      kafkaAclResourceTypes.cluster,
+      this.context.clusterResourceName,
+      kafkaAclOperations.describe,
+    )) {
+      return encodeDescribeLogDirsResponse(apiVersion, {
+        throttleTimeMs: 0,
+        errorCode: clusterAuthorizationFailed,
+        results: [],
+      });
+    }
+
+    const logManager = this.context.requireLogManager();
+    const logDirectories = logManager.getLogDirectoryViews();
+    const requestedPartitions = new Map<string, Set<number>>();
+    if (request.topics === null) {
+      for (const directory of logDirectories) {
+        for (const partition of directory.partitions) {
+          const partitions = requestedPartitions.get(partition.topic) ?? new Set<number>();
+          partitions.add(partition.partition);
+          requestedPartitions.set(partition.topic, partitions);
+        }
+      }
+    } else {
+      for (const topic of request.topics) {
+        const partitions = requestedPartitions.get(topic.name) ?? new Set<number>();
+        for (const partition of topic.partitions) {
+          partitions.add(partition);
+        }
+        requestedPartitions.set(topic.name, partitions);
+      }
+    }
+
+    const maxInt64 = 0x7fff_ffff_ffff_ffffn;
+    const toInt64 = (value: bigint): bigint => value < 0n || value > maxInt64 ? maxInt64 : value;
+    const currentLogEndOffsets = new Map<string, bigint>();
+    for (const directory of logDirectories) {
+      for (const partition of directory.partitions) {
+        if (!partition.isFuture) {
+          currentLogEndOffsets.set(`${partition.topic}\u0000${partition.partition}`, partition.log.logEndOffset);
+        }
+      }
+    }
+    const results: KafkaDescribeLogDirResult[] = [];
+    for (const directory of logDirectories) {
+      const logs = new Map(directory.partitions.map(({ topic, partition, log, isFuture }) => [
+        `${topic}\u0000${partition}`,
+        { log, isFuture },
+      ]));
+      const topics: KafkaDescribeLogDirsTopic[] = [];
+      for (const [name, partitionIndexes] of [...requestedPartitions.entries()].sort(([left], [right]) =>
+        this.context.compareTopicNames(left, right))) {
+        const partitions = [...partitionIndexes]
+          .sort((left, right) => left - right)
+          .flatMap((partitionIndex) => {
+            const partitionKey = `${name}\u0000${partitionIndex}`;
+            const partitionEntry = logs.get(partitionKey);
+            const partitionLog = partitionEntry?.log;
+            if (!partitionEntry || !partitionLog) {
+              return [];
+            }
+            const currentLogEndOffset = currentLogEndOffsets.get(partitionKey);
+            return [{
+              partitionIndex,
+              partitionSize: partitionLog.sizeBytes,
+              offsetLag: partitionEntry.isFuture
+                ? currentLogEndOffset === undefined ? -1n : currentLogEndOffset - partitionLog.logEndOffset
+                : partitionLog.highWatermark > partitionLog.logEndOffset
+                  ? partitionLog.highWatermark - partitionLog.logEndOffset
+                  : 0n,
+              isFuture: partitionEntry.isFuture,
+            }];
+          });
+        if (partitions.length > 0) {
+          topics.push({ name, partitions });
+        }
+      }
+      try {
+        const filesystem = await statfs(directory.path, { bigint: true });
+        const totalBytes = filesystem.blocks * filesystem.bsize;
+        const usableBytes = filesystem.bavail * filesystem.bsize;
+        results.push({
+          errorCode: 0,
+          logDir: directory.path,
+          topics,
+          totalBytes: toInt64(totalBytes),
+          usableBytes: toInt64(usableBytes),
+          isCordoned: false,
+        });
+      } catch {
+        results.push({
+          errorCode: kafkaStorageError,
+          logDir: directory.path,
+          topics: [],
+          totalBytes: -1n,
+          usableBytes: -1n,
+          isCordoned: false,
+        });
+      }
+    }
+    return encodeDescribeLogDirsResponse(apiVersion, {
+      throttleTimeMs: 0,
+      errorCode: 0,
+      results,
+    });
+  }
+
+  async alterReplicaLogDirsResponse(
+    apiVersion: number,
+    body: Uint8Array,
+    principal: string,
+    clientHost: string,
+  ): Promise<Uint8Array> {
+    const request = decodeAlterReplicaLogDirsRequest(apiVersion, body);
+    const authorized = this.context.isAuthorized(
+      principal,
+      clientHost,
+      kafkaAclResourceTypes.cluster,
+      this.context.clusterResourceName,
+      kafkaAclOperations.alter,
+    );
+    const resultsByTopic = new Map<string, Map<number, number>>();
+    for (const directory of request.dirs) {
+      for (const topic of directory.topics) {
+        let partitions = resultsByTopic.get(topic.name);
+        if (!partitions) {
+          partitions = new Map();
+          resultsByTopic.set(topic.name, partitions);
+        }
+        for (const partition of topic.partitions) {
+          if (partitions.has(partition)) {
+            partitions.set(partition, invalidRequest);
+            continue;
+          }
+          const errorCode = authorized
+            ? await this.context.requireLogManager().alterReplicaLogDirectory(topic.name, partition, directory.path)
+            : clusterAuthorizationFailed;
+          partitions.set(partition, errorCode);
+        }
+      }
+    }
+    const results: KafkaAlterReplicaLogDirsTopicResult[] = [...resultsByTopic]
+      .sort(([left], [right]) => this.context.compareTopicNames(left, right))
+      .map(([name, partitions]) => ({
+        name,
+        partitions: [...partitions]
+          .sort(([left], [right]) => left - right)
+          .map(([partitionIndex, errorCode]) => ({ partitionIndex, errorCode })),
+      }));
+    return encodeAlterReplicaLogDirsResponse(apiVersion, { throttleTimeMs: 0, results });
   }
 
   clusterAuthorizedOperations(principal: string, clientHost: string): number {
