@@ -2288,7 +2288,7 @@ export class KafkaPartitionLog {
     if (this.isClosed) {
       throw new KafkaProtocolError('Kafka partition log is closed');
     }
-    const selected: Array<{ readonly batch: StoredBatch; readonly bytes: Uint8Array }> = [];
+    const selected: Array<{ readonly batch: StoredBatch; bytes: Uint8Array | undefined }> = [];
     let size = 0;
     const lastStableOffset = this.lastStableOffset;
     const visibleOffset = isolationLevel === 1 && lastStableOffset < maxOffset ? lastStableOffset : maxOffset;
@@ -2321,37 +2321,80 @@ export class KafkaPartitionLog {
         (selected.length > 0 || !allowOversizedFirstBatch)) {
         break;
       }
-      const segment = this.segmentFor(batch.segmentBaseOffset);
-      const originalBytes = await this.readAt(segment, batch.position, batch.byteLength);
-      const bytes = partialBatch
-        ? filterRecordBatchFromOffset(originalBytes, firstVisibleOffset)
-        : originalBytes;
-      if (!bytes) {
-        continue;
+      if (partialBatch) {
+        const segment = this.segmentFor(batch.segmentBaseOffset);
+        const originalBytes = await this.readAt(segment, batch.position, batch.byteLength);
+        const bytes = filterRecordBatchFromOffset(originalBytes, firstVisibleOffset);
+        if (!bytes) {
+          continue;
+        }
+        if (size + bytes.byteLength > maxBytes &&
+          (selected.length > 0 || !allowOversizedFirstBatch)) {
+          break;
+        }
+        if (selected.length === 0 && allowOversizedFirstBatch && bytes.byteLength > maxFirstBatchBytes) {
+          return {
+            records: null,
+            oversizedBatch: true,
+            highWatermark: this.highWatermarkValue,
+            lastStableOffset,
+            logStartOffset: this.logStartOffset,
+            abortedTransactions: isolationLevel === 1 ? [] : null,
+          };
+        }
+        selected.push({ batch, bytes });
+        size += bytes.byteLength;
+      } else {
+        selected.push({ batch, bytes: undefined });
+        size += batch.byteLength;
       }
-      if (size + bytes.byteLength > maxBytes &&
-        (selected.length > 0 || !allowOversizedFirstBatch)) {
-        break;
-      }
-      if (selected.length === 0 && allowOversizedFirstBatch && bytes.byteLength > maxFirstBatchBytes) {
-        return {
-          records: null,
-          oversizedBatch: true,
-          highWatermark: this.highWatermarkValue,
-          lastStableOffset,
-          logStartOffset: this.logStartOffset,
-          abortedTransactions: isolationLevel === 1 ? [] : null,
-        };
-      }
-      selected.push({ batch, bytes });
-      size += bytes.byteLength;
       if (size >= maxBytes) {
         break;
       }
     }
+    for (let batchIndex = 0; batchIndex < selected.length;) {
+      const first = selected[batchIndex];
+      if (!first || first.bytes !== undefined) {
+        batchIndex += 1;
+        continue;
+      }
+      const segment = this.segmentFor(first.batch.segmentBaseOffset);
+      const firstPosition = first.batch.position;
+      let byteLength = first.batch.byteLength;
+      let endBatchIndex = batchIndex + 1;
+      while (endBatchIndex < selected.length) {
+        const next = selected[endBatchIndex];
+        if (!next || next.bytes !== undefined ||
+          next.batch.segmentBaseOffset !== first.batch.segmentBaseOffset ||
+          next.batch.position !== firstPosition + byteLength) {
+          break;
+        }
+        byteLength += next.batch.byteLength;
+        endBatchIndex += 1;
+      }
+      const bytes = await this.readAt(segment, firstPosition, byteLength);
+      let position = 0;
+      for (let index = batchIndex; index < endBatchIndex; index += 1) {
+        const entry = selected[index];
+        if (!entry) {
+          continue;
+        }
+        const entryLength = entry.batch.byteLength;
+        entry.bytes = bytes.subarray(position, position + entryLength);
+        position += entryLength;
+      }
+      batchIndex = endBatchIndex;
+    }
     const fetchedEndOffset = selected[selected.length - 1]?.batch.endOffset ?? firstVisibleOffset;
     return {
-      records: selected.length === 0 ? null : Buffer.concat(selected.map(({ bytes }) => Buffer.from(bytes)), size),
+      records: selected.length === 0
+        ? null
+        : Buffer.concat(selected.map(({ bytes }) => {
+          if (bytes === undefined) {
+            throw new KafkaProtocolError('Kafka fetch selected a record batch without reading its bytes');
+          }
+          return bytes;
+        }), size),
       highWatermark: this.highWatermarkValue,
       lastStableOffset,
       logStartOffset: this.logStartOffset,
