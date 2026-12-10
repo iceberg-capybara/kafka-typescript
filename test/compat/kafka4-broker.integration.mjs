@@ -120,6 +120,64 @@ test('Apache Kafka 4.x Java clients produce to and consume from the TypeScript b
     `Apache Kafka consumer did not read the produced value: ${consumed.stdout}`);
 });
 
+test('Apache Kafka 4 Java consumer joins a group and reads from the TypeScript broker', {
+  timeout: 180_000,
+}, async (t) => {
+  const id = randomUUID().replaceAll('-', '');
+  const root = await mkdtemp(join(tmpdir(), 'kafka4-java-consumer-group-'));
+  const logDirectory = join(root, 'store');
+  let broker;
+  t.after(async () => {
+    await broker?.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await formatKafkaStorage({
+    logDirectory,
+    clusterId: generateKafkaUuid(),
+    nodeId: 1,
+    controllerEndpoint: {
+      name: 'CONTROLLER',
+      host: '127.0.0.1',
+      port: await reservePort(),
+    },
+  });
+  broker = new KafkaBrokerServer({
+    host: '127.0.0.1',
+    controllerBindHost: '127.0.0.1',
+    port: 0,
+    logDirectory,
+    controllerTls: controllerTestTls,
+  });
+  const address = await broker.start();
+  const bootstrap = `${address.host}:${address.port}`;
+  const topic = `java-consumer-group-${id}`;
+  const groupId = `java-consumer-group-${id}`;
+  const expectedValues = [`consumer-group-${id}-1`, `consumer-group-${id}-2`];
+
+  await runKafkaTool('kafka-topics.sh', [
+    '--bootstrap-server', bootstrap,
+    '--create', '--topic', topic,
+    '--partitions', '1',
+    '--replication-factor', '1',
+  ], '');
+  await runKafkaTool('kafka-console-producer.sh', [
+    '--bootstrap-server', bootstrap,
+    '--topic', topic,
+  ], `${expectedValues.join('\n')}\n`);
+  const consumed = await runKafkaTool('kafka-console-consumer.sh', [
+    '--bootstrap-server', bootstrap,
+    '--topic', topic,
+    '--group', groupId,
+    '--from-beginning',
+    '--max-messages', String(expectedValues.length),
+    '--timeout-ms', '30_000',
+    '--command-property', 'group.protocol=classic',
+  ], '');
+
+  assert.deepEqual(consumed.stdout.trim().split(/\r?\n/u), expectedValues);
+});
+
 test('Apache Kafka 4 Java transactions commit records and group offsets on the TypeScript broker', {
   timeout: 180_000,
 }, async (t) => {
