@@ -735,7 +735,7 @@ export class KafkaBrokerServer {
     this.logRetentionMs = options.logRetentionMs ?? 604_800_000n;
     this.logRetentionBytes = options.logRetentionBytes ?? -1n;
     this.logRetentionCheckIntervalMs = options.logRetentionCheckIntervalMs ?? 300_000;
-    this.logAppendSyncIntervalMs = options.logAppendSyncIntervalMs ?? 1;
+    this.logAppendSyncIntervalMs = options.logAppendSyncIntervalMs ?? 0;
     this.shareCoordinatorSnapshotUpdateRecordsPerSnapshot = options.shareCoordinatorSnapshotUpdateRecordsPerSnapshot ??
       defaultShareStateSnapshotUpdateRecordsPerSnapshot;
     this.shareCoordinatorStateTopicPruneIntervalMs = options.shareCoordinatorStateTopicPruneIntervalMs ??

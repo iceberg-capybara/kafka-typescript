@@ -14,6 +14,7 @@ const defaults = {
   'batch-size': 100,
   concurrency: 4,
   'value-bytes': 100,
+  'log-append-sync-interval-ms': 0,
   runs: 3,
   'timeout-ms': 180_000,
 };
@@ -27,6 +28,7 @@ function printUsage() {
     '  --batch-size=N    Records per Produce request (default: 100)',
     '  --concurrency=N   Concurrent Produce requests (default: 4)',
     '  --value-bytes=N   Value size in bytes (default: 100)',
+    '  --log-append-sync-interval-ms=N Append sync batching delay (default: 0)',
     '  --runs=N          Independent broker runs (default: 3)',
     '  --timeout-ms=N    Consumer deadline per run (default: 180000)',
     '',
@@ -62,6 +64,7 @@ const options = {
   batchSize: integerOption('batch-size', 1, 100_000),
   concurrency: integerOption('concurrency', 1, 128),
   valueBytes: integerOption('value-bytes', 1, 1_048_576),
+  logAppendSyncIntervalMs: integerOption('log-append-sync-interval-ms', 0, 1_000),
   runs: integerOption('runs', 1, 20),
   timeoutMs: integerOption('timeout-ms', 1_000, 3_600_000),
 };
@@ -111,6 +114,7 @@ async function startBroker() {
         controllerBindHost: '127.0.0.1',
         port: 0,
         logDirectory,
+        logAppendSyncIntervalMs: options.logAppendSyncIntervalMs,
         controllerTls: controllerTestTls,
       });
       return { root, broker, address: await broker.start() };
@@ -254,6 +258,7 @@ process.stdout.write(`${JSON.stringify({
     batchSize: options.batchSize,
     concurrentRequests: options.concurrency,
     acks: 'all',
+    logAppendSyncIntervalMs: options.logAppendSyncIntervalMs,
     runs: options.runs,
   },
   results,

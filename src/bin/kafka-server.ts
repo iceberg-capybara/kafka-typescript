@@ -167,7 +167,7 @@ const parsed = parseArgs({
     },
     'log-append-sync-interval-ms': {
       type: 'string',
-      default: process.env.KAFKA_LOG_APPEND_SYNC_INTERVAL_MS ?? '1',
+      default: process.env.KAFKA_LOG_APPEND_SYNC_INTERVAL_MS ?? '0',
     },
     'metadata-snapshot-max-record-bytes-between-snapshots': {
       type: 'string',
@@ -320,7 +320,7 @@ async function main(): Promise<void> {
       '  --log-retention-ms <number>      Retention age in milliseconds (-1 disables)\n' +
       '  --log-retention-bytes <number>   Retention size per partition (-1 disables)\n' +
       '  --log-retention-check-interval-ms <number> Retention check interval\n' +
-      '  --log-append-sync-interval-ms <ms> Append sync batching delay (default: 1; 0 syncs immediately)\n' +
+      '  --log-append-sync-interval-ms <ms> Append sync batching delay (default: 0; syncs immediately)\n' +
       '  --metadata-snapshot-max-record-bytes-between-snapshots <bytes> (default: 20971520)\n' +
       '  --metadata-snapshot-max-interval-ms <ms> (default: 3600000)\n' +
       '  --share-coordinator-snapshot-update-records-per-snapshot <number> (default: 500)\n' +

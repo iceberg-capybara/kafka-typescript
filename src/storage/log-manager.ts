@@ -376,7 +376,7 @@ export class KafkaLogManager {
     private readonly storageDirectories: readonly KafkaStorageDirectoryIdentity[],
   ) {
     this.controllerVotersValue = identity.controllerVoters;
-    this.appendSyncCoordinator = new KafkaAppendSyncCoordinator(options.logAppendSyncIntervalMs ?? 1);
+    this.appendSyncCoordinator = new KafkaAppendSyncCoordinator(options.logAppendSyncIntervalMs ?? 0);
   }
 
   static async open(options: KafkaLogManagerOptions): Promise<KafkaLogManager> {
@@ -2547,7 +2547,7 @@ export class KafkaLogManager {
       }),
       ...(this.options.logSegmentBytes === undefined ? {} : { logSegmentBytes: this.options.logSegmentBytes }),
       logSegmentMs: this.options.logSegmentMs ?? defaultLogSegmentMs,
-      appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
+      appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 0,
     }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
     this.metadataLog = metadataLog;
     await this.replayMetadataLog(metadataLog);
@@ -3100,7 +3100,7 @@ export class KafkaLogManager {
       ...this.topicLogRuntimeConfig(move.topic, this.topicConfigs.get(move.topic)),
       singleReplica: true,
       initialLogStartOffset: source.logStartOffset,
-      appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
+      appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 0,
     }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
     await source.copyRetainedStateTo(future);
     return future;
@@ -3439,7 +3439,7 @@ export class KafkaLogManager {
             }),
             ...runtimeConfig,
             singleReplica: record.replicas.length === 1,
-            appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
+            appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 0,
           }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
         } catch (cause) {
           this.unavailablePartitionPaths.set(directoryKey, path);
