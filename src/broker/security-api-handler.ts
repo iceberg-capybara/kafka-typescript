@@ -1,13 +1,6 @@
 import {
   clusterAuthorizationFailed,
-  delegationTokenAuthDisabled,
-  delegationTokenAuthorizationFailed,
-  delegationTokenExpired,
-  delegationTokenNotFound,
-  delegationTokenOwnerMismatch,
-  delegationTokenRequestNotAllowed,
   duplicateResource,
-  invalidPrincipalType,
   invalidRequest,
   kafkaStorageError,
   notController,
@@ -18,19 +11,21 @@ import {
 } from '../protocol/error-codes.js';
 import { isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { KafkaProtocolError } from '../errors.js';
+import { KafkaDelegationTokenApiHandler } from './delegation-token-api-handler.js';
+import { clusterResourceName } from './security-constants.js';
 import { decodeEnvelopeClientHostAddress, decodeEnvelopePrincipal, decodeEnvelopeRequest, encodeEnvelopeEmbeddedResponse, encodeEnvelopeResponse, envelopeApiKey } from '../protocol/envelope.js';
 import { aclsMaxVersion, aclsMinVersion, createAclsApiKey, decodeCreateAclsRequest, decodeDeleteAclsRequest, decodeDescribeAclsRequest, deleteAclsApiKey, describeAclsApiKey, encodeCreateAclsResponse, encodeDeleteAclsResponse, encodeDescribeAclsResponse, type KafkaAclBinding, type KafkaDeleteAclsFilterResult } from '../protocol/acl.js';
 import { alterClientQuotasApiKey, clientQuotasMaxVersion, clientQuotasMinVersion, decodeAlterClientQuotasRequest, decodeDescribeClientQuotasRequest, describeClientQuotasApiKey, encodeAlterClientQuotasResponse, encodeDescribeClientQuotasResponse, type KafkaAlterClientQuotasResult, type KafkaClientQuotaEntityComponent, type KafkaDescribeClientQuotasFilterComponent } from '../protocol/client-quotas.js';
 import type { KafkaClientQuotaRecord } from '../protocol/metadata-record.js';
 import { kafkaAclBindingKey, kafkaAclFilterMatches, kafkaAclOperations, kafkaAclResourceTypes, validateKafkaAclBinding, validateKafkaAclFilter } from './acl-authorizer.js';
 import { alterUserScramCredentialsApiKey, decodeAlterUserScramCredentialsRequest, decodeDescribeUserScramCredentialsRequest, describeUserScramCredentialsApiKey, encodeAlterUserScramCredentialsResponse, encodeDescribeUserScramCredentialsResponse, type KafkaAlterUserScramCredentialsResult, type KafkaScramMechanism } from '../protocol/scram-admin.js';
-import { createDelegationTokenApiKey, createDelegationTokenMaxVersion, createDelegationTokenMinVersion, decodeCreateDelegationTokenRequest, decodeDescribeDelegationTokenRequest, decodeExpireDelegationTokenRequest, decodeRenewDelegationTokenRequest, describeDelegationTokenApiKey, describeDelegationTokenMaxVersion, describeDelegationTokenMinVersion, encodeCreateDelegationTokenResponse, encodeDescribeDelegationTokenResponse, encodeExpireDelegationTokenResponse, encodeRenewDelegationTokenResponse, expireDelegationTokenApiKey, expireDelegationTokenMaxVersion, expireDelegationTokenMinVersion, renewDelegationTokenApiKey, renewDelegationTokenMaxVersion, renewDelegationTokenMinVersion } from '../protocol/delegation-token.js';
+import { createDelegationTokenApiKey, createDelegationTokenMaxVersion, createDelegationTokenMinVersion, describeDelegationTokenApiKey, describeDelegationTokenMaxVersion, describeDelegationTokenMinVersion, expireDelegationTokenApiKey, expireDelegationTokenMaxVersion, expireDelegationTokenMinVersion, renewDelegationTokenApiKey, renewDelegationTokenMaxVersion, renewDelegationTokenMinVersion } from '../protocol/delegation-token.js';
 import { type KafkaRequestQuotaContext } from './connection-manager.js';
 import { generateKafkaUuid } from '../storage/storage-format.js';
 import { createKafkaSaslSession, handleSaslAuthenticate, handleSaslHandshake, type KafkaSaslSession } from './scram-authenticator.js';
-import type { KafkaAccessControlEntryRecord, KafkaDelegationTokenRecord, KafkaRemoveAccessControlEntryRecord, KafkaRemoveDelegationTokenRecord, KafkaRemoveUserScramCredentialRecord, KafkaUserScramCredentialRecord } from '../protocol/metadata-record.js';
+import type { KafkaAccessControlEntryRecord, KafkaDelegationTokenRecord, KafkaRemoveAccessControlEntryRecord, KafkaRemoveUserScramCredentialRecord, KafkaUserScramCredentialRecord } from '../protocol/metadata-record.js';
 import { saslAuthenticateApiKey, saslHandshakeApiKey } from '../protocol/sasl.js';
 import { decodeBrokerRequest, controllerApiVersions } from './protocol.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
@@ -47,7 +42,6 @@ interface KafkaControllerForwardContext {
 
 const scramMinimumIterations = 4_096;
 const scramMaximumIterations = 16_384;
-const clusterResourceName = 'kafka-cluster';
 
 function scramMechanismId(value: number): KafkaScramMechanism | undefined {
   return value === 1 || value === 2 ? value : undefined;
@@ -78,13 +72,6 @@ function createScramCredentialRecord(
     serverKey,
     iterations,
   };
-}
-
-function kafkaPrincipalParts(principal: string): { readonly principalType: string; readonly principalName: string } {
-  const separator = principal.indexOf(':');
-  return separator > 0
-    ? { principalType: principal.slice(0, separator), principalName: principal.slice(separator + 1) }
-    : { principalType: 'User', principalName: principal };
 }
 
 function compareKafkaAcls(left: KafkaAccessControlEntryRecord, right: KafkaAccessControlEntryRecord): number {
@@ -266,17 +253,17 @@ export interface KafkaSecurityApiHandlerContext {
 }
 
 export class KafkaSecurityApiHandler {
+  private readonly delegationTokenApiHandler: KafkaDelegationTokenApiHandler;
   private aclAlterationTail: Promise<void> = Promise.resolve();
   private clientQuotaAlterationTail: Promise<void> = Promise.resolve();
   private scramCredentialAlterationTail: Promise<void> = Promise.resolve();
-  private delegationTokenAlterationTail: Promise<void> = Promise.resolve();
 
-  constructor(private readonly context: KafkaSecurityApiHandlerContext) {}
+  constructor(private readonly context: KafkaSecurityApiHandlerContext) {
+    this.delegationTokenApiHandler = new KafkaDelegationTokenApiHandler(context);
+  }
 
   private get connectionsMaxReauthMs(): number { return this.context.connectionsMaxReauthMs; }
   private get delegationTokenSecretKey(): string | undefined { return this.context.delegationTokenSecretKey(); }
-  private get delegationTokenMaxLifetimeMs(): number { return this.context.delegationTokenMaxLifetimeMs; }
-  private get delegationTokenExpiryTimeMs(): number { return this.context.delegationTokenExpiryTimeMs; }
   private requireLogManager(): KafkaLogManager { return this.context.requireLogManager(); }
   private requireController(): KafkaRaftController { return this.context.requireController(); }
   private isAuthorized(principal: string, clientHost: string, resourceType: number, resourceName: string, operation: number): boolean {
@@ -1084,9 +1071,7 @@ export class KafkaSecurityApiHandler {
   }
 
   serializeDelegationTokenMutation<Response>(operation: () => Promise<Response>): Promise<Response> {
-    const task = this.delegationTokenAlterationTail.then(operation);
-    this.delegationTokenAlterationTail = task.then(() => undefined, () => undefined);
-    return task;
+    return this.delegationTokenApiHandler.serializeDelegationTokenMutation(operation);
   }
 
   async createDelegationTokenResponse(
@@ -1095,126 +1080,7 @@ export class KafkaSecurityApiHandler {
     session: KafkaSaslSession,
     clientHost: string,
   ): Promise<Uint8Array> {
-    let request;
-    try {
-      request = decodeCreateDelegationTokenRequest(apiVersion, body);
-    } catch {
-      return encodeCreateDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        principalType: '',
-        principalName: '',
-        requesterPrincipalType: '',
-        requesterPrincipalName: '',
-        issueTimestampMs: 0n,
-        expiryTimestampMs: 0n,
-        maxTimestampMs: 0n,
-        tokenId: '',
-        hmac: new Uint8Array(0),
-      });
-    }
-    const requester = kafkaPrincipalParts(session.principal);
-    const owner = request.ownerPrincipalName
-      ? { principalType: request.ownerPrincipalType || requester.principalType, principalName: request.ownerPrincipalName }
-      : requester;
-    const failure = (errorCode: number): Uint8Array => encodeCreateDelegationTokenResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode,
-      principalType: owner.principalType,
-      principalName: owner.principalName,
-      requesterPrincipalType: requester.principalType,
-      requesterPrincipalName: requester.principalName,
-      issueTimestampMs: 0n,
-      expiryTimestampMs: 0n,
-      maxTimestampMs: 0n,
-      tokenId: '',
-      hmac: new Uint8Array(0),
-    });
-    if (!this.delegationTokenChannelAllowed(session)) {
-      return failure(delegationTokenRequestNotAllowed);
-    }
-    if (this.delegationTokenSecretKey === undefined) {
-      return failure(delegationTokenAuthDisabled);
-    }
-    const ownerIsRequester = owner.principalType === requester.principalType &&
-      owner.principalName === requester.principalName;
-    const createTokenAuthorized = ownerIsRequester
-      ? this.isAuthorized(
-        session.principal,
-        clientHost,
-        kafkaAclResourceTypes.cluster,
-        clusterResourceName,
-        kafkaAclOperations.createTokens,
-      )
-      : owner.principalType === 'User' && this.isAuthorized(
-        session.principal,
-        clientHost,
-        kafkaAclResourceTypes.user,
-        owner.principalName,
-        kafkaAclOperations.createTokens,
-      );
-    if (!createTokenAuthorized) {
-      return failure(delegationTokenAuthorizationFailed);
-    }
-    const renewers = request.renewers.map(({ principalType, principalName }) => ({ principalType, principalName }));
-    if (renewers.some(({ principalType, principalName }) => principalType !== 'User' || principalName.length === 0)) {
-      return failure(invalidPrincipalType);
-    }
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return failure(notController);
-    }
-    return this.serializeDelegationTokenMutation(async () => {
-      const now = Date.now();
-      const maxLifetimeMs = request.maxLifetimeMs > 0n
-        ? Math.min(this.delegationTokenMaxLifetimeMs, Number(request.maxLifetimeMs))
-        : this.delegationTokenMaxLifetimeMs;
-      if (!Number.isSafeInteger(maxLifetimeMs) || maxLifetimeMs < 1) {
-        return failure(invalidRequest);
-      }
-      const issueTimestamp = BigInt(now);
-      const maxTimestamp = BigInt(now + maxLifetimeMs);
-      const expirationTimestamp = BigInt(Math.min(
-        Number(maxTimestamp),
-        now + this.delegationTokenExpiryTimeMs,
-      ));
-      const tokenId = randomUUID();
-      const token: KafkaDelegationTokenRecord = {
-        type: 'delegation-token',
-        owner: `${owner.principalType}:${owner.principalName}`,
-        requester: session.principal,
-        renewers: renewers.map(({ principalType, principalName }) => `${principalType}:${principalName}`),
-        issueTimestamp,
-        maxTimestamp,
-        expirationTimestamp,
-        tokenId,
-      };
-      const hmac = this.delegationTokenHmac(tokenId);
-      if (!hmac) {
-        return failure(delegationTokenAuthDisabled);
-      }
-      try {
-        const status = await this.requireLogManager().alterDelegationTokenRecords([token]);
-        if (status === 'timeout') {
-          return failure(requestTimedOut);
-        }
-      } catch {
-        return failure(kafkaStorageError);
-      }
-      return encodeCreateDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: 0,
-        principalType: owner.principalType,
-        principalName: owner.principalName,
-        requesterPrincipalType: requester.principalType,
-        requesterPrincipalName: requester.principalName,
-        issueTimestampMs: issueTimestamp,
-        expiryTimestampMs: expirationTimestamp,
-        maxTimestampMs: maxTimestamp,
-        tokenId,
-        hmac,
-      });
-    });
+    return this.delegationTokenApiHandler.createDelegationTokenResponse(apiVersion, body, session, clientHost);
   }
 
   async renewDelegationTokenResponse(
@@ -1222,61 +1088,7 @@ export class KafkaSecurityApiHandler {
     body: Uint8Array,
     session: KafkaSaslSession,
   ): Promise<Uint8Array> {
-    let request;
-    try {
-      request = decodeRenewDelegationTokenRequest(apiVersion, body);
-    } catch {
-      return encodeRenewDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        expiryTimestampMs: 0n,
-      });
-    }
-    const failure = (errorCode: number): Uint8Array => encodeRenewDelegationTokenResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode,
-      expiryTimestampMs: 0n,
-    });
-    if (!this.delegationTokenChannelAllowed(session)) {
-      return failure(delegationTokenRequestNotAllowed);
-    }
-    if (this.delegationTokenSecretKey === undefined) {
-      return failure(delegationTokenAuthDisabled);
-    }
-    const token = this.delegationTokenForHmac(request.hmac);
-    if (!token) {
-      return failure(delegationTokenNotFound);
-    }
-    if (token.owner !== session.principal && !token.renewers.includes(session.principal)) {
-      return failure(delegationTokenOwnerMismatch);
-    }
-    const now = Date.now();
-    if (Number(token.maxTimestamp) < now || Number(token.expirationTimestamp) < now) {
-      return failure(delegationTokenExpired);
-    }
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return failure(notController);
-    }
-    return this.serializeDelegationTokenMutation(async () => {
-      const renewPeriodMs = request.renewPeriodMs > 0n
-        ? Math.min(this.delegationTokenExpiryTimeMs, Number(request.renewPeriodMs))
-        : this.delegationTokenExpiryTimeMs;
-      const expiryTimestampMs = BigInt(Math.min(Number(token.maxTimestamp), now + renewPeriodMs));
-      try {
-        const status = await this.requireLogManager().alterDelegationTokenRecords([{
-          ...token,
-          expirationTimestamp: expiryTimestampMs,
-        }]);
-        return encodeRenewDelegationTokenResponse(apiVersion, {
-          throttleTimeMs: 0,
-          errorCode: status === 'updated' ? 0 : requestTimedOut,
-          expiryTimestampMs: status === 'updated' ? expiryTimestampMs : 0n,
-        });
-      } catch {
-        return failure(kafkaStorageError);
-      }
-    });
+    return this.delegationTokenApiHandler.renewDelegationTokenResponse(apiVersion, body, session);
   }
 
   async expireDelegationTokenResponse(
@@ -1284,65 +1096,7 @@ export class KafkaSecurityApiHandler {
     body: Uint8Array,
     session: KafkaSaslSession,
   ): Promise<Uint8Array> {
-    let request;
-    try {
-      request = decodeExpireDelegationTokenRequest(apiVersion, body);
-    } catch {
-      return encodeExpireDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        expiryTimestampMs: 0n,
-      });
-    }
-    const failure = (errorCode: number): Uint8Array => encodeExpireDelegationTokenResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode,
-      expiryTimestampMs: 0n,
-    });
-    if (!this.delegationTokenChannelAllowed(session)) {
-      return failure(delegationTokenRequestNotAllowed);
-    }
-    if (this.delegationTokenSecretKey === undefined) {
-      return failure(delegationTokenAuthDisabled);
-    }
-    const token = this.delegationTokenForHmac(request.hmac);
-    if (!token) {
-      return failure(delegationTokenNotFound);
-    }
-    if (token.owner !== session.principal && !token.renewers.includes(session.principal)) {
-      return failure(delegationTokenOwnerMismatch);
-    }
-    const now = Date.now();
-    if (request.expiryTimePeriodMs >= 0n &&
-      (Number(token.maxTimestamp) < now || Number(token.expirationTimestamp) < now)) {
-      return failure(delegationTokenExpired);
-    }
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return failure(notController);
-    }
-    return this.serializeDelegationTokenMutation(async () => {
-      const expiryTimestampMs = request.expiryTimePeriodMs < 0n
-        ? BigInt(now)
-        : BigInt(Math.min(
-          Number(token.maxTimestamp),
-          now + Number(request.expiryTimePeriodMs),
-        ));
-      const record: KafkaDelegationTokenRecord | KafkaRemoveDelegationTokenRecord =
-        request.expiryTimePeriodMs < 0n
-          ? { type: 'remove-delegation-token', tokenId: token.tokenId }
-          : { ...token, expirationTimestamp: expiryTimestampMs };
-      try {
-        const status = await this.requireLogManager().alterDelegationTokenRecords([record]);
-        return encodeExpireDelegationTokenResponse(apiVersion, {
-          throttleTimeMs: 0,
-          errorCode: status === 'updated' ? 0 : requestTimedOut,
-          expiryTimestampMs: status === 'updated' ? expiryTimestampMs : 0n,
-        });
-      } catch {
-        return failure(kafkaStorageError);
-      }
-    });
+    return this.delegationTokenApiHandler.expireDelegationTokenResponse(apiVersion, body, session);
   }
 
   describeDelegationTokenResponse(
@@ -1351,90 +1105,19 @@ export class KafkaSecurityApiHandler {
     session: KafkaSaslSession,
     clientHost: string,
   ): Uint8Array {
-    let request;
-    try {
-      request = decodeDescribeDelegationTokenRequest(apiVersion, body);
-    } catch {
-      return encodeDescribeDelegationTokenResponse(apiVersion, {
-        throttleTimeMs: 0,
-        errorCode: invalidRequest,
-        tokens: [],
-      });
-    }
-    const failure = (errorCode: number): Uint8Array => encodeDescribeDelegationTokenResponse(apiVersion, {
-      throttleTimeMs: 0,
-      errorCode,
-      tokens: [],
-    });
-    if (!this.delegationTokenChannelAllowed(session)) {
-      return failure(delegationTokenRequestNotAllowed);
-    }
-    if (this.delegationTokenSecretKey === undefined) {
-      return failure(delegationTokenAuthDisabled);
-    }
-    if (!this.isAuthorized(
-      session.principal,
-      clientHost,
-      kafkaAclResourceTypes.cluster,
-      clusterResourceName,
-      kafkaAclOperations.describeTokens,
-    )) {
-      return failure(delegationTokenAuthorizationFailed);
-    }
-    const controller = this.requireController();
-    if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
-      return failure(notController);
-    }
-    if (request.owners?.some(({ principalType, principalName }) =>
-      principalType.length === 0 || principalName.length === 0)) {
-      return failure(invalidPrincipalType);
-    }
-    const ownerFilter = request.owners === null ? undefined : new Set(request.owners.map(({ principalType, principalName }) =>
-      `${principalType}:${principalName}`));
-    const now = Date.now();
-    const tokens = this.requireLogManager().getDelegationTokens()
-      .filter((token) => Number(token.expirationTimestamp) >= now && Number(token.maxTimestamp) >= now &&
-        (ownerFilter === undefined || ownerFilter.has(token.owner)))
-      .map((token) => {
-        const owner = kafkaPrincipalParts(token.owner);
-        const requester = kafkaPrincipalParts(token.requester);
-        return {
-          ...owner,
-          ...(apiVersion >= 3 ? {
-            requesterPrincipalType: requester.principalType,
-            requesterPrincipalName: requester.principalName,
-          } : {}),
-          issueTimestamp: token.issueTimestamp,
-          expiryTimestamp: token.expirationTimestamp,
-          maxTimestamp: token.maxTimestamp,
-          tokenId: token.tokenId,
-          hmac: this.delegationTokenHmac(token.tokenId) ?? new Uint8Array(0),
-          renewers: token.renewers.map((renewer) => kafkaPrincipalParts(renewer)),
-        };
-      });
-    return encodeDescribeDelegationTokenResponse(apiVersion, { throttleTimeMs: 0, errorCode: 0, tokens });
+    return this.delegationTokenApiHandler.describeDelegationTokenResponse(apiVersion, body, session, clientHost);
   }
 
   delegationTokenHmac(tokenId: string): Buffer | undefined {
-    if (this.delegationTokenSecretKey === undefined) {
-      return undefined;
-    }
-    return createHmac('sha512', this.delegationTokenSecretKey).update(tokenId, 'utf8').digest();
+    return this.delegationTokenApiHandler.delegationTokenHmac(tokenId);
   }
 
   delegationTokenForHmac(hmac: Uint8Array): KafkaDelegationTokenRecord | undefined {
-    const logManager = this.requireLogManager();
-    for (const token of logManager.getDelegationTokens()) {
-      const expected = this.delegationTokenHmac(token.tokenId);
-      if (expected && expected.byteLength === hmac.byteLength && timingSafeEqual(expected, hmac)) {
-        return token;
-      }
-    }
-    return undefined;
+    return this.delegationTokenApiHandler.delegationTokenForHmac(hmac);
   }
 
   delegationTokenChannelAllowed(session: KafkaSaslSession): boolean {
-    return session.authenticated && session.selectedMechanism !== undefined && !session.tokenAuthenticated;
+    return this.delegationTokenApiHandler.delegationTokenChannelAllowed(session);
   }
 
   describeUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Uint8Array {

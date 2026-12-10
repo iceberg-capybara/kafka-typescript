@@ -33,6 +33,7 @@ import {
   KafkaProtocolError,
 } from '../errors.js';
 import { KafkaSecurityApiHandler } from './security-api-handler.js';
+import { clusterResourceName } from './security-constants.js';
 import { requestHeaderVersionForApi, responseHeaderVersionForApi } from '../protocol/frame.js';
 import { apiVersionsKey } from '../protocol/api-versions.js';
 import {
@@ -351,7 +352,6 @@ const defaultConnectionsMaxIdleMs = 10 * 60 * 1_000;
 const defaultRequestReceiveTimeoutMs = 5 * 60 * 1_000;
 const defaultResponseWriteTimeoutMs = 30_000;
 const internalTopicNames = new Set([internalOffsetsTopic, '__transaction_state', '__share_group_state']);
-const clusterResourceName = 'kafka-cluster';
 const defaultReplicaLagTimeMaxMs = 30_000;
 const ZERO_TOPIC_ID = Buffer.alloc(16).toString('base64url');
 export interface KafkaBrokerServerOptions {
