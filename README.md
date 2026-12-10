@@ -116,9 +116,9 @@ broker-side check without Docker. Run `npm run test:multi-broker` to verify an
 `acks=-1` write across a three-broker cluster.
 
 Run `npm run benchmark:throughput` for three independent single-broker runs
-with 100-byte records. It prints the per-run results and median produce and
-consume rates as JSON. Use `-- --records=200000 --batch-size=200` to adjust
-the workload.
+with 100-byte records. The JSON reports cold-start consume throughput, first
+poll latency, post-rebalance consume throughput, and median rates. Use
+`-- --records=200000 --batch-size=200` to adjust the workload.
 
 CI checks lint, types, and tests on Node.js 22 and 24, and verifies the packed
 package on Node.js 22. It also checks client and broker interoperability with

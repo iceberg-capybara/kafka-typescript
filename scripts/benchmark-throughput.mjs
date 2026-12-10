@@ -194,11 +194,15 @@ async function runOnce(runNumber) {
     consumer.subscribe([topic]);
     const consumedOffsets = new Set();
     const consumeStarted = performance.now();
+    let firstPollElapsedMs = 0;
+    let firstPollRecords = 0;
+    let firstPollMeasured = false;
     const deadline = Date.now() + options.timeoutMs;
     while (consumedOffsets.size < options.records) {
       if (Date.now() >= deadline) {
         throw new Error(`Consumer received ${consumedOffsets.size} of ${options.records} records before the deadline.`);
       }
+      const pollStarted = performance.now();
       const records = await consumer.poll();
       for (const record of records) {
         if (record.topic !== topic || record.partition !== 0) {
@@ -213,8 +217,15 @@ async function runOnce(runNumber) {
         }
         consumedOffsets.add(offset);
       }
+      if (!firstPollMeasured) {
+        firstPollMeasured = true;
+        firstPollElapsedMs = performance.now() - pollStarted;
+        firstPollRecords = records.length;
+      }
     }
     const consumeElapsedMs = performance.now() - consumeStarted;
+    const postInitialPollElapsedMs = Math.max(0, consumeElapsedMs - firstPollElapsedMs);
+    const postInitialPollRecords = Math.max(0, consumedOffsets.size - firstPollRecords);
     for (let offset = 0; offset < options.records; offset += 1) {
       if (!consumedOffsets.has(String(offset))) {
         throw new Error(`Consumer did not receive offset ${offset}.`);
@@ -227,8 +238,14 @@ async function runOnce(runNumber) {
       consumedRecords: consumedOffsets.size,
       produceElapsedMs: Number(produceElapsedMs.toFixed(2)),
       consumeElapsedMs: Number(consumeElapsedMs.toFixed(2)),
+      firstPollElapsedMs: Number(firstPollElapsedMs.toFixed(2)),
+      firstPollRecords,
+      postInitialPollElapsedMs: Number(postInitialPollElapsedMs.toFixed(2)),
       produceRecordsPerSecond: Math.round(options.records * 1_000 / produceElapsedMs),
       consumeRecordsPerSecond: Math.round(options.records * 1_000 / consumeElapsedMs),
+      postInitialPollRecordsPerSecond: postInitialPollElapsedMs > 0 && postInitialPollRecords > 0
+        ? Math.round(postInitialPollRecords * 1_000 / postInitialPollElapsedMs)
+        : null,
     };
   } finally {
     await consumer?.close().catch(() => undefined);
@@ -265,5 +282,8 @@ process.stdout.write(`${JSON.stringify({
   median: {
     produceRecordsPerSecond: median(results.map(({ produceRecordsPerSecond }) => produceRecordsPerSecond)),
     consumeRecordsPerSecond: median(results.map(({ consumeRecordsPerSecond }) => consumeRecordsPerSecond)),
+    postInitialPollRecordsPerSecond: median(results
+      .map(({ postInitialPollRecordsPerSecond }) => postInitialPollRecordsPerSecond)
+      .filter((rate) => rate !== null)),
   },
 }, null, 2)}\n`);
