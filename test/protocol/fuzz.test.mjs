@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { crc32c } from '../../dist/protocol/crc32c.js';
 import { KafkaCorruptMessageError, KafkaProtocolError } from '../../dist/errors.js';
@@ -28,6 +29,32 @@ const requestDecoders = Object.entries(protocol)
 const responseDecoders = Object.entries(protocol)
   .filter(([name, decode]) => /^decode.+Response(?:V\d+)?$/u.test(name) && typeof decode === 'function')
   .sort(([left], [right]) => left.localeCompare(right));
+const kafka44Reference = JSON.parse(await readFile(
+  new URL('../fixtures/kafka-4.4.0-wire-vectors.json', import.meta.url),
+  'utf8',
+));
+const kafka44ResponseVectors = [
+  ['consumer-group-heartbeat-response-v1', (body) => protocol.decodeConsumerGroupHeartbeatResponse(1, body)],
+  ['add-offsets-to-txn-response-v4', (body) => protocol.decodeAddOffsetsToTxnResponse(4, body)],
+  ['end-txn-response-v5', (body) => protocol.decodeEndTxnResponse(5, body)],
+  ['txn-offset-commit-response-v6', (body) => protocol.decodeTxnOffsetCommitResponse(6, body)],
+  ['fetch-response-v18', (body) => protocol.decodeFetchResponse(18, body)],
+  ['describe-topic-partitions-response-v0', (body) => protocol.decodeDescribeTopicPartitionsResponse(body)],
+  ['api-versions-response-v4', (body) => protocol.decodeApiVersionsResponseBody(4, body)],
+  ['sasl-authenticate-response-v2', (body) => protocol.decodeSaslAuthenticateResponse(2, body)],
+  ['init-producer-id-response-v6', (body) => protocol.decodeInitProducerIdResponse(6, body)],
+  ['find-coordinator-response-v6', (body) => protocol.decodeFindCoordinatorResponse(6, body)],
+  ['list-offsets-response-v11', (body) => protocol.decodeListOffsetsResponse(11, body)],
+  ['offset-fetch-response-v10', (body) => protocol.decodeOffsetFetchResponse(10, body)],
+  ['metadata-response-v13', (body) => protocol.decodeMetadataResponse(13, body)],
+  ['produce-response-v13', (body) => protocol.decodeProduceResponse(13, body)],
+  ['join-group-response-v9', (body) => protocol.decodeJoinGroupResponse(9, body)],
+  ['heartbeat-response-v4', (body) => protocol.decodeHeartbeatResponse(4, body)],
+  ['share-group-heartbeat-response-v1', (body) => protocol.decodeShareGroupHeartbeatResponse(1, body)],
+  ['share-group-describe-response-v1', (body) => protocol.decodeShareGroupDescribeResponse(1, body)],
+  ['share-fetch-response-v2', (body) => protocol.decodeShareFetchResponse(2, body)],
+  ['share-acknowledge-response-v2', (body) => protocol.decodeShareAcknowledgeResponse(2, body)],
+];
 
 test('Kafka frame decoder handles deterministic malformed streams within its size limit', {
   timeout: 10_000,
@@ -190,5 +217,50 @@ test('exported Kafka response decoders reject malformed inputs without runtime f
   }
 
   assert.equal(attempts, responseDecoders.length * 256);
+  assert.ok(rejectedResponses > 0);
+});
+
+test('Kafka 4.4 response vectors tolerate deterministic truncation and mutation', {
+  timeout: 10_000,
+}, () => {
+  const random = seededRandom(0x44f00d5);
+  let attempts = 0;
+  let rejectedResponses = 0;
+
+  assert.equal(kafka44ResponseVectors.length, 20);
+  for (const [name, decode] of kafka44ResponseVectors) {
+    const reference = Buffer.from(kafka44Reference.vectors[name], 'hex');
+    decode(reference);
+
+    for (let end = 0; end < reference.byteLength; end += 1) {
+      try {
+        decode(reference.subarray(0, end));
+      } catch (cause) {
+        assert.ok(cause instanceof KafkaProtocolError || cause instanceof KafkaCorruptMessageError,
+          `${name} truncation should fail with a Kafka error, received ${String(cause)}`);
+        rejectedResponses += 1;
+      }
+      attempts += 1;
+    }
+
+    for (let iteration = 0; iteration < 32; iteration += 1) {
+      const candidate = Buffer.from(reference);
+      const mutationCount = 1 + random() % Math.min(4, candidate.byteLength);
+      for (let mutation = 0; mutation < mutationCount; mutation += 1) {
+        const offset = random() % candidate.byteLength;
+        candidate[offset] ^= 1 + random() % 0xff;
+      }
+      try {
+        decode(candidate);
+      } catch (cause) {
+        assert.ok(cause instanceof KafkaProtocolError || cause instanceof KafkaCorruptMessageError,
+          `${name} mutation should fail with a Kafka error, received ${String(cause)}`);
+        rejectedResponses += 1;
+      }
+      attempts += 1;
+    }
+  }
+
+  assert.ok(attempts > kafka44ResponseVectors.length * 32);
   assert.ok(rejectedResponses > 0);
 });
