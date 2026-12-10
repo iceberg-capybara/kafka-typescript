@@ -33,10 +33,19 @@ import org.apache.kafka.common.message.ProduceResponseData;
 import org.apache.kafka.common.message.ProduceRequestData;
 import org.apache.kafka.common.message.SaslAuthenticateRequestData;
 import org.apache.kafka.common.message.SaslAuthenticateResponseData;
+import org.apache.kafka.common.message.ShareAcknowledgeRequestData;
+import org.apache.kafka.common.message.ShareAcknowledgeResponseData;
+import org.apache.kafka.common.message.ShareFetchRequestData;
+import org.apache.kafka.common.message.ShareFetchResponseData;
+import org.apache.kafka.common.message.ShareGroupDescribeRequestData;
+import org.apache.kafka.common.message.ShareGroupDescribeResponseData;
+import org.apache.kafka.common.message.ShareGroupHeartbeatRequestData;
+import org.apache.kafka.common.message.ShareGroupHeartbeatResponseData;
 import org.apache.kafka.common.message.TxnOffsetCommitRequestData;
 import org.apache.kafka.common.message.TxnOffsetCommitResponseData;
 import org.apache.kafka.common.protocol.Message;
 import org.apache.kafka.common.protocol.MessageUtil;
+import org.apache.kafka.common.record.internal.MemoryRecords;
 
 public final class Kafka44WireVectors {
     private static void print(String name, short version, Message message) {
@@ -508,5 +517,168 @@ public final class Kafka44WireVectors {
                 .setGroupInstanceId("instance-1"));
         print("heartbeat-response-v4", (short) 4,
             new HeartbeatResponseData().setThrottleTimeMs(31).setErrorCode((short) 0));
+
+        ShareGroupHeartbeatRequestData shareGroupHeartbeatRequest = new ShareGroupHeartbeatRequestData()
+            .setGroupId("share-group")
+            .setMemberId("member-a")
+            .setMemberEpoch(4)
+            .setRackId("rack-a")
+            .setSubscribedTopicNames(List.of("orders", "payments"));
+        print("share-group-heartbeat-v1", (short) 1, shareGroupHeartbeatRequest);
+
+        ShareGroupHeartbeatResponseData shareGroupHeartbeatResponse = new ShareGroupHeartbeatResponseData()
+            .setThrottleTimeMs(2)
+            .setErrorCode((short) 0)
+            .setErrorMessage(null)
+            .setMemberId("member-a")
+            .setMemberEpoch(5)
+            .setHeartbeatIntervalMs(3_000)
+            .setAssignment(new ShareGroupHeartbeatResponseData.Assignment().setTopicPartitions(List.of(
+                new ShareGroupHeartbeatResponseData.TopicPartitions()
+                    .setTopicId(topicId)
+                    .setPartitions(List.of(0, 2))
+            )));
+        print("share-group-heartbeat-response-v1", (short) 1, shareGroupHeartbeatResponse);
+
+        ShareGroupDescribeRequestData shareGroupDescribeRequest = new ShareGroupDescribeRequestData()
+            .setGroupIds(List.of("share-group", "other"))
+            .setIncludeAuthorizedOperations(true);
+        print("share-group-describe-v1", (short) 1, shareGroupDescribeRequest);
+
+        ShareGroupDescribeResponseData shareGroupDescribeResponse = new ShareGroupDescribeResponseData()
+            .setThrottleTimeMs(3)
+            .setGroups(List.of(new ShareGroupDescribeResponseData.DescribedGroup()
+                .setErrorCode((short) 0)
+                .setErrorMessage(null)
+                .setGroupId("share-group")
+                .setGroupState("Stable")
+                .setGroupEpoch(6)
+                .setAssignmentEpoch(7)
+                .setAssignorName("uniform")
+                .setMembers(List.of(new ShareGroupDescribeResponseData.Member()
+                    .setMemberId("member-a")
+                    .setRackId(null)
+                    .setMemberEpoch(6)
+                    .setClientId("client-a")
+                    .setClientHost("/127.0.0.1")
+                    .setSubscribedTopicNames(List.of("orders"))
+                    .setAssignment(new ShareGroupDescribeResponseData.Assignment().setTopicPartitions(List.of(
+                        new ShareGroupDescribeResponseData.TopicPartitions()
+                            .setTopicId(topicId)
+                            .setTopicName("orders")
+                            .setPartitions(List.of(0, 1))
+                    )))))
+                .setAuthorizedOperations(15)));
+        print("share-group-describe-response-v1", (short) 1, shareGroupDescribeResponse);
+
+        List<ShareFetchRequestData.AcknowledgementBatch> acknowledgementBatches = List.of(
+            new ShareFetchRequestData.AcknowledgementBatch()
+                .setFirstOffset(10)
+                .setLastOffset(12)
+                .setAcknowledgeTypes(List.of((byte) 0, (byte) 1, (byte) 2, (byte) 3, (byte) 4))
+        );
+        ShareFetchRequestData shareFetchRequest = new ShareFetchRequestData()
+            .setGroupId(null)
+            .setMemberId(null)
+            .setShareSessionEpoch(4)
+            .setMaxWaitMs(1_000)
+            .setMinBytes(1)
+            .setMaxBytes(10_000)
+            .setMaxRecords(50)
+            .setBatchSize(10)
+            .setShareAcquireMode((byte) 1)
+            .setIsRenewAck(true)
+            .setTopics(new ShareFetchRequestData.FetchTopicCollection(List.of(
+                new ShareFetchRequestData.FetchTopic()
+                    .setTopicId(topicId)
+                    .setPartitions(new ShareFetchRequestData.FetchPartitionCollection(List.of(
+                        new ShareFetchRequestData.FetchPartition()
+                            .setPartitionIndex(1)
+                            .setAcknowledgementBatches(acknowledgementBatches)
+                    )))
+            )))
+            .setForgottenTopicsData(List.of(new ShareFetchRequestData.ForgottenTopic()
+                .setTopicId(topicId)
+                .setPartitions(List.of(2))));
+        print("share-fetch-v2", (short) 2, shareFetchRequest);
+
+        ShareFetchResponseData shareFetchResponse = new ShareFetchResponseData()
+            .setThrottleTimeMs(2)
+            .setErrorCode((short) 0)
+            .setErrorMessage(null)
+            .setAcquisitionLockTimeoutMs(50)
+            .setResponses(new ShareFetchResponseData.ShareFetchableTopicResponseCollection(List.of(
+                new ShareFetchResponseData.ShareFetchableTopicResponse()
+                    .setTopicId(topicId)
+                    .setPartitions(List.of(new ShareFetchResponseData.PartitionData()
+                        .setPartitionIndex(1)
+                        .setErrorCode((short) 0)
+                        .setErrorMessage(null)
+                        .setAcknowledgeErrorCode((short) 0)
+                        .setAcknowledgeErrorMessage(null)
+                        .setCurrentLeader(new ShareFetchResponseData.LeaderIdAndEpoch()
+                            .setLeaderId(2)
+                            .setLeaderEpoch(5))
+                        .setRecords(MemoryRecords.EMPTY)
+                        .setAcquiredRecords(List.of(new ShareFetchResponseData.AcquiredRecords()
+                            .setFirstOffset(20)
+                            .setLastOffset(22)
+                            .setDeliveryCount((short) 2)))))
+            )))
+            .setNodeEndpoints(new ShareFetchResponseData.NodeEndpointCollection(List.of(
+                new ShareFetchResponseData.NodeEndpoint()
+                    .setNodeId(2)
+                    .setHost("broker-a")
+                    .setPort(9092)
+                    .setRack(null)
+            )));
+        print("share-fetch-response-v2", (short) 2, shareFetchResponse);
+
+        List<ShareAcknowledgeRequestData.AcknowledgementBatch> shareAcknowledgementBatches = List.of(
+            new ShareAcknowledgeRequestData.AcknowledgementBatch()
+                .setFirstOffset(10)
+                .setLastOffset(12)
+                .setAcknowledgeTypes(List.of((byte) 0, (byte) 1, (byte) 2, (byte) 3, (byte) 4))
+        );
+        ShareAcknowledgeRequestData shareAcknowledgeRequest = new ShareAcknowledgeRequestData()
+            .setGroupId(null)
+            .setMemberId(null)
+            .setShareSessionEpoch(8)
+            .setIsRenewAck(true)
+            .setTopics(new ShareAcknowledgeRequestData.AcknowledgeTopicCollection(List.of(
+                new ShareAcknowledgeRequestData.AcknowledgeTopic()
+                    .setTopicId(topicId)
+                    .setPartitions(new ShareAcknowledgeRequestData.AcknowledgePartitionCollection(List.of(
+                        new ShareAcknowledgeRequestData.AcknowledgePartition()
+                            .setPartitionIndex(1)
+                            .setAcknowledgementBatches(shareAcknowledgementBatches)
+                    )))
+            )));
+        print("share-acknowledge-v2", (short) 2, shareAcknowledgeRequest);
+
+        ShareAcknowledgeResponseData shareAcknowledgeResponse = new ShareAcknowledgeResponseData()
+            .setThrottleTimeMs(4)
+            .setErrorCode((short) 0)
+            .setErrorMessage(null)
+            .setAcquisitionLockTimeoutMs(75)
+            .setResponses(new ShareAcknowledgeResponseData.ShareAcknowledgeTopicResponseCollection(List.of(
+                new ShareAcknowledgeResponseData.ShareAcknowledgeTopicResponse()
+                    .setTopicId(topicId)
+                    .setPartitions(List.of(new ShareAcknowledgeResponseData.PartitionData()
+                        .setPartitionIndex(1)
+                        .setErrorCode((short) 0)
+                        .setErrorMessage(null)
+                        .setCurrentLeader(new ShareAcknowledgeResponseData.LeaderIdAndEpoch()
+                            .setLeaderId(2)
+                            .setLeaderEpoch(5))))
+            )))
+            .setNodeEndpoints(new ShareAcknowledgeResponseData.NodeEndpointCollection(List.of(
+                new ShareAcknowledgeResponseData.NodeEndpoint()
+                    .setNodeId(2)
+                    .setHost("broker-a")
+                    .setPort(9092)
+                    .setRack(null)
+            )));
+        print("share-acknowledge-response-v2", (short) 2, shareAcknowledgeResponse);
     }
 }

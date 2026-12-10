@@ -72,6 +72,14 @@ try {
     'join-group-response-v9',
     'heartbeat-v4',
     'heartbeat-response-v4',
+    'share-group-heartbeat-v1',
+    'share-group-heartbeat-response-v1',
+    'share-group-describe-v1',
+    'share-group-describe-response-v1',
+    'share-fetch-v2',
+    'share-fetch-response-v2',
+    'share-acknowledge-v2',
+    'share-acknowledge-response-v2',
   ];
   if (expectedVectors.some((name) => !/^(?:[0-9a-f]{2})+$/u.test(vectors[name] ?? ''))) {
     throw new Error('Kafka wire-vector generator omitted a reference vector');

@@ -68,6 +68,24 @@ import {
   encodeSaslAuthenticateResponse,
 } from '../../dist/protocol/sasl.js';
 import {
+  decodeShareAcknowledgeRequest,
+  decodeShareAcknowledgeResponse,
+  decodeShareFetchRequest,
+  decodeShareFetchResponse,
+  decodeShareGroupDescribeRequest,
+  decodeShareGroupDescribeResponse,
+  decodeShareGroupHeartbeatRequest,
+  decodeShareGroupHeartbeatResponse,
+  encodeShareAcknowledgeRequest,
+  encodeShareAcknowledgeResponse,
+  encodeShareFetchRequest,
+  encodeShareFetchResponse,
+  encodeShareGroupDescribeRequest,
+  encodeShareGroupDescribeResponse,
+  encodeShareGroupHeartbeatRequest,
+  encodeShareGroupHeartbeatResponse,
+} from '../../dist/protocol/share.js';
+import {
   decodeAddOffsetsToTxnRequest,
   decodeAddOffsetsToTxnResponse,
   decodeEndTxnRequest,
@@ -571,4 +589,137 @@ test('group, offsets, metadata, and produce codecs match Kafka 4.4 Java bytes', 
   const heartbeatResponse = { throttleTimeMs: 31, errorCode: 0 };
   assertReferenceBytes('heartbeat-response-v4', encodeHeartbeatResponse(4, heartbeatResponse));
   assert.deepEqual(decodeHeartbeatResponse(4, referenceBytes('heartbeat-response-v4')), heartbeatResponse);
+});
+
+test('share-group codecs match Kafka 4.4 Java bytes', () => {
+  const heartbeatRequest = {
+    groupId: 'share-group',
+    memberId: 'member-a',
+    memberEpoch: 4,
+    rackId: 'rack-a',
+    subscribedTopicNames: ['orders', 'payments'],
+  };
+  assertReferenceBytes('share-group-heartbeat-v1', encodeShareGroupHeartbeatRequest(1, heartbeatRequest));
+  assert.deepEqual(decodeShareGroupHeartbeatRequest(1, referenceBytes('share-group-heartbeat-v1')),
+    heartbeatRequest);
+  const heartbeatResponse = {
+    throttleTimeMs: 2,
+    errorCode: 0,
+    errorMessage: null,
+    memberId: 'member-a',
+    memberEpoch: 5,
+    heartbeatIntervalMs: 3_000,
+    assignment: [{ topicId, partitions: [0, 2] }],
+  };
+  assertReferenceBytes('share-group-heartbeat-response-v1',
+    encodeShareGroupHeartbeatResponse(1, heartbeatResponse));
+  assert.deepEqual(decodeShareGroupHeartbeatResponse(1,
+    referenceBytes('share-group-heartbeat-response-v1')), heartbeatResponse);
+
+  const describeRequest = { groupIds: ['share-group', 'other'], includeAuthorizedOperations: true };
+  assertReferenceBytes('share-group-describe-v1', encodeShareGroupDescribeRequest(1, describeRequest));
+  assert.deepEqual(decodeShareGroupDescribeRequest(1, referenceBytes('share-group-describe-v1')),
+    describeRequest);
+  const describeResponse = {
+    throttleTimeMs: 3,
+    groups: [{
+      errorCode: 0,
+      errorMessage: null,
+      groupId: 'share-group',
+      groupState: 'Stable',
+      groupEpoch: 6,
+      assignmentEpoch: 7,
+      assignorName: 'uniform',
+      members: [{
+        memberId: 'member-a',
+        rackId: null,
+        memberEpoch: 6,
+        clientId: 'client-a',
+        clientHost: '/127.0.0.1',
+        subscribedTopicNames: ['orders'],
+        assignment: { topicPartitions: [{ topicId, topicName: 'orders', partitions: [0, 1] }] },
+      }],
+      authorizedOperations: 15,
+    }],
+  };
+  assertReferenceBytes('share-group-describe-response-v1',
+    encodeShareGroupDescribeResponse(1, describeResponse));
+  assert.deepEqual(decodeShareGroupDescribeResponse(1,
+    referenceBytes('share-group-describe-response-v1')), describeResponse);
+
+  const acknowledgementBatches = [{
+    firstOffset: 10n,
+    lastOffset: 12n,
+    acknowledgeTypes: [0, 1, 2, 3, 4],
+  }];
+  const shareFetchRequest = {
+    groupId: null,
+    memberId: null,
+    shareSessionEpoch: 4,
+    maxWaitMs: 1_000,
+    minBytes: 1,
+    maxBytes: 10_000,
+    maxRecords: 50,
+    batchSize: 10,
+    shareAcquireMode: 1,
+    isRenewAck: true,
+    topics: [{ topicId, partitions: [{ partitionIndex: 1, acknowledgementBatches }] }],
+    forgottenTopicsData: [{ topicId, partitions: [2] }],
+  };
+  assertReferenceBytes('share-fetch-v2', encodeShareFetchRequest(2, shareFetchRequest));
+  assert.deepEqual(decodeShareFetchRequest(2, referenceBytes('share-fetch-v2')), shareFetchRequest);
+  const shareFetchResponse = {
+    throttleTimeMs: 2,
+    errorCode: 0,
+    errorMessage: null,
+    acquisitionLockTimeoutMs: 50,
+    responses: [{
+      topicId,
+      partitions: [{
+        partitionIndex: 1,
+        errorCode: 0,
+        errorMessage: null,
+        acknowledgeErrorCode: 0,
+        acknowledgeErrorMessage: null,
+        currentLeader: { leaderId: 2, leaderEpoch: 5 },
+        records: Buffer.alloc(0),
+        acquiredRecords: [{ firstOffset: 20n, lastOffset: 22n, deliveryCount: 2 }],
+      }],
+    }],
+    nodeEndpoints: [{ nodeId: 2, host: 'broker-a', port: 9092, rack: null }],
+  };
+  assertReferenceBytes('share-fetch-response-v2', encodeShareFetchResponse(2, shareFetchResponse));
+  assert.deepEqual(decodeShareFetchResponse(2, referenceBytes('share-fetch-response-v2')),
+    shareFetchResponse);
+
+  const shareAcknowledgeRequest = {
+    groupId: null,
+    memberId: null,
+    shareSessionEpoch: 8,
+    isRenewAck: true,
+    topics: [{ topicId, partitions: [{ partitionIndex: 1, acknowledgementBatches }] }],
+  };
+  assertReferenceBytes('share-acknowledge-v2', encodeShareAcknowledgeRequest(2, shareAcknowledgeRequest));
+  assert.deepEqual(decodeShareAcknowledgeRequest(2, referenceBytes('share-acknowledge-v2')),
+    shareAcknowledgeRequest);
+  const shareAcknowledgeResponse = {
+    throttleTimeMs: 4,
+    errorCode: 0,
+    errorMessage: null,
+    acquisitionLockTimeoutMs: 75,
+    responses: [{
+      topicId,
+      partitions: [{
+        partitionIndex: 1,
+        errorCode: 0,
+        errorMessage: null,
+        currentLeader: { leaderId: 2, leaderEpoch: 5 },
+      }],
+    }],
+    nodeEndpoints: [{ nodeId: 2, host: 'broker-a', port: 9092, rack: null }],
+  };
+  assertReferenceBytes('share-acknowledge-response-v2',
+    encodeShareAcknowledgeResponse(2, shareAcknowledgeResponse));
+  assert.deepEqual(decodeShareAcknowledgeResponse(2,
+    referenceBytes('share-acknowledge-response-v2')), shareAcknowledgeResponse);
 });
