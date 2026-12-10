@@ -41,6 +41,9 @@ Set `onLog(event)` to receive structured client warnings when periodic metadata
 refreshes fail. The client reports once during a continuous failure period and
 resumes reporting after metadata refresh succeeds. Client warnings flow through
 the supplied callback, so applications can direct them to their logging system.
+Set `onRequest(event)` to collect per-request API key and version, request and
+response body sizes, elapsed time, outcome, and failure details for client-side
+metrics.
 The client exposes `connected`, `apiVersions`, and `metadataSnapshot` state.
 
 | Capability | Methods |

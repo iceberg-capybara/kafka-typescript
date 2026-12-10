@@ -223,10 +223,12 @@ test('bootstrap negotiates API versions and loads broker and topic metadata', as
     });
   });
   port = await listen(server);
+  const requestEvents = [];
   const client = new KafkaClient({
     brokers: [`127.0.0.1:${port}`],
     requestTimeoutMs: 2_000,
     metadataRefreshIntervalMs: 0,
+    onRequest: (event) => requestEvents.push(event),
   });
   t.after(() => {
     client.disconnect();
@@ -238,6 +240,9 @@ test('bootstrap negotiates API versions and loads broker and topic metadata', as
   assert.equal(client.apiVersions.find(({ apiKey }) => apiKey === 18)?.maxVersion, 5);
   assert.equal(client.metadataSnapshot?.brokers[0]?.port, port);
   assert.equal(client.metadataSnapshot?.topics[0]?.name, 'events');
+  assert.ok(requestEvents.some((event) => event.apiKey === 18 && event.succeeded));
+  assert.ok(requestEvents.some((event) => event.apiKey === 3 && event.succeeded));
+  assert.ok(requestEvents.every((event) => event.durationMs >= 0));
 
   const metadata = await client.fetchMetadata(['events']);
   assert.deepEqual(requestedTopics, [[], ['events']]);

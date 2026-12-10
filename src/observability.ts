@@ -9,6 +9,18 @@ export interface KafkaLogEvent {
 
 export type KafkaLogHandler = (event: KafkaLogEvent) => void | Promise<void>;
 
+export interface KafkaClientRequestEvent {
+  readonly apiKey: number;
+  readonly apiVersion: number;
+  readonly requestBodyBytes: number;
+  readonly responseBodyBytes: number;
+  readonly durationMs: number;
+  readonly succeeded: boolean;
+  readonly failure?: unknown;
+}
+
+export type KafkaClientRequestObserver = (event: KafkaClientRequestEvent) => void | Promise<void>;
+
 const logObserverDebug = debuglog('kafka:observability');
 
 export function emitKafkaLog(onLog: KafkaLogHandler | undefined, event: KafkaLogEvent): void {

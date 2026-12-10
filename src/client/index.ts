@@ -47,7 +47,12 @@ export {
   type KafkaConsumerRecord,
 } from './kafka-consumer.js';
 export type { KafkaSASLOptions } from './sasl.js';
-export type { KafkaLogEvent, KafkaLogHandler } from '../observability.js';
+export type {
+  KafkaClientRequestEvent,
+  KafkaClientRequestObserver,
+  KafkaLogEvent,
+  KafkaLogHandler,
+} from '../observability.js';
 export {
   KafkaBrokerError,
   KafkaProtocolError,

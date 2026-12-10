@@ -87,6 +87,61 @@ test('connection request, send, and close enforce the connection lifecycle', asy
   await assert.rejects(connection.connect(), /cannot be reopened/u);
 });
 
+test('connection request observer reports request sizes, latency, and failures', async (t) => {
+  const events = [];
+  let requestCount = 0;
+  const server = createServer((socket) => readRequests(socket, ({ correlationId }) => {
+    requestCount += 1;
+    if (requestCount === 1) {
+      socket.write(encodeFrame(new KafkaEncoder()
+        .writeInt32(correlationId)
+        .writeRawBytes(Uint8Array.of(4, 5))
+        .toUint8Array()));
+    }
+  }));
+  const port = await listen(server);
+  const connection = makeConnection(port, {
+    requestTimeoutMs: 25,
+    onRequest: (event) => events.push(event),
+  });
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+
+  const response = await connection.request({
+    apiKey: 3,
+    apiVersion: 0,
+    body: Uint8Array.of(1, 2, 3),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+  });
+  assert.deepEqual(response.body, Uint8Array.of(4, 5));
+  assert.deepEqual(events[0], {
+    apiKey: 3,
+    apiVersion: 0,
+    requestBodyBytes: 3,
+    responseBodyBytes: 2,
+    durationMs: events[0]?.durationMs,
+    succeeded: true,
+  });
+  assert.ok(events[0]?.durationMs >= 0);
+
+  await assert.rejects(connection.request({
+    apiKey: 11,
+    apiVersion: 0,
+    body: Uint8Array.of(6),
+    requestHeaderVersion: 1,
+    responseHeaderVersion: 0,
+  }), /request timed out/u);
+  assert.equal(events[1]?.apiKey, 11);
+  assert.equal(events[1]?.requestBodyBytes, 1);
+  assert.equal(events[1]?.responseBodyBytes, 0);
+  assert.equal(events[1]?.succeeded, false);
+  assert.ok(events[1]?.failure instanceof KafkaTransportError);
+});
+
 test('concurrent requests wait for one shared SASL re-authentication', async (t) => {
   const received = [];
   const server = createServer((socket) => readRequests(socket, (request) => {

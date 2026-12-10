@@ -32,6 +32,7 @@ import { type KafkaAlterShareGroupOffsetsRequest, type KafkaAlterShareGroupOffse
 import { type KafkaCreatePartitionsRequestTopic, type KafkaCreatePartitionsResponse, type KafkaCreateTopicsRequestTopic, type KafkaCreateTopicsResponse, type KafkaDeleteTopicsResponse } from '../protocol/admin.js';
 import { KafkaConnection, type KafkaResponse, type KafkaTLSOptions } from '../network/kafka-connection.js';
 import { emitKafkaLog, type KafkaLogHandler } from '../observability.js';
+import type { KafkaClientRequestObserver } from '../observability.js';
 import { type KafkaDescribeConfigsResponse, type KafkaAlterConfigsRequest, type KafkaAlterConfigsResponse, type KafkaIncrementalAlterConfigsRequest, type KafkaIncrementalAlterConfigsResponse } from '../protocol/configs.js';
 import { type KafkaListConfigResourcesRequest, type KafkaListConfigResourcesResponse } from '../protocol/config-resources.js';
 import { type KafkaGetTelemetrySubscriptionsRequest, type KafkaGetTelemetrySubscriptionsResponse, type KafkaPushTelemetryRequest, type KafkaPushTelemetryResponse } from '../protocol/telemetry.js';
@@ -154,6 +155,7 @@ export interface KafkaClientOptions {
   readonly tls?: boolean | KafkaTLSOptions;
   readonly sasl?: KafkaSASLOptions;
   readonly onLog?: KafkaLogHandler;
+  readonly onRequest?: KafkaClientRequestObserver;
 }
 
 /** @internal */
@@ -706,6 +708,7 @@ export class KafkaClient {
   private readonly controllers: readonly KafkaBrokerAddress[];
   private readonly clientId: string;
   private readonly onLog: KafkaLogHandler | undefined;
+  private readonly onRequest: KafkaClientRequestObserver | undefined;
   private readonly connectionTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly deliveryTimeoutMs: number;
@@ -753,6 +756,7 @@ export class KafkaClient {
     this.controllers = controllers.map(parseBrokerAddress);
     this.clientId = options.clientId ?? 'kafka-typescript';
     this.onLog = options.onLog;
+    this.onRequest = options.onRequest;
     if (this.clientId.length === 0) {
       throw new KafkaProtocolError('Kafka client ID must not be empty');
     }
@@ -942,6 +946,7 @@ export class KafkaClient {
           ? this.requestTimeoutMs
           : Math.max(1, Math.min(this.requestTimeoutMs, brokerAttemptTimeoutMs)),
         maxFrameBytes: this.maxFrameBytes,
+        ...(this.onRequest ? { onRequest: this.onRequest } : {}),
         ...(this.tlsOptions ? { tls: this.tlsOptions } : {}),
       });
       this.connection = connection;
@@ -3368,6 +3373,7 @@ export class KafkaClient {
         connectionTimeoutMs: positiveInteger(connectionTimeoutMs, 'connectionTimeoutMs'),
         requestTimeoutMs: this.requestTimeoutMs,
         maxFrameBytes: this.maxFrameBytes,
+        ...(this.onRequest ? { onRequest: this.onRequest } : {}),
         ...(this.tlsOptions ? { tls: this.tlsOptions } : {}),
       });
       this.openingNodeConnections.add(connection);
@@ -3441,6 +3447,7 @@ export class KafkaClient {
           connectionTimeoutMs: this.connectionTimeoutMs,
           requestTimeoutMs: this.requestTimeoutMs,
           maxFrameBytes: this.maxFrameBytes,
+          ...(this.onRequest ? { onRequest: this.onRequest } : {}),
           ...(this.tlsOptions ? { tls: this.tlsOptions } : {}),
         });
         this.openingNodeConnections.add(connection);

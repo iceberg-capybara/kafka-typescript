@@ -4,7 +4,12 @@ export {
   KafkaTransportError,
   type KafkaBrokerErrorOptions,
 } from './errors.js';
-export type { KafkaLogEvent, KafkaLogHandler } from './observability.js';
+export type {
+  KafkaClientRequestEvent,
+  KafkaClientRequestObserver,
+  KafkaLogEvent,
+  KafkaLogHandler,
+} from './observability.js';
 export type { KafkaSASLOptions } from './client/sasl.js';
 export {
   KafkaClient,

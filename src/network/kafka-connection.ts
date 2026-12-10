@@ -1,7 +1,9 @@
 import { createConnection, isIP, type Socket } from 'node:net';
 import { connect as connectTls, type ConnectionOptions as TlsConnectionOptions } from 'node:tls';
 import { performance } from 'node:perf_hooks';
+import { debuglog } from 'node:util';
 import { KafkaProtocolError, KafkaTransportError } from '../errors.js';
+import type { KafkaClientRequestObserver } from '../observability.js';
 import { KafkaDecoder } from '../protocol/codec.js';
 import { KafkaFrameDecoder } from '../protocol/frame.js';
 import {
@@ -18,6 +20,7 @@ export interface KafkaConnectionOptions {
   readonly requestTimeoutMs: number;
   readonly maxFrameBytes?: number;
   readonly tls?: KafkaTLSOptions;
+  readonly onRequest?: KafkaClientRequestObserver;
 }
 
 export type KafkaTLSOptions = Omit<TlsConnectionOptions, 'host' | 'path' | 'port'>;
@@ -50,6 +53,7 @@ export interface KafkaResponse {
 }
 
 const int32Max = 0x7fff_ffff;
+const connectionRequestObserverDebug = debuglog('kafka:client-request');
 
 export class KafkaConnection {
   private socket: Socket | undefined;
@@ -139,12 +143,47 @@ export class KafkaConnection {
   request(options: KafkaRequestOptions): Promise<KafkaResponse> {
     const reauthentication = this.reauthenticateIfDue();
     return reauthentication === undefined
-      ? this.requestRaw(options)
-      : waitForAbort(reauthentication, options.signal).then(() => this.requestRaw(options));
+      ? this.requestAndObserve(options)
+      : waitForAbort(reauthentication, options.signal).then(() => this.requestAndObserve(options));
   }
 
   requestAuthentication(options: KafkaRequestOptions): Promise<KafkaResponse> {
-    return this.requestRaw(options);
+    return this.requestAndObserve(options);
+  }
+
+  private requestAndObserve(options: KafkaRequestOptions): Promise<KafkaResponse> {
+    const onRequest = this.options.onRequest;
+    if (!onRequest) {
+      return this.requestRaw(options);
+    }
+    const startedAt = performance.now();
+    let responseBodyBytes = 0;
+    let succeeded = false;
+    let failure: unknown;
+    return this.requestRaw(options).then((response) => {
+      responseBodyBytes = response.body.byteLength;
+      succeeded = true;
+      return response;
+    }, (cause: unknown) => {
+      failure = cause;
+      throw cause;
+    }).finally(() => {
+      try {
+        void Promise.resolve(onRequest({
+          apiKey: options.apiKey,
+          apiVersion: options.apiVersion,
+          requestBodyBytes: options.body.byteLength,
+          responseBodyBytes,
+          durationMs: Math.max(0, performance.now() - startedAt),
+          succeeded,
+          ...(succeeded ? {} : { failure }),
+        })).catch((cause: unknown) => {
+          connectionRequestObserverDebug('request observer failed: %O', cause);
+        });
+      } catch (cause) {
+        connectionRequestObserverDebug('request observer failed: %O', cause);
+      }
+    });
   }
 
   private requestRaw(options: KafkaRequestOptions): Promise<KafkaResponse> {
