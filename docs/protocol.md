@@ -734,7 +734,8 @@ its availability status.
 StreamsGroupHeartbeat v0–v1 creates Streams group members, persists member and
 topology changes to `__consumer_offsets`, and refreshes member sessions. The
 coordinator provisions repartition and changelog topics from topology metadata,
-then assigns active tasks with a deterministic round-robin policy. Version 1
+then assigns active tasks with a deterministic round-robin policy. Each topology
+update can add up to 10,000 internal partitions across those topics. Version 1
 includes the topology-description flag. Call `streamsGroupHeartbeat(request)`
 from the TypeScript client.
 

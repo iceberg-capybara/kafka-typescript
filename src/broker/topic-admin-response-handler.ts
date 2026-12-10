@@ -31,13 +31,12 @@ import {
 } from './protocol.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
 import { validateTopicConfigs } from './config-api-handler.js';
+import { maxPartitionsPerRequest } from './resource-limits.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
 import type { KafkaRaftController } from '../raft/controller.js';
 import type { KafkaClientQuotaManager } from './client-quota-manager.js';
 import type { KafkaRequestQuotaContext } from './connection-manager.js';
-
-const maxPartitionsPerRequest = 10_000;
 
 interface KafkaTopicAdminResponseHandlerContext {
   readonly clusterResourceName: string;

@@ -623,8 +623,8 @@ export class KafkaGroupCoordinator {
     return this.streamsGroupCoordinator.appendStreamsGroupRecords(partition, writes);
   }
 
-  private configureStreamsInternalTopics(topology: KafkaStreamsGroupTopology): Promise<boolean> {
-    return this.streamsGroupCoordinator.configureStreamsInternalTopics(topology);
+  private async configureStreamsInternalTopics(topology: KafkaStreamsGroupTopology): Promise<boolean> {
+    return (await this.streamsGroupCoordinator.configureStreamsInternalTopics(topology)) === 'ready';
   }
 
   private touchStreamsGroupMember(groupId: string, memberId: string, member: StreamsGroupMemberState): void {

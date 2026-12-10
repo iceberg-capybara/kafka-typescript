@@ -7,6 +7,7 @@ import {
   inconsistentGroupProtocol,
   invalidGroupId,
   invalidRequest,
+  policyViolation,
   streamsTopologyDescriptionUpdateFailed,
   unknownMemberId,
   unreleasedInstanceId,
@@ -35,6 +36,7 @@ import type {
   KafkaStreamsGroupTopologyDescriptionUpdateResponse,
 } from '../protocol/streams-group.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
+import { maxPartitionsPerRequest } from './resource-limits.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaStreamsGroupTopologyDescriptionPlugin } from './group-coordinator.js';
 import {
@@ -514,9 +516,13 @@ export class KafkaStreamsGroupCoordinator {
     member.metadata = memberMetadata;
     next.members.set(request.memberId, member);
 
-    const internalTopicsReady = next.topology
+    const internalTopicsResult = next.topology
       ? await this.configureStreamsInternalTopics(next.topology)
-      : false;
+      : 'pending';
+    if (internalTopicsResult === 'too-many') {
+      return streamsHeartbeatError(policyViolation, request.memberId, request.memberEpoch);
+    }
+    const internalTopicsReady = internalTopicsResult === 'ready';
     const computedTarget = computeStreamsGroupTargetAssignments(next, this.logManager);
     const target = internalTopicsReady
       ? computedTarget
@@ -771,7 +777,9 @@ export class KafkaStreamsGroupCoordinator {
     }
   }
 
-  async configureStreamsInternalTopics(topology: KafkaStreamsGroupTopology): Promise<boolean> {
+  async configureStreamsInternalTopics(
+    topology: KafkaStreamsGroupTopology,
+  ): Promise<'ready' | 'pending' | 'too-many'> {
     const topicNames = this.logManager.listTopics().map(({ name }) => name);
     const topicSpecs = new Map<string, {
       partitions: number;
@@ -783,7 +791,7 @@ export class KafkaStreamsGroupCoordinator {
     const describedRepartitionSources = new Set(topology.subtopologies.flatMap(({ repartitionSourceTopics }) =>
       repartitionSourceTopics.map(({ name }) => name)));
     if ([...describedRepartitionSinks].some((name) => !describedRepartitionSources.has(name))) {
-      return false;
+      return 'pending';
     }
 
     for (const subtopology of topology.subtopologies) {
@@ -791,7 +799,7 @@ export class KafkaStreamsGroupCoordinator {
       for (const pattern of subtopology.sourceTopicRegex) {
         const regex = compileConsumerGroupRegex(pattern);
         if (!regex) {
-          return false;
+          return 'pending';
         }
         for (const topicName of topicNames) {
           if (regex.matches(topicName)) {
@@ -813,7 +821,7 @@ export class KafkaStreamsGroupCoordinator {
       for (const topic of [...subtopology.repartitionSourceTopics, ...subtopology.stateChangelogTopics]) {
         const partitionCount = topic.partitions > 0 ? topic.partitions : inferredPartitions;
         if (partitionCount < 1) {
-          return false;
+          return 'pending';
         }
         const existing = topicSpecs.get(topic.name);
         const configs = new Map(existing?.configs ?? []);
@@ -827,6 +835,18 @@ export class KafkaStreamsGroupCoordinator {
             : existing?.replicationFactor ?? this.streamsGroupDefaultReplicationFactor,
           configs,
         });
+      }
+    }
+
+    let totalAdditionalPartitions = 0;
+    for (const [name, spec] of topicSpecs) {
+      const currentPartitions = this.logManager.getTopicPartitionMetadata(name).length;
+      totalAdditionalPartitions = Math.min(
+        maxPartitionsPerRequest + 1,
+        totalAdditionalPartitions + Math.max(0, spec.partitions - currentPartitions),
+      );
+      if (totalAdditionalPartitions > maxPartitionsPerRequest) {
+        return 'too-many';
       }
     }
 
@@ -860,7 +880,7 @@ export class KafkaStreamsGroupCoordinator {
         return false;
       }
     }));
-    return results.every(Boolean);
+    return results.every(Boolean) ? 'ready' : 'pending';
   }
 
   touchStreamsGroupMember(groupId: string, memberId: string, member: StreamsGroupMemberState): void {

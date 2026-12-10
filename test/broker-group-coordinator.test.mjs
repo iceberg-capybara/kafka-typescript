@@ -16,6 +16,7 @@ import { KafkaEncoder } from '../dist/protocol/codec.js';
 import { encodeRecordBatch } from '../dist/protocol/produce.js';
 import { encodeShareGroupRecordValue } from '../dist/protocol/share-group-record.js';
 import { encodeStreamsGroupRecordValue } from '../dist/protocol/streams-group-record.js';
+import { policyViolation } from '../dist/protocol/error-codes.js';
 import { KafkaLogManager } from '../dist/storage/log-manager.js';
 import { formatKafkaStorage } from '../dist/storage/storage-format.js';
 import { KafkaProduceError } from '../dist/errors.js';
@@ -5302,6 +5303,63 @@ test('Streams groups keep assignments empty when internal topics cannot be deriv
     assert.equal(failedWrite.errorCode, 15);
   } finally {
     logManager.notifyRecordsAppended = originalNotifyRecordsAppended;
+  }
+});
+
+test('Streams group topology rejects excessive internal topic partitions before creation', async (t) => {
+  const { coordinator, logManager } = await createFixture(t);
+  const heartbeat = (groupId, stateChangelogTopics) => ({
+    groupId,
+    memberId: `member-${groupId}`,
+    memberEpoch: 0,
+    endpointInformationEpoch: -1,
+    instanceId: null,
+    rackId: null,
+    rebalanceTimeoutMs: 10_000,
+    topology: {
+      epoch: 1,
+      subtopologies: [{
+        subtopologyId: 'oversized',
+        sourceTopics: [],
+        sourceTopicRegex: [],
+        stateChangelogTopics,
+        repartitionSinkTopics: [],
+        repartitionSourceTopics: [],
+        copartitionGroups: [],
+      }],
+    },
+    activeTasks: null,
+    standbyTasks: null,
+    warmupTasks: null,
+    processId: null,
+    userEndpoint: null,
+    clientTags: null,
+    taskOffsets: null,
+    taskEndOffsets: null,
+    shutdownApplication: false,
+  });
+  const cases = [
+    ['streams-oversized-topology', [
+      { name: 'oversized-state', partitions: 0x7fff_ffff, replicationFactor: 1, topicConfigs: [] },
+    ]],
+    ['streams-over-budget-topology', [
+      { name: 'over-budget-state-a', partitions: 6_000, replicationFactor: 1, topicConfigs: [] },
+      { name: 'over-budget-state-b', partitions: 5_000, replicationFactor: 1, topicConfigs: [] },
+    ]],
+  ];
+
+  for (const [groupId, topics] of cases) {
+    const response = await coordinator.streamsGroupHeartbeat(
+      1,
+      heartbeat(groupId, topics),
+      'streams-client',
+      '127.0.0.1',
+    );
+    assert.equal(response.errorCode, policyViolation);
+    for (const topic of topics) {
+      assert.equal(logManager.getTopic(topic.name), undefined);
+    }
+    assert.equal(coordinator.streamsGroups.has(groupId), false);
   }
 });
 
