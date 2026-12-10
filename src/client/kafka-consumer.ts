@@ -1,4 +1,15 @@
-import { memberIdRequired, unknownTopicId } from '../protocol/error-codes.js';
+import {
+  coordinatorLoadInProgress,
+  coordinatorNotAvailable,
+  fencedLeaderEpoch,
+  leaderNotAvailable,
+  memberIdRequired,
+  networkException,
+  notCoordinator,
+  notLeaderOrFollower,
+  unknownLeaderEpoch,
+  unknownTopicId,
+} from '../protocol/error-codes.js';
 import {
   KafkaBrokerError,
   KafkaProtocolError,
@@ -66,9 +77,20 @@ const defaultFetchMinBytes = 1;
 const defaultFetchMaxBytes = 50 * 1024 * 1024;
 const defaultPartitionFetchMaxBytes = 1024 * 1024;
 
-const retriableFetchErrorCodes = new Set([5, 6, 13, 74, 75, unknownTopicId]);
+const retriableFetchErrorCodes = new Set([
+  leaderNotAvailable,
+  notLeaderOrFollower,
+  networkException,
+  fencedLeaderEpoch,
+  unknownLeaderEpoch,
+  unknownTopicId,
+]);
 
-const coordinatorErrorCodes = new Set([14, 15, 16]);
+const coordinatorErrorCodes = new Set([
+  coordinatorLoadInProgress,
+  coordinatorNotAvailable,
+  notCoordinator,
+]);
 
 function isKafkaTransportFailure(cause: unknown): boolean {
   if (cause instanceof KafkaTransportError) {

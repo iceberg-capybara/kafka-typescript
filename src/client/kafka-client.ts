@@ -1,4 +1,4 @@
-import { concurrentTransactions, duplicateSequenceNumber, fencedLeaderEpoch, kafkaStorageError, leaderNotAvailable, networkException, notEnoughReplicas, notEnoughReplicasAfterAppend, notLeaderOrFollower, replicaNotAvailable, requestTimedOut, unknownLeaderEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
+import { concurrentTransactions, duplicateSequenceNumber, fencedLeaderEpoch, kafkaErrorNames as brokerErrorNames, kafkaStorageError, leaderNotAvailable, networkException, notEnoughReplicas, notEnoughReplicasAfterAppend, notLeaderOrFollower, replicaNotAvailable, requestTimedOut, unknownLeaderEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { pbkdf2 } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { debuglog } from 'node:util';
@@ -392,75 +392,6 @@ function estimateProduceMessageBytes(message: KafkaProduceMessage): number {
     (message.headers?.reduce((size, header) =>
       size + producerLingerTextEncoder.encode(header.key).byteLength + byteLength(header.value) + 16, 0) ?? 0);
 }
-
-const brokerErrorNames = new Map([
-  [1, 'OFFSET_OUT_OF_RANGE'],
-  [3, 'UNKNOWN_TOPIC_OR_PARTITION'],
-  [5, 'LEADER_NOT_AVAILABLE'],
-  [6, 'NOT_LEADER_OR_FOLLOWER'],
-  [7, 'REQUEST_TIMED_OUT'],
-  [10, 'MESSAGE_TOO_LARGE'],
-  [14, 'COORDINATOR_LOAD_IN_PROGRESS'],
-  [15, 'COORDINATOR_NOT_AVAILABLE'],
-  [16, 'NOT_COORDINATOR'],
-  [17, 'INVALID_TOPIC_EXCEPTION'],
-  [38, 'INVALID_REPLICATION_FACTOR'],
-  [39, 'INVALID_REPLICA_ASSIGNMENT'],
-  [24, 'INVALID_GROUP_ID'],
-  [29, 'TOPIC_AUTHORIZATION_FAILED'],
-  [31, 'CLUSTER_AUTHORIZATION_FAILED'],
-  [41, 'NOT_CONTROLLER'],
-  [42, 'INVALID_REQUEST'],
-  [80, 'PREFERRED_LEADER_NOT_AVAILABLE'],
-  [83, 'ELIGIBLE_LEADERS_NOT_AVAILABLE'],
-  [84, 'ELECTION_NOT_NEEDED'],
-  [60, 'REASSIGNMENT_IN_PROGRESS'],
-  [85, 'NO_REASSIGNMENT_IN_PROGRESS'],
-  [108, 'NEW_LEADER_ELECTED'],
-  [109, 'BROKER_ID_NOT_REGISTERED'],
-  [68, 'NON_EMPTY_GROUP'],
-  [69, 'GROUP_ID_NOT_FOUND'],
-  [86, 'GROUP_SUBSCRIBED_TO_TOPIC'],
-  [44, 'POLICY_VIOLATION'],
-  [45, 'OUT_OF_ORDER_SEQUENCE_NUMBER'],
-  [46, 'DUPLICATE_SEQUENCE_NUMBER'],
-  [47, 'INVALID_PRODUCER_EPOCH'],
-  [48, 'INVALID_TXN_STATE'],
-  [53, 'TRANSACTIONAL_ID_AUTHORIZATION_FAILED'],
-  [50, 'INVALID_TRANSACTION_TIMEOUT'],
-  [51, 'CONCURRENT_TRANSACTIONS'],
-  [56, 'KAFKA_STORAGE_ERROR'],
-  [33, 'UNSUPPORTED_SASL_MECHANISM'],
-  [34, 'ILLEGAL_SASL_STATE'],
-  [35, 'UNSUPPORTED_VERSION'],
-  [58, 'SASL_AUTHENTICATION_FAILED'],
-  [61, 'DELEGATION_TOKEN_AUTH_DISABLED'],
-  [62, 'DELEGATION_TOKEN_NOT_FOUND'],
-  [63, 'DELEGATION_TOKEN_OWNER_MISMATCH'],
-  [64, 'DELEGATION_TOKEN_REQUEST_NOT_ALLOWED'],
-  [65, 'DELEGATION_TOKEN_AUTHORIZATION_FAILED'],
-  [66, 'DELEGATION_TOKEN_EXPIRED'],
-  [67, 'INVALID_PRINCIPAL_TYPE'],
-  [91, 'RESOURCE_NOT_FOUND'],
-  [105, 'TRANSACTIONAL_ID_NOT_FOUND'],
-  [92, 'DUPLICATE_RESOURCE'],
-  [93, 'UNACCEPTABLE_CREDENTIAL'],
-  [95, 'INVALID_UPDATE_VERSION'],
-  [96, 'FEATURE_UPDATE_FAILED'],
-  [90, 'PRODUCER_FENCED'],
-  [120, 'TRANSACTION_ABORTABLE'],
-  [100, 'UNKNOWN_TOPIC_ID'],
-  [110, 'FENCED_MEMBER_EPOCH'],
-  [111, 'UNRELEASED_INSTANCE_ID'],
-  [112, 'UNSUPPORTED_ASSIGNOR'],
-  [113, 'STALE_MEMBER_EPOCH'],
-  [114, 'MISMATCHED_ENDPOINT_TYPE'],
-  [115, 'UNSUPPORTED_ENDPOINT_TYPE'],
-  [128, 'INVALID_REGULAR_EXPRESSION'],
-  [126, 'DUPLICATE_VOTER'],
-  [127, 'VOTER_NOT_FOUND'],
-  [136, 'CONTROLLER_ID_NOT_REGISTERED'],
-]);
 
 export function parseBrokerAddress(value: string): KafkaBrokerAddress {
   const address = value.trim();

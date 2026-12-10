@@ -1,4 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
+import { invalidProducerEpoch, producerFenced } from '../protocol/error-codes.js';
 import {
   decodeInitProducerIdRequest,
   encodeInitProducerIdResponse,
@@ -225,7 +226,9 @@ export async function dispatchTransactionApiRequest(
           });
         }
         return encodeInitResponse({
-          errorCode: request.apiVersion < 4 && result.errorCode === 90 ? 47 : result.errorCode,
+          errorCode: request.apiVersion < 4 && result.errorCode === producerFenced
+            ? invalidProducerEpoch
+            : result.errorCode,
           producerId: result.producerId,
           producerEpoch: result.producerEpoch,
         });
@@ -320,7 +323,9 @@ export async function dispatchTransactionApiRequest(
         validPartitions,
       );
       if (transactionError !== 0) {
-        const mappedTransactionError = request.apiVersion < 2 && transactionError === 90 ? 47 : transactionError;
+        const mappedTransactionError = request.apiVersion < 2 && transactionError === producerFenced
+          ? invalidProducerEpoch
+          : transactionError;
         for (const topic of responses) {
           for (const partition of topic.partitions) {
             if (partition.errorCode === 0) {
@@ -366,7 +371,7 @@ export async function dispatchTransactionApiRequest(
         : context.errors.coordinatorNotAvailable;
       return encodeAddOffsetsToTxnResponse(
         request.apiVersion,
-        request.apiVersion < 2 && resultErrorCode === 90 ? 47 : resultErrorCode,
+        request.apiVersion < 2 && resultErrorCode === producerFenced ? invalidProducerEpoch : resultErrorCode,
       );
     }
     case endTxnApiKey: {
@@ -391,7 +396,7 @@ export async function dispatchTransactionApiRequest(
         request.apiVersion,
       );
       return encodeEndTxnResponse(request.apiVersion,
-        request.apiVersion < 2 && result.errorCode === 90 ? 47 : result.errorCode,
+        request.apiVersion < 2 && result.errorCode === producerFenced ? invalidProducerEpoch : result.errorCode,
         0,
         result.producerId,
         result.producerEpoch);
@@ -565,7 +570,7 @@ export async function dispatchTransactionApiRequest(
           ...topic,
           partitions: topic.partitions.map((partition) => ({
             ...partition,
-            errorCode: partition.errorCode === 90 ? 47 : partition.errorCode,
+            errorCode: partition.errorCode === producerFenced ? invalidProducerEpoch : partition.errorCode,
           })),
         }))
         : topics;

@@ -706,6 +706,22 @@ test('Kafka client admin APIs validate arguments and surface broker errors', asy
     (error) => error instanceof KafkaBrokerError && error.errorCode === 42);
 });
 
+test('Kafka client reports the assigned names for broker IDs 102 and 109', async (t) => {
+  for (const [errorCode, expectedName] of [
+    [102, 'BROKER_ID_NOT_REGISTERED'],
+    [109, 'OFFSET_MOVED_TO_TIERED_STORAGE'],
+  ]) {
+    const { client } = connectedClient(errorCode);
+    t.after(() => client.disconnect());
+    await assert.rejects(client.describeLogDirs({ brokerIds: [broker.nodeId] }), (error) => {
+      assert.ok(error instanceof KafkaBrokerError);
+      assert.equal(error.errorCode, errorCode);
+      assert.equal(error.message, `Kafka DescribeLogDirs failed: ${expectedName}`);
+      return true;
+    });
+  }
+});
+
 test('Kafka client reports broker errors from ACL, quota, feature, SCRAM, token, and config APIs', async (t) => {
   const { client, connection } = connectedClient();
   t.after(() => client.disconnect());
