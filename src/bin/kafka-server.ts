@@ -8,6 +8,10 @@ import {
 } from '../broker/server.js';
 import type { KafkaScramMechanismName } from '../protocol/scram-admin.js';
 import type { KafkaSASLOptions } from '../client/sasl.js';
+import {
+  kafkaConsumerGroupMigrationPolicies,
+  type KafkaConsumerGroupMigrationPolicy,
+} from '../broker/consumer-group-migration.js';
 
 const parsed = parseArgs({
   options: {
@@ -221,9 +225,17 @@ const parsed = parseArgs({
       type: 'string',
       default: process.env.KAFKA_GROUP_CONSUMER_ASSIGNORS,
     },
+    'group-consumer-migration-policy': {
+      type: 'string',
+      default: process.env.KAFKA_GROUP_CONSUMER_MIGRATION_POLICY,
+    },
     'group-consumer-max-size': {
       type: 'string',
       default: process.env.KAFKA_GROUP_CONSUMER_MAX_SIZE,
+    },
+    'group-classic-max-size': {
+      type: 'string',
+      default: process.env.KAFKA_GROUP_CLASSIC_MAX_SIZE,
     },
     'group-share-heartbeat-interval-ms': {
       type: 'string',
@@ -287,74 +299,7 @@ function environmentBrokers(value: string | undefined): readonly string[] | unde
 
 async function main(): Promise<void> {
   if (parsed.values.help) {
-    process.stdout.write(
-      'Usage: kafka-server [options]\n\n' +
-      '  --log-dir <path>                 Persistent data directory (repeat for more)\n' +
-      '  --host <host>                    Listener address (default: 127.0.0.1)\n' +
-      '  --advertised-host <host>         Host returned to Kafka clients\n' +
-      '  --port <number>                  Listener port (default: 9092)\n' +
-      '  --controller-bind-host <host>     Controller listener bind address (default: 127.0.0.1)\n' +
-      '  --tls-cert-file <path>            Broker listener certificate (PEM)\n' +
-      '  --tls-key-file <path>             Broker listener private key (PEM)\n' +
-      '  --tls-ca-file <path>              Broker trusted certificate authority (PEM)\n' +
-      '  --controller-tls-cert-file <path> Controller listener certificate (PEM)\n' +
-      '  --controller-tls-key-file <path>  Controller listener private key (PEM)\n' +
-      '  --controller-tls-ca-file <path>   Controller trusted authority (PEM; required for mutual TLS)\n' +
-      '  --sasl-mechanisms <names>          Enable SCRAM-SHA-256 and/or SCRAM-SHA-512\n' +
-      '  --delegation-token-secret-key <text> Secret used to sign delegation tokens\n' +
-      '  --delegation-token-max-lifetime-ms <ms> (default: 604800000)\n' +
-      '  --delegation-token-expiry-time-ms <ms> (default: 86400000)\n' +
-      '  --delegation-token-expiry-check-interval-ms <ms> (default: 3600000)\n' +
-      '  --inter-broker-sasl-mechanism <name> Inter-broker SCRAM mechanism\n' +
-      '  --inter-broker-sasl-username <name> Inter-broker SCRAM user\n' +
-      '  --inter-broker-sasl-password <text> Inter-broker SCRAM password\n' +
-      '  --acl-authorizer                  Enable ACL authorization (default: disabled)\n' +
-      '  --allow-everyone-if-no-acl-found  Allow access when a resource has no ACLs\n' +
-      '  --super-users <principals>        Semicolon-separated principal names\n' +
-      '  --node-id <number>               Broker node ID (default: 1)\n' +
-      '  --default-partitions <number>    Partitions for new topics (default: 1)\n' +
-      '  --default-replication-factor <number> Replicas for new topics (default: 1)\n' +
-      '  --replica-lag-time-max-ms <ms>   Follower lag time before ISR removal (default: 30000)\n' +
-      '  --broker <id,host,port>          Static broker endpoint (repeat for each broker)\n' +
-      '  --auto-create-topics             Create topics when first requested\n' +
-      '  --no-auto-create-topics          Require topics to exist before use\n' +
-      '  --max-request-bytes <number>     Maximum request frame size\n' +
-      '  --max-unauthenticated-request-bytes <number> Maximum request size before SASL authentication (default: 1048576)\n' +
-      '  --max-buffered-request-bytes <number> Aggregate in-flight request budget (default: 536870912)\n' +
-      '  --max-buffered-request-bytes-per-ip <number> Per-IP in-flight request budget (default: derived)\n' +
-      '  --max-buffered-response-bytes <number> Aggregate in-flight response budget (default: 536870912)\n' +
-      '  --max-buffered-response-bytes-per-ip <number> Per-IP in-flight response budget (default: derived)\n' +
-      '  --max-response-bytes <number>    Maximum response frame size\n' +
-      '  --max-batch-bytes <number>       Maximum record batch size\n' +
-      '  --max-connections <number>       Maximum simultaneous connections (default: 10000)\n' +
-      '  --max-connections-per-ip <number> Maximum simultaneous connections per IP (default: 1000)\n' +
-      '  --connections-max-idle-ms <ms>   Idle connection timeout (default: 600000; 0 disables)\n' +
-      '  --connections-max-reauth-ms <ms> Maximum SASL session lifetime (default: 0; 0 disables)\n' +
-      '  --request-receive-timeout-ms <ms> Incomplete frame deadline (default: 300000; 0 disables)\n' +
-      '  --response-write-timeout-ms <ms> Response write deadline (default: 30000; 0 disables)\n' +
-      '  --producer-id-expiration-ms <ms> Producer ID idle expiration (default: one day)\n' +
-      '  --log-segment-bytes <number>     Maximum bytes per log segment\n' +
-      '  --log-segment-ms <number>        Maximum segment age before rolling\n' +
-      '  --log-retention-ms <number>      Retention age in milliseconds (-1 disables)\n' +
-      '  --log-retention-bytes <number>   Retention size per partition (-1 disables)\n' +
-      '  --log-retention-check-interval-ms <number> Retention check interval\n' +
-      '  --log-append-sync-interval-ms <ms> Append sync batching delay (default: 1; set 0 to sync immediately)\n' +
-      '  --metadata-snapshot-max-record-bytes-between-snapshots <bytes> (default: 20971520)\n' +
-      '  --metadata-snapshot-max-interval-ms <ms> (default: 3600000)\n' +
-      '  --share-coordinator-snapshot-update-records-per-snapshot <number> (default: 500)\n' +
-      '  --share-coordinator-state-topic-prune-interval-ms <ms> (default: 300000)\n' +
-      '  --share-coordinator-cold-partition-snapshot-interval-ms <ms> (default: 300000)\n' +
-      '  --share-coordinator-write-timeout-ms <ms> (default: 5000)\n' +
-      '  --group-consumer-heartbeat-interval-ms <ms> (default: 5000)\n' +
-      '  --group-initial-rebalance-delay-ms <ms> (default: 3000)\n' +
-      '  --group-consumer-session-timeout-ms <ms> (default: 45000)\n' +
-      '  --group-consumer-assignors <names> (default: uniform,range)\n' +
-      '  --group-consumer-max-size <number> (default: 2147483647)\n' +
-      '  --group-share-heartbeat-interval-ms <ms> (default: 5000)\n' +
-      '  --group-share-session-timeout-ms <ms> (default: 45000)\n' +
-      '  --group-share-max-size <number> (default: 200)\n' +
-      '  -h, --help                       Show this help\n',
-    );
+    printHelp();
     return;
   }
 
@@ -379,11 +324,57 @@ async function main(): Promise<void> {
     values['inter-broker-sasl-password'],
   );
   const groupConsumerAssignors = parseGroupConsumerAssignors(values['group-consumer-assignors']);
+  const groupConsumerMigrationPolicy = parseGroupConsumerMigrationPolicy(values['group-consumer-migration-policy']);
   const superUsers = parseSuperUsers(values['super-users']);
   if (!values['acl-authorizer'] && (superUsers.length > 0 || values['allow-everyone-if-no-acl-found'])) {
     throw new Error('--super-users and --allow-everyone-if-no-acl-found require --acl-authorizer');
   }
-  const options: KafkaBrokerServerOptions = {
+  const options = createBrokerServerOptions(
+    values,
+    brokerValues,
+    tls,
+    controllerTls,
+    saslMechanisms,
+    interBrokerSasl,
+    groupConsumerAssignors,
+    groupConsumerMigrationPolicy,
+    superUsers,
+  );
+  const broker = new KafkaBrokerServer(options);
+  const address = await broker.start();
+  process.stdout.write(`Kafka broker listening on ${address.host}:${address.port}\n`);
+  const controllerAddress = broker.controllerAddress;
+  if (controllerAddress) {
+    process.stdout.write(`Kafka controller listening on ${controllerAddress.host}:${controllerAddress.port}\n`);
+  }
+
+  let closing = false;
+  const close = (): void => {
+    if (closing) {
+      return;
+    }
+    closing = true;
+    void broker.close().catch((error: unknown) => {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      process.exitCode = 1;
+    });
+  };
+  process.once('SIGINT', close);
+  process.once('SIGTERM', close);
+}
+
+function createBrokerServerOptions(
+  values: typeof parsed.values,
+  brokerValues: ReturnType<typeof environmentBrokers>,
+  tls: Awaited<ReturnType<typeof readServerTlsOptions>>,
+  controllerTls: Awaited<ReturnType<typeof readServerTlsOptions>>,
+  saslMechanisms: ReturnType<typeof parseSaslMechanisms>,
+  interBrokerSasl: ReturnType<typeof parseInterBrokerSasl>,
+  groupConsumerAssignors: ReturnType<typeof parseGroupConsumerAssignors>,
+  groupConsumerMigrationPolicy: ReturnType<typeof parseGroupConsumerMigrationPolicy>,
+  superUsers: ReturnType<typeof parseSuperUsers>,
+): KafkaBrokerServerOptions {
+  return {
     logDirectory: values['log-dir'][0] ?? './data/kafka',
     logDirectories: values['log-dir'].slice(1),
     host: values.host,
@@ -478,8 +469,12 @@ async function main(): Promise<void> {
       ),
     }),
     ...(groupConsumerAssignors === undefined ? {} : { groupConsumerAssignors }),
+    ...(groupConsumerMigrationPolicy === undefined ? {} : { groupConsumerMigrationPolicy }),
     ...(values['group-consumer-max-size'] === undefined ? {} : {
       groupConsumerMaxSize: integerOption('group-consumer-max-size', values['group-consumer-max-size']),
+    }),
+    ...(values['group-classic-max-size'] === undefined ? {} : {
+      groupClassicMaxSize: integerOption('group-classic-max-size', values['group-classic-max-size']),
     }),
     ...(values['group-share-heartbeat-interval-ms'] === undefined ? {} : {
       groupShareHeartbeatIntervalMs: integerOption(
@@ -529,27 +524,81 @@ async function main(): Promise<void> {
     } : {}),
     ...(values['advertised-host'] === undefined ? {} : { advertisedHost: values['advertised-host'] }),
   };
-  const broker = new KafkaBrokerServer(options);
-  const address = await broker.start();
-  process.stdout.write(`Kafka broker listening on ${address.host}:${address.port}\n`);
-  const controllerAddress = broker.controllerAddress;
-  if (controllerAddress) {
-    process.stdout.write(`Kafka controller listening on ${controllerAddress.host}:${controllerAddress.port}\n`);
-  }
+}
 
-  let closing = false;
-  const close = (): void => {
-    if (closing) {
-      return;
-    }
-    closing = true;
-    void broker.close().catch((error: unknown) => {
-      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-      process.exitCode = 1;
-    });
-  };
-  process.once('SIGINT', close);
-  process.once('SIGTERM', close);
+function printHelp(): void {
+  const lines = [
+    'Usage: kafka-server [options]',
+    '',
+    '  --log-dir <path>                 Persistent data directory (repeat for more)',
+    '  --host <host>                    Listener address (default: 127.0.0.1)',
+    '  --advertised-host <host>         Host returned to Kafka clients',
+    '  --port <number>                  Listener port (default: 9092)',
+    '  --controller-bind-host <host>     Controller listener bind address (default: 127.0.0.1)',
+    '  --tls-cert-file <path>            Broker listener certificate (PEM)',
+    '  --tls-key-file <path>             Broker listener private key (PEM)',
+    '  --tls-ca-file <path>              Broker trusted certificate authority (PEM)',
+    '  --controller-tls-cert-file <path> Controller listener certificate (PEM)',
+    '  --controller-tls-key-file <path>  Controller listener private key (PEM)',
+    '  --controller-tls-ca-file <path>   Controller trusted authority (PEM; required for mutual TLS)',
+    '  --sasl-mechanisms <names>          Enable SCRAM-SHA-256 and/or SCRAM-SHA-512',
+    '  --delegation-token-secret-key <text> Secret used to sign delegation tokens',
+    '  --delegation-token-max-lifetime-ms <ms> (default: 604800000)',
+    '  --delegation-token-expiry-time-ms <ms> (default: 86400000)',
+    '  --delegation-token-expiry-check-interval-ms <ms> (default: 3600000)',
+    '  --inter-broker-sasl-mechanism <name> Inter-broker SCRAM mechanism',
+    '  --inter-broker-sasl-username <name> Inter-broker SCRAM user',
+    '  --inter-broker-sasl-password <text> Inter-broker SCRAM password',
+    '  --acl-authorizer                  Enable ACL authorization (default: disabled)',
+    '  --allow-everyone-if-no-acl-found  Allow access when a resource has no ACLs',
+    '  --super-users <principals>        Semicolon-separated principal names',
+    '  --node-id <number>               Broker node ID (default: 1)',
+    '  --default-partitions <number>    Partitions for new topics (default: 1)',
+    '  --default-replication-factor <number> Replicas for new topics (default: 1)',
+    '  --replica-lag-time-max-ms <ms>   Follower lag time before ISR removal (default: 30000)',
+    '  --broker <id,host,port>          Static broker endpoint (repeat for each broker)',
+    '  --auto-create-topics             Create topics when first requested',
+    '  --no-auto-create-topics          Require topics to exist before use',
+    '  --max-request-bytes <number>     Maximum request frame size',
+    '  --max-unauthenticated-request-bytes <number> Maximum request size before SASL authentication (default: 1048576)',
+    '  --max-buffered-request-bytes <number> Aggregate in-flight request budget (default: 536870912)',
+    '  --max-buffered-request-bytes-per-ip <number> Per-IP in-flight request budget (default: derived)',
+    '  --max-buffered-response-bytes <number> Aggregate in-flight response budget (default: 536870912)',
+    '  --max-buffered-response-bytes-per-ip <number> Per-IP in-flight response budget (default: derived)',
+    '  --max-response-bytes <number>    Maximum response frame size',
+    '  --max-batch-bytes <number>       Maximum record batch size',
+    '  --max-connections <number>       Maximum simultaneous connections (default: 10000)',
+    '  --max-connections-per-ip <number> Maximum simultaneous connections per IP (default: 1000)',
+    '  --connections-max-idle-ms <ms>   Idle connection timeout (default: 600000; 0 disables)',
+    '  --connections-max-reauth-ms <ms> Maximum SASL session lifetime (default: 0; 0 disables)',
+    '  --request-receive-timeout-ms <ms> Incomplete frame deadline (default: 300000; 0 disables)',
+    '  --response-write-timeout-ms <ms> Response write deadline (default: 30000; 0 disables)',
+    '  --producer-id-expiration-ms <ms> Producer ID idle expiration (default: one day)',
+    '  --log-segment-bytes <number>     Maximum bytes per log segment',
+    '  --log-segment-ms <number>        Maximum segment age before rolling',
+    '  --log-retention-ms <number>      Retention age in milliseconds (-1 disables)',
+    '  --log-retention-bytes <number>   Retention size per partition (-1 disables)',
+    '  --log-retention-check-interval-ms <number> Retention check interval',
+    '  --log-append-sync-interval-ms <ms> Append sync batching delay (default: 1; set 0 to sync immediately)',
+    '  --metadata-snapshot-max-record-bytes-between-snapshots <bytes> (default: 20971520)',
+    '  --metadata-snapshot-max-interval-ms <ms> (default: 3600000)',
+    '  --share-coordinator-snapshot-update-records-per-snapshot <number> (default: 500)',
+    '  --share-coordinator-state-topic-prune-interval-ms <ms> (default: 300000)',
+    '  --share-coordinator-cold-partition-snapshot-interval-ms <ms> (default: 300000)',
+    '  --share-coordinator-write-timeout-ms <ms> (default: 5000)',
+    '  --group-consumer-heartbeat-interval-ms <ms> (default: 5000)',
+    '  --group-initial-rebalance-delay-ms <ms> (default: 3000)',
+    '  --group-consumer-session-timeout-ms <ms> (default: 45000)',
+    '  --group-consumer-assignors <names> (default: uniform,range)',
+    '  --group-consumer-migration-policy <policy> (default: bidirectional)',
+    '  --group-consumer-max-size <number> (default: 2147483647)',
+    '  --group-classic-max-size <number> (default: 2147483647)',
+    '  --group-share-heartbeat-interval-ms <ms> (default: 5000)',
+    '  --group-share-session-timeout-ms <ms> (default: 45000)',
+    '  --group-share-max-size <number> (default: 200)',
+    '  -h, --help                       Show this help',
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
 }
 
 function parseGroupConsumerAssignors(
@@ -563,6 +612,16 @@ function parseGroupConsumerAssignors(
     throw new Error('--group-consumer-assignors accepts uniform and range');
   }
   return assignors as ('uniform' | 'range')[];
+}
+
+function parseGroupConsumerMigrationPolicy(value: string | undefined): KafkaConsumerGroupMigrationPolicy | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!kafkaConsumerGroupMigrationPolicies.includes(value as KafkaConsumerGroupMigrationPolicy)) {
+    throw new Error(`--group-consumer-migration-policy accepts ${kafkaConsumerGroupMigrationPolicies.join(', ')}`);
+  }
+  return value as KafkaConsumerGroupMigrationPolicy;
 }
 
 function parseSaslMechanisms(value: string | undefined): readonly KafkaScramMechanismName[] | undefined {

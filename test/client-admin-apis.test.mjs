@@ -749,7 +749,7 @@ test('Kafka client reports broker errors from ACL, quota, feature, SCRAM, token,
     [74, (version) => encodeListConfigResourcesResponse(version, { throttleTimeMs: 0, errorCode: 42, resources: [] })],
   ]);
   connection.request = async ({ apiKey, apiVersion }) => {
-    if (apiKey === 3) return { body: metadataResponse() };
+    if (apiKey === 3) {return { body: metadataResponse() };}
     const encode = responses.get(apiKey);
     assert.ok(encode, `unexpected admin API key ${apiKey}`);
     return { body: encode(apiVersion) };
@@ -811,22 +811,22 @@ test('Kafka client routes delegation-token APIs through bootstrap when metadata 
   };
   connection.request = async ({ apiKey, apiVersion }) => {
     requests.push({ apiKey, apiVersion });
-    if (apiKey === 3) return { body: metadataWithoutController };
-    if (apiKey === 38) return { body: encodeCreateDelegationTokenResponse(apiVersion, tokenResponse) };
-    if (apiKey === 39) return { body: encodeRenewDelegationTokenResponse(apiVersion, {
+    if (apiKey === 3) {return { body: metadataWithoutController };}
+    if (apiKey === 38) {return { body: encodeCreateDelegationTokenResponse(apiVersion, tokenResponse) };}
+    if (apiKey === 39) {return { body: encodeRenewDelegationTokenResponse(apiVersion, {
       throttleTimeMs: 0, errorCode: 0, expiryTimestampMs: 40n,
-    }) };
-    if (apiKey === 40) return { body: encodeExpireDelegationTokenResponse(apiVersion, {
+    }) };}
+    if (apiKey === 40) {return { body: encodeExpireDelegationTokenResponse(apiVersion, {
       throttleTimeMs: 0, errorCode: 0, expiryTimestampMs: 15n,
-    }) };
-    if (apiKey === 41) return { body: encodeDescribeDelegationTokenResponse(apiVersion, {
+    }) };}
+    if (apiKey === 41) {return { body: encodeDescribeDelegationTokenResponse(apiVersion, {
       throttleTimeMs: 0, errorCode: 0, tokens: [{
         principalType: 'User', principalName: 'alice',
         requesterPrincipalType: 'User', requesterPrincipalName: 'admin',
         issueTimestamp: 10n, expiryTimestamp: 20n, maxTimestamp: 30n,
         tokenId: 'token-a', hmac: Uint8Array.of(1, 2, 3), renewers: [],
       }],
-    }) };
+    }) };}
     throw new Error(`Unexpected admin API key ${apiKey}`);
   };
 

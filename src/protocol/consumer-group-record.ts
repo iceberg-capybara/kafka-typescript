@@ -25,6 +25,16 @@ export type KafkaConsumerGroupMemberMetadataRecord = Extract<
   readonly classicMemberMetadata: Uint8Array | null;
 };
 
+export interface KafkaConsumerGroupClassicProtocol {
+  readonly name: string;
+  readonly metadata: Uint8Array;
+}
+
+export interface KafkaConsumerGroupClassicMemberMetadata {
+  readonly sessionTimeoutMs: number;
+  readonly supportedProtocols: readonly KafkaConsumerGroupClassicProtocol[];
+}
+
 export interface KafkaConsumerGroupRecordTopicPartitions extends KafkaConsumerGroupTopicPartitions {
   readonly assignmentEpochs?: readonly number[] | null;
 }
@@ -51,6 +61,38 @@ const keyTypeForRecord = {
   'current-assignment': 8,
 } as const;
 const consumerGroupRecordKeyTypes = new Set<number>(Object.values(keyTypeForRecord));
+
+export function encodeConsumerGroupClassicMemberMetadata(
+  metadata: KafkaConsumerGroupClassicMemberMetadata,
+): Uint8Array {
+  const encoder = new KafkaEncoder().writeInt32(metadata.sessionTimeoutMs);
+  encoder.writeCompactArray(metadata.supportedProtocols, (protocol, output) => {
+    output.writeCompactString(protocol.name)
+      .writeCompactBytes(protocol.metadata)
+      .writeTaggedFields();
+  });
+  encoder.writeTaggedFields();
+  return encoder.toUint8Array();
+}
+
+export function decodeConsumerGroupClassicMemberMetadata(bytes: Uint8Array): KafkaConsumerGroupClassicMemberMetadata {
+  const decoder = new KafkaDecoder(bytes);
+  const sessionTimeoutMs = decoder.readInt32();
+  const supportedProtocols = decoder.readCompactArray((input) => {
+    const protocol = {
+      name: input.readCompactString(),
+      metadata: input.readCompactBytes(),
+    };
+    input.readTaggedFields();
+    return protocol;
+  });
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka consumer group classic member metadata');
+  if (!supportedProtocols) {
+    throw new KafkaProtocolError('Kafka consumer group classic member metadata has a null protocol list');
+  }
+  return { sessionTimeoutMs, supportedProtocols };
+}
 
 export function encodeConsumerGroupRecordKey(key: KafkaConsumerGroupRecordKey): Uint8Array {
   const encoder = new KafkaEncoder().writeInt16(keyTypeForRecord[key.type]).writeString(key.groupId);

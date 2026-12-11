@@ -64,7 +64,7 @@ function coordinatorResponse(errorCode = 0) {
 
 test('client routes consumer, share, and streams group heartbeat APIs to their coordinators', async (t) => {
   const { client, requests } = connectedClient((request) => {
-    if (request.apiKey === 10) return coordinatorResponse();
+    if (request.apiKey === 10) {return coordinatorResponse();}
     if (request.apiKey === 68) {
       return { body: encodeConsumerGroupHeartbeatResponse(request.apiVersion, {
         throttleTimeMs: 1, errorCode: 0, errorMessage: null, memberId: 'member-a',
@@ -126,7 +126,7 @@ test('client routes consumer, share, and streams group heartbeat APIs to their c
 
 test('client group operations reject empty IDs, coordinator failures, and unsupported APIs', async (t) => {
   const success = connectedClient((request) => {
-    if (request.apiKey === 10) return coordinatorResponse();
+    if (request.apiKey === 10) {return coordinatorResponse();}
     throw new Error(`Unexpected API key ${request.apiKey}`);
   });
   t.after(() => success.client.disconnect());
@@ -161,7 +161,7 @@ test('client group operations reject empty IDs, coordinator failures, and unsupp
   assert.equal(coordinatorFailure.requests.length, 9);
 
   const unsupported = connectedClient((request) => {
-    if (request.apiKey === 10) return coordinatorResponse();
+    if (request.apiKey === 10) {return coordinatorResponse();}
     throw new Error(`Unexpected API key ${request.apiKey}`);
   }, apiVersions.filter(({ apiKey }) => apiKey !== 76));
   t.after(() => unsupported.client.disconnect());

@@ -57,15 +57,21 @@ function rewriteBatch(recordSet, edit) {
 function withCompression(recordSet, codec) {
   const source = Buffer.from(recordSet);
   const encodedRecords = source.subarray(61);
-  const compressed = codec === 1
-    ? gzipSync(encodedRecords)
-    : codec === 2
-      ? encodeKafkaSnappy(encodedRecords)
-      : codec === 3
-        ? encodeKafkaLz4(encodedRecords)
-        : codec === 4
-          ? zstdCompressSync(encodedRecords)
-          : encodedRecords;
+  let compressed = encodedRecords;
+  switch (codec) {
+    case 1:
+      compressed = gzipSync(encodedRecords);
+      break;
+    case 2:
+      compressed = encodeKafkaSnappy(encodedRecords);
+      break;
+    case 3:
+      compressed = encodeKafkaLz4(encodedRecords);
+      break;
+    case 4:
+      compressed = zstdCompressSync(encodedRecords);
+      break;
+  }
   const attributes = source.readInt16BE(21) | codec;
   const attributesBytes = Buffer.from(source.subarray(21, 23));
   attributesBytes.writeInt16BE(attributes);
@@ -93,6 +99,31 @@ function withRawRecords(recordSet, rawRecords, recordCount, lastOffsetDelta = 2)
   checksum.writeUInt32BE(crc32c(body));
   return Buffer.concat([header, checksum, body]);
 }
+
+test('non-idempotent record batches ignore unused producer epoch and sequence fields', () => {
+  const kafkaJsBatch = rewriteBatch(batch(), (bytes) => {
+    bytes.writeInt16BE(0, 51);
+    bytes.writeInt32BE(0, 53);
+  });
+  const decoded = decodeRecordSetWithPosition(kafkaJsBatch);
+  assert.equal(decoded.batches[0]?.producerId, -1n);
+  assert.equal(decoded.batches[0]?.producerEpoch, 0);
+  assert.equal(decoded.batches[0]?.baseSequence, 0);
+
+  const invalidTransaction = rewriteBatch(kafkaJsBatch, (bytes) => {
+    bytes.writeInt16BE(bytes.readInt16BE(21) | 0x10, 21);
+  });
+  assert.throws(() => decodeRecordSetWithPosition(invalidTransaction),
+    /invalid producer metadata or offset fields/u);
+
+  const invalidEpoch = rewriteBatch(batch(), (bytes) => {
+    bytes.writeBigInt64BE(42n, 43);
+    bytes.writeInt16BE(-2, 51);
+    bytes.writeInt32BE(0, 53);
+  });
+  assert.throws(() => decodeRecordSetWithPosition(invalidEpoch),
+    /invalid producer metadata or offset fields/u);
+});
 
 test('Record batches decode values, headers, tombstones, positions, and producer metadata', () => {
   const recordSet = batch({ producerId: 42n, producerEpoch: 3, baseSequence: 8, isTransactional: true });
@@ -307,7 +338,7 @@ test('Record batch framing, checksums, metadata, and record encodings reject mal
   for (const edit of [
     (bytes) => bytes.writeInt32BE(-2, 12),
     (bytes) => bytes.writeInt32BE(-1, 57),
-    (bytes) => bytes.writeBigInt64BE(-2n, 45),
+    (bytes) => bytes.writeBigInt64BE(-2n, 43),
   ]) {
     assert.throws(() => decodeRecordSet(rewriteBatch(batch(), edit)), /invalid producer metadata or offset fields/);
   }

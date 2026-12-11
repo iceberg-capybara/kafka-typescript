@@ -115,7 +115,7 @@ test('FindCoordinator response codecs cover versions 0 through 6 and address val
     };
     const encoded = encodeFindCoordinatorResponse(version, response);
     assert.deepEqual(decodeFindCoordinatorResponse(version, encoded), response);
-    if (version === 1) assert.equal(decodeFindCoordinatorResponseV1(encoded).errorCode, 0);
+    if (version === 1) {assert.equal(decodeFindCoordinatorResponseV1(encoded).errorCode, 0);}
   }
 
   for (const version of [4, 5, 6]) {
@@ -166,8 +166,8 @@ test('consumer subscription and assignment metadata handles versions and malform
         });
       });
     }
-    if (version >= 2) encoder.writeInt32(0);
-    if (version >= 3) encoder.writeNullableString('consumer');
+    if (version >= 2) {encoder.writeInt32(0);}
+    if (version >= 3) {encoder.writeNullableString('consumer');}
     assert.deepEqual(decodeConsumerSubscription(encoder.toUint8Array()), { topics: ['orders'] });
   }
   assert.throws(() => encodeConsumerAssignmentV0([{ topic: 'orders', partitions: [-1] }]), /non-negative/);

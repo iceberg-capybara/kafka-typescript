@@ -34,16 +34,16 @@ test('AlterReplicaLogDirs decoders reject null collections with schema-specific 
     const writeTopic = (_topic, output) => {
       writeString(output, 'orders');
       writeArray(output, nullField === 'partitions' ? null : [], () => {});
-      if (flexible) output.writeTaggedFields();
+      if (flexible) {output.writeTaggedFields();}
     };
     const writeDirectory = (_directory, output) => {
       writeString(output, '/data');
       writeArray(output, nullField === 'topics' ? null : [{}], writeTopic);
-      if (flexible) output.writeTaggedFields();
+      if (flexible) {output.writeTaggedFields();}
     };
     const encoder = new KafkaEncoder();
     writeArray(encoder, nullField === 'directories' ? null : [{}], writeDirectory);
-    if (flexible) encoder.writeTaggedFields();
+    if (flexible) {encoder.writeTaggedFields();}
     return encoder.toUint8Array();
   };
   const makeResponse = (version, nullField) => {
@@ -58,9 +58,9 @@ test('AlterReplicaLogDirs decoders reject null collections with schema-specific 
     writeArray(encoder, nullField === 'results' ? null : [{}], (_topic, output) => {
       writeString(output, 'orders');
       writeArray(output, nullField === 'partitions' ? null : [], () => {});
-      if (flexible) output.writeTaggedFields();
+      if (flexible) {output.writeTaggedFields();}
     });
-    if (flexible) encoder.writeTaggedFields();
+    if (flexible) {encoder.writeTaggedFields();}
     return encoder.toUint8Array();
   };
 

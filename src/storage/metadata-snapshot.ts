@@ -142,29 +142,16 @@ export function* encodeKafkaMetadataSnapshotBatches(
       if (pendingRecords.length === 0) {
         break;
       }
-      let count = pendingRecords.length;
-      let batch: Uint8Array | undefined;
-      while (!batch) {
-        try {
-          const messages = pendingRecords.slice(0, count).map((record) => ({
-            key: null,
-            value: encodeKafkaMetadataRecord(record),
-          }));
-          batch = encodeRecordBatch(messages, maxBatchBytes, {
-            partitionLeaderEpoch: options.leaderEpoch,
-            baseOffset: nextOffset,
-            baseTimestamp: options.lastContainedLogTimestamp,
-          });
-        } catch (cause) {
-          if (count === 1) {
-            throw cause;
-          }
-          count = Math.max(1, Math.floor(count / 2));
-        }
-      }
-      yield batch;
-      nextOffset += BigInt(count);
-      pendingRecords.splice(0, count);
+      const encoded = encodeMetadataRecordBatch(
+        pendingRecords,
+        maxBatchBytes,
+        options.leaderEpoch,
+        options.lastContainedLogTimestamp,
+        nextOffset,
+      );
+      yield encoded.batch;
+      nextOffset += BigInt(encoded.recordCount);
+      pendingRecords.splice(0, encoded.recordCount);
     }
   } finally {
     if (!recordsComplete) {
@@ -178,6 +165,37 @@ export function* encodeKafkaMetadataSnapshotBatches(
     baseTimestamp: options.lastContainedLogTimestamp,
     isControlBatch: true,
   });
+}
+
+function encodeMetadataRecordBatch(
+  records: readonly KafkaMetadataRecord[],
+  maxBatchBytes: number,
+  leaderEpoch: number,
+  timestamp: number,
+  baseOffset: bigint,
+): { readonly batch: Uint8Array; readonly recordCount: number } {
+  let recordCount = records.length;
+  while (true) {
+    try {
+      const messages = records.slice(0, recordCount).map((record) => ({
+        key: null,
+        value: encodeKafkaMetadataRecord(record),
+      }));
+      return {
+        batch: encodeRecordBatch(messages, maxBatchBytes, {
+          partitionLeaderEpoch: leaderEpoch,
+          baseOffset,
+          baseTimestamp: timestamp,
+        }),
+        recordCount,
+      };
+    } catch (cause) {
+      if (recordCount === 1) {
+        throw cause;
+      }
+      recordCount = Math.max(1, Math.floor(recordCount / 2));
+    }
+  }
 }
 
 export function decodeKafkaMetadataSnapshot(bytes: Uint8Array): KafkaMetadataSnapshot {

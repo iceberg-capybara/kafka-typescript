@@ -1,0 +1,124 @@
+import { type KafkaApiVersion } from '../protocol/api-versions.js';
+import { type KafkaMetadata } from '../protocol/metadata.js';
+import { type KafkaCompressionCodec } from '../protocol/produce.js';
+import { type KafkaCoordinator } from '../protocol/consumer.js';
+import type { KafkaConnection, KafkaResponse, KafkaTLSOptions } from '../network/kafka-connection.js';
+import { type KafkaClientRequestObserver, type KafkaLogHandler } from '../observability.js';
+import type { KafkaAdminApi } from './kafka-admin-api.js';
+import { type KafkaSASLOptions } from './sasl.js';
+import type { KafkaBrokerAddress, KafkaBrokerConnection, PendingBufferedProduceBatch, PendingIdempotentBatch } from './kafka-client-shared.js';
+
+export abstract class KafkaClientBase {
+  protected abstract requestTransactionCoordinator(
+    transactionalId: string,
+    apiKey: number,
+    supportedVersions: { readonly minimum: number; readonly maximum: number },
+    bodyForVersion: (apiVersion: number) => Uint8Array,
+    coordinatorErrorCode: (body: Uint8Array, apiVersion: number) => number,
+    deliveryDeadlineMs?: number,
+    retryableResponseError?: (errorCode: number) => boolean,
+  ): Promise<{ readonly response: KafkaResponse; readonly apiVersion: number }>;
+
+  protected abstract addTransactionalPartition(
+    topic: string,
+    partition: number,
+    deliveryDeadlineMs?: number,
+  ): Promise<void>;
+
+  protected state: 'new' | 'connecting' | 'connected' | 'closed' = 'new';
+
+  protected connection!: KafkaConnection | undefined;
+
+  protected connectionTask!: Promise<void> | undefined;
+
+  protected controllerBootstrapConnection!: KafkaBrokerConnection | undefined;
+
+  protected controllerBootstrapTask!: Promise<KafkaBrokerConnection> | undefined;
+
+  protected apiVersionList: readonly KafkaApiVersion[] = [];
+
+  protected metadataValue!: KafkaMetadata | undefined;
+
+  protected brokers!: readonly KafkaBrokerAddress[];
+
+  protected controllers!: readonly KafkaBrokerAddress[];
+
+  protected clientId!: string;
+
+  protected onLog!: KafkaLogHandler | undefined;
+
+  protected onRequest!: KafkaClientRequestObserver | undefined;
+
+  protected connectionTimeoutMs!: number;
+
+  protected requestTimeoutMs!: number;
+
+  protected deliveryTimeoutMs!: number;
+
+  protected metadataRefreshIntervalMs!: number;
+
+  protected maxFrameBytes!: number;
+
+  protected compression!: KafkaCompressionCodec;
+
+  protected batchSizeBytes!: number;
+
+  protected lingerMs!: number;
+
+  protected idempotent!: boolean;
+
+  protected transactionalId!: string | undefined;
+
+  protected enable2Pc!: boolean;
+
+  protected tlsOptions!: KafkaTLSOptions | undefined;
+
+  protected saslOptions!: KafkaSASLOptions | undefined;
+
+  protected nodeConnections = new Map<number, KafkaBrokerConnection>();
+
+  protected pendingNodeConnections = new Map<number, Promise<KafkaBrokerConnection>>();
+
+  protected scopedNodeConnections = new Map<object, Map<number, KafkaBrokerConnection>>();
+
+  protected pendingScopedNodeConnections = new Map<object, Map<number, Promise<KafkaBrokerConnection>>>();
+
+  protected openingNodeConnections = new Set<KafkaConnection>();
+
+  protected metadataRefreshTimer!: ReturnType<typeof setInterval> | undefined;
+
+  protected metadataRefreshTask!: Promise<void> | undefined;
+
+  protected metadataRefreshFailureReported = false;
+
+  protected metadataRequestsInFlight = 0;
+
+  protected producerSequences = new Map<string, number>();
+
+  protected pendingIdempotentBatches = new Map<string, PendingIdempotentBatch>();
+
+  protected bufferedSendPreparations = new Set<Promise<void>>();
+
+  protected pendingBufferedProduceBatch!: PendingBufferedProduceBatch | undefined;
+
+  protected producerId!: bigint | undefined;
+
+  protected producerEpoch = -1;
+
+  protected idempotentSendTail: Promise<void> = Promise.resolve();
+
+  protected transactionCoordinator!: KafkaCoordinator | undefined;
+
+  protected transactionPartitions = new Set<string>();
+
+  protected transactionActive = false;
+
+  protected transactionProducerIdentity!: { readonly producerId: bigint; readonly producerEpoch: number } | undefined;
+
+  protected transactionFailure!: Error | undefined;
+
+  protected nextPartition = 0;
+
+  /** @internal */
+  protected adminApi!: KafkaAdminApi;
+}

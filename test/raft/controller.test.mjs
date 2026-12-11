@@ -2138,7 +2138,7 @@ test('Raft controller schedules follower and partition checks and reports backgr
     } finally {
       globalThis.setTimeout = originalSetTimeout;
     }
-    for (const timer of timers) clearTimeout(timer);
+    for (const timer of timers) {clearTimeout(timer);}
     controller.partitionLeadershipTimer = undefined;
     await callbacks.at(-1)?.();
     await controller.partitionLeadershipTask;
@@ -2905,12 +2905,12 @@ test('Raft follower fetches metadata records, truncates divergence, and installs
   const fetchRequests = [];
   KafkaRaftPeerClient.prototype.fetchMetadataLog = async function fetchMetadataLog(request) {
     fetchRequests.push(request);
-    if (fetchResponse instanceof Error) throw fetchResponse;
+    if (fetchResponse instanceof Error) {throw fetchResponse;}
     await beforeFetchMetadataLog?.();
     return fetchResponse;
   };
   KafkaRaftPeerClient.prototype.fetchMetadataSnapshot = async function fetchMetadataSnapshot() {
-    if (snapshotResponse instanceof Error) throw snapshotResponse;
+    if (snapshotResponse instanceof Error) {throw snapshotResponse;}
     return snapshotResponse;
   };
   logManager.appendMetadataLogAsFollower = async () => {

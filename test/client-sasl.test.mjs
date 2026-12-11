@@ -99,7 +99,7 @@ function validScramServer(mechanism, password, serverFirstOverride, serverFinalO
     assert.ok(serverNonce);
     const finalWithoutProof = `c=biws,r=${serverNonce}`;
     assert.ok(message.startsWith(`${finalWithoutProof},p=`));
-    if (serverFinalOverride) return serverFinalOverride(serverNonce, salt, firstMessage, serverFirst, finalWithoutProof);
+    if (serverFinalOverride) {return serverFinalOverride(serverNonce, salt, firstMessage, serverFirst, finalWithoutProof);}
     return scramFinal(password, mechanism, firstMessage, serverFirst, finalWithoutProof);
   };
 }
@@ -263,8 +263,8 @@ test('SCRAM authenticates SHA-256 and SHA-512 exchanges, escaping names and supp
     });
     const first = Buffer.from(decodeSaslAuthenticateRequestV0(fake.requests[1].body)).toString('utf8');
     assert.ok(first.startsWith('n,,n='));
-    if (options.tokenAuth) assert.match(first, /,tokenauth=true$/u);
-    if (options.username.includes(',')) assert.match(first, /n=a=2Cb=3Dc/u);
+    if (options.tokenAuth) {assert.match(first, /,tokenauth=true$/u);}
+    if (options.username.includes(',')) {assert.match(first, /n=a=2Cb=3Dc/u);}
     assert.equal(fake.requests.length, 3);
   }
 });

@@ -1,7 +1,11 @@
 import { KafkaProtocolError } from '../errors.js';
 import { KafkaDecoder, KafkaEncoder } from '../protocol/codec.js';
 import { encodeRecordBatch, type KafkaProduceMessage } from '../protocol/produce.js';
-import { decodeRecordSetWithPosition, type KafkaDecodedRecord } from '../protocol/record-batch.js';
+import {
+  decodeRecordSetWithPosition,
+  type KafkaDecodedRecord,
+  type KafkaDecodedRecordSet,
+} from '../protocol/record-batch.js';
 import { kafka44BootstrapFeatureLevels } from '../protocol/features.js';
 
 const snapshotHeaderRecordType = 3;
@@ -115,31 +119,8 @@ export function decodeKafkaBootstrapSnapshot(
   identity: { readonly nodeId: number; readonly directoryId: string },
 ): KafkaBootstrapSnapshot {
   const decoded = decodeRecordSetWithPosition(bytes, { includeControlRecords: true });
-  if (decoded.batches.length === 0 || decoded.batches.some((batch) => batch.leaderEpoch !== 0)) {
-    throw new KafkaProtocolError('Kafka bootstrap snapshot batches must use leader epoch zero');
-  }
-  const records = decoded.records;
-  if (decoded.nextOffset !== BigInt(records.length) || records.length !== kafka44FeatureLevels.length + 5) {
-    throw new KafkaProtocolError('Kafka bootstrap snapshot has an invalid record count or offset range');
-  }
-  for (let index = 0; index < records.length; index += 1) {
-    if (records[index]?.offset !== BigInt(index)) {
-      throw new KafkaProtocolError('Kafka bootstrap snapshot has a non-contiguous offset sequence');
-    }
-  }
-
-  const header = records[0];
-  const kraftVersionRecord = records[1];
-  const votersRecord = records[2];
-  const footer = records[records.length - 1];
-  if (!header || !kraftVersionRecord || !votersRecord || !footer ||
-    !header.isControlBatch || !kraftVersionRecord.isControlBatch || !votersRecord.isControlBatch ||
-    !footer.isControlBatch || controlRecordType(header) !== snapshotHeaderRecordType ||
-    controlRecordType(kraftVersionRecord) !== kraftVersionRecordType ||
-    controlRecordType(votersRecord) !== kraftVotersRecordType ||
-    controlRecordType(footer) !== snapshotFooterRecordType) {
-    throw new KafkaProtocolError('Kafka bootstrap snapshot is missing its KRaft header, voter state, or footer');
-  }
+  const records = validateBootstrapSnapshotRecords(decoded);
+  const { header, kraftVersionRecord, votersRecord, footer } = validateBootstrapControlRecords(records);
 
   const lastContainedLogTimestamp = decodeSnapshotHeader(header.value);
   const kraftVersion = decodeKRaftVersionRecord(kraftVersionRecord.value);
@@ -153,7 +134,47 @@ export function decodeKafkaBootstrapSnapshot(
     throw new KafkaProtocolError('Kafka bootstrap snapshot voter state does not match meta.properties');
   }
   decodeSnapshotFooter(footer.value);
+  return { lastContainedLogTimestamp, kraftVersion, voters, featureLevels: decodeBootstrapFeatureLevels(records) };
+}
 
+function validateBootstrapSnapshotRecords(decoded: KafkaDecodedRecordSet): readonly KafkaDecodedRecord[] {
+  if (decoded.batches.length === 0 || decoded.batches.some((batch) => batch.leaderEpoch !== 0)) {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot batches must use leader epoch zero');
+  }
+  const records = decoded.records;
+  if (decoded.nextOffset !== BigInt(records.length) || records.length !== kafka44FeatureLevels.length + 5) {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot has an invalid record count or offset range');
+  }
+  for (let index = 0; index < records.length; index += 1) {
+    if (records[index]?.offset !== BigInt(index)) {
+      throw new KafkaProtocolError('Kafka bootstrap snapshot has a non-contiguous offset sequence');
+    }
+  }
+  return records;
+}
+
+function validateBootstrapControlRecords(records: readonly KafkaDecodedRecord[]): {
+  readonly header: KafkaDecodedRecord;
+  readonly kraftVersionRecord: KafkaDecodedRecord;
+  readonly votersRecord: KafkaDecodedRecord;
+  readonly footer: KafkaDecodedRecord;
+} {
+  const header = records[0];
+  const kraftVersionRecord = records[1];
+  const votersRecord = records[2];
+  const footer = records[records.length - 1];
+  if (!header || !kraftVersionRecord || !votersRecord || !footer ||
+    !header.isControlBatch || !kraftVersionRecord.isControlBatch || !votersRecord.isControlBatch ||
+    !footer.isControlBatch || controlRecordType(header) !== snapshotHeaderRecordType ||
+    controlRecordType(kraftVersionRecord) !== kraftVersionRecordType ||
+    controlRecordType(votersRecord) !== kraftVotersRecordType ||
+    controlRecordType(footer) !== snapshotFooterRecordType) {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot is missing its KRaft header, voter state, or footer');
+  }
+  return { header, kraftVersionRecord, votersRecord, footer };
+}
+
+function decodeBootstrapFeatureLevels(records: readonly KafkaDecodedRecord[]): Map<string, number> {
   const featureLevels = new Map<string, number>();
   const expectedFeatures = [
     ['metadata.version', metadataVersion44] as const,
@@ -171,8 +192,7 @@ export function decodeKafkaBootstrapSnapshot(
     }
     featureLevels.set(feature.name, feature.featureLevel);
   }
-
-  return { lastContainedLogTimestamp, kraftVersion, voters, featureLevels };
+  return featureLevels;
 }
 
 function encodeFeatureLevelRecord(name: string, featureLevel: number): Uint8Array {

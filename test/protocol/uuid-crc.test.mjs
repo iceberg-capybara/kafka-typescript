@@ -33,7 +33,7 @@ test('CRC32C matches the bitwise reference across offsets and slicing boundaries
 
   for (let offset = 0; offset < 8; offset += 1) {
     for (const length of lengths) {
-      if (offset + length > bytes.length) continue;
+      if (offset + length > bytes.length) {continue;}
       const view = bytes.subarray(offset, offset + length);
       assert.equal(crc32c(view), referenceCrc32c(view), `offset ${offset}, length ${length}`);
     }

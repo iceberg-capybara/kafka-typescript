@@ -37,40 +37,40 @@ function metadataResponse(version, overrides = {}) {
     ? output.writeCompactNullableString(value)
     : output.writeNullableString(value);
 
-  if (version >= 3) encoder.writeInt32(response.throttleTimeMs);
+  if (version >= 3) {encoder.writeInt32(response.throttleTimeMs);}
   writeArray(encoder, response.brokers, (broker, output) => {
     output.writeInt32(broker.nodeId);
     writeString(output, broker.host);
     output.writeInt32(broker.port);
-    if (version >= 1) writeNullableString(output, broker.rack ?? null);
-    if (flexible) output.writeTaggedFields();
+    if (version >= 1) {writeNullableString(output, broker.rack ?? null);}
+    if (flexible) {output.writeTaggedFields();}
   });
-  if (version >= 2) writeNullableString(encoder, response.clusterId);
-  if (version >= 1) encoder.writeInt32(response.controllerId);
+  if (version >= 2) {writeNullableString(encoder, response.clusterId);}
+  if (version >= 1) {encoder.writeInt32(response.controllerId);}
   writeArray(encoder, response.topics, (topic, output) => {
     output.writeInt16(topic.errorCode);
-    if (version >= 12) writeNullableString(output, topic.name);
-    else writeString(output, topic.name);
-    if (version >= 10) output.writeRawBytes(Buffer.from(topic.topicId ?? zeroTopicId, 'base64url'));
-    if (version >= 1) output.writeBoolean(topic.isInternal ?? false);
+    if (version >= 12) {writeNullableString(output, topic.name);}
+    else {writeString(output, topic.name);}
+    if (version >= 10) {output.writeRawBytes(Buffer.from(topic.topicId ?? zeroTopicId, 'base64url'));}
+    if (version >= 1) {output.writeBoolean(topic.isInternal ?? false);}
     writeArray(output, topic.partitions, (partition, partitionOutput) => {
       partitionOutput.writeInt16(partition.errorCode)
         .writeInt32(partition.partitionIndex)
         .writeInt32(partition.leaderId);
-      if (version >= 7) partitionOutput.writeInt32(partition.leaderEpoch ?? -1);
+      if (version >= 7) {partitionOutput.writeInt32(partition.leaderEpoch ?? -1);}
       writeArray(partitionOutput, partition.replicas, (replica, nested) => nested.writeInt32(replica));
       writeArray(partitionOutput, partition.inSyncReplicas, (replica, nested) => nested.writeInt32(replica));
       if (version >= 5) {
         writeArray(partitionOutput, partition.offlineReplicas ?? [], (replica, nested) => nested.writeInt32(replica));
       }
-      if (flexible) partitionOutput.writeTaggedFields();
+      if (flexible) {partitionOutput.writeTaggedFields();}
     });
-    if (version >= 8) output.writeInt32(topic.topicAuthorizedOperations ?? -1);
-    if (flexible) output.writeTaggedFields();
+    if (version >= 8) {output.writeInt32(topic.topicAuthorizedOperations ?? -1);}
+    if (flexible) {output.writeTaggedFields();}
   });
-  if (version >= 8 && version <= 10) encoder.writeInt32(response.clusterAuthorizedOperations ?? -1);
-  if (version >= 13) encoder.writeInt16(response.errorCode ?? 0);
-  if (flexible) encoder.writeTaggedFields();
+  if (version >= 8 && version <= 10) {encoder.writeInt32(response.clusterAuthorizedOperations ?? -1);}
+  if (version >= 13) {encoder.writeInt16(response.errorCode ?? 0);}
+  if (flexible) {encoder.writeTaggedFields();}
   return encoder.toUint8Array();
 }
 

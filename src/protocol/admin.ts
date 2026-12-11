@@ -98,58 +98,91 @@ export function encodeCreateTopicsRequestV2(
 ): Uint8Array {
   validateTimeout(options.timeoutMs, 'CreateTopics');
   const seenTopics = new Set<string>();
-  const encoder = new KafkaEncoder().writeArray(topics, (topic, output) => {
-    validateTopicName(topic.name, 'CreateTopics');
-    if (seenTopics.has(topic.name)) {
-      throw new KafkaProtocolError(`CreateTopics contains duplicate topic ${topic.name}`);
-    }
-    seenTopics.add(topic.name);
-    const numPartitions = topic.numPartitions ?? -1;
-    const replicationFactor = topic.replicationFactor ?? -1;
-    if ((!Number.isSafeInteger(numPartitions) || (numPartitions !== -1 && numPartitions < 1) ||
-      numPartitions > 0x7fff_ffff) ||
-      (!Number.isSafeInteger(replicationFactor) ||
-      (replicationFactor !== -1 && (replicationFactor < 1 || replicationFactor > 0x7fff)))) {
-      throw new KafkaProtocolError(`CreateTopics contains invalid counts for topic ${topic.name}`);
-    }
-    const assignments = topic.assignments ?? [];
-    const partitionIds = new Set<number>();
-    for (const assignment of assignments) {
-      if (!Number.isSafeInteger(assignment.partitionIndex) || assignment.partitionIndex < 0 ||
-        assignment.partitionIndex > 0x7fff_ffff || assignment.brokerIds.length === 0 ||
-        assignment.brokerIds.some((brokerId) => !Number.isSafeInteger(brokerId) || brokerId < 0 ||
-          brokerId > 0x7fff_ffff) || new Set(assignment.brokerIds).size !== assignment.brokerIds.length ||
-        partitionIds.has(assignment.partitionIndex)) {
-        throw new KafkaProtocolError(`CreateTopics contains an invalid assignment for topic ${topic.name}`);
-      }
-      partitionIds.add(assignment.partitionIndex);
-    }
-    if (assignments.length > 0 && (numPartitions !== -1 && numPartitions !== assignments.length)) {
-      throw new KafkaProtocolError(`CreateTopics assignment count does not match topic ${topic.name}`);
-    }
-    const configs = topic.configs ?? [];
-    const configNames = new Set<string>();
-    if (configs.some((config) => {
-      if (!config.name || configNames.has(config.name)) {
-        return true;
-      }
-      configNames.add(config.name);
-      return false;
-    })) {
-      throw new KafkaProtocolError(`CreateTopics contains invalid or duplicate config names for ${topic.name}`);
-    }
-    output.writeString(topic.name)
-      .writeInt32(numPartitions)
-      .writeInt16(replicationFactor)
-      .writeArray(assignments, (assignment, assignmentOutput) => {
-        assignmentOutput.writeInt32(assignment.partitionIndex)
-          .writeArray(assignment.brokerIds, (brokerId, brokerOutput) => brokerOutput.writeInt32(brokerId));
-      })
-      .writeArray(configs, (config, configOutput) => {
-        configOutput.writeString(config.name).writeNullableString(config.value);
-      });
-  }).writeInt32(options.timeoutMs).writeBoolean(options.validateOnly ?? false);
+  for (const topic of topics) {
+    validateCreateTopicsTopic(topic, seenTopics);
+  }
+  const encoder = new KafkaEncoder().writeArray(topics, encodeCreateTopicsTopic)
+    .writeInt32(options.timeoutMs).writeBoolean(options.validateOnly ?? false);
   return encoder.toUint8Array();
+}
+
+function validateCreateTopicsTopic(
+  topic: KafkaCreateTopicsRequestTopic,
+  seenTopics: Set<string>,
+): void {
+  validateTopicName(topic.name, 'CreateTopics');
+  if (seenTopics.has(topic.name)) {
+    throw new KafkaProtocolError(`CreateTopics contains duplicate topic ${topic.name}`);
+  }
+  seenTopics.add(topic.name);
+  const numPartitions = topic.numPartitions ?? -1;
+  const replicationFactor = topic.replicationFactor ?? -1;
+  validateCreateTopicsCounts(topic.name, numPartitions, replicationFactor);
+  const assignments = topic.assignments ?? [];
+  validateCreateTopicsAssignments(topic.name, assignments, numPartitions);
+  validateCreateTopicsConfigs(topic.name, topic.configs ?? []);
+}
+
+function validateCreateTopicsCounts(name: string, numPartitions: number, replicationFactor: number): void {
+  const invalidPartitionCount = !Number.isSafeInteger(numPartitions) ||
+    (numPartitions !== -1 && numPartitions < 1) || numPartitions > 0x7fff_ffff;
+  const invalidReplicationFactor = !Number.isSafeInteger(replicationFactor) ||
+    (replicationFactor !== -1 && (replicationFactor < 1 || replicationFactor > 0x7fff));
+  if (invalidPartitionCount || invalidReplicationFactor) {
+    throw new KafkaProtocolError(`CreateTopics contains invalid counts for topic ${name}`);
+  }
+}
+
+function validateCreateTopicsAssignments(
+  topicName: string,
+  assignments: NonNullable<KafkaCreateTopicsRequestTopic['assignments']>,
+  numPartitions: number,
+): void {
+  const partitionIds = new Set<number>();
+  for (const assignment of assignments) {
+    const invalidPartition = !Number.isSafeInteger(assignment.partitionIndex) || assignment.partitionIndex < 0 ||
+      assignment.partitionIndex > 0x7fff_ffff;
+    const invalidBrokers = assignment.brokerIds.length === 0 ||
+      assignment.brokerIds.some((brokerId) => !Number.isSafeInteger(brokerId) || brokerId < 0 ||
+        brokerId > 0x7fff_ffff) || new Set(assignment.brokerIds).size !== assignment.brokerIds.length;
+    if (invalidPartition || invalidBrokers || partitionIds.has(assignment.partitionIndex)) {
+      throw new KafkaProtocolError(`CreateTopics contains an invalid assignment for topic ${topicName}`);
+    }
+    partitionIds.add(assignment.partitionIndex);
+  }
+  if (assignments.length > 0 && numPartitions !== -1 && numPartitions !== assignments.length) {
+    throw new KafkaProtocolError(`CreateTopics assignment count does not match topic ${topicName}`);
+  }
+}
+
+function validateCreateTopicsConfigs(
+  topicName: string,
+  configs: NonNullable<KafkaCreateTopicsRequestTopic['configs']>,
+): void {
+  const configNames = new Set<string>();
+  const hasDuplicateOrInvalidName = configs.some(({ name }) => {
+    if (!name || configNames.has(name)) {
+      return true;
+    }
+    configNames.add(name);
+    return false;
+  });
+  if (hasDuplicateOrInvalidName) {
+    throw new KafkaProtocolError(`CreateTopics contains invalid or duplicate config names for ${topicName}`);
+  }
+}
+
+function encodeCreateTopicsTopic(topic: KafkaCreateTopicsRequestTopic, output: KafkaEncoder): void {
+  output.writeString(topic.name)
+    .writeInt32(topic.numPartitions ?? -1)
+    .writeInt16(topic.replicationFactor ?? -1)
+    .writeArray(topic.assignments ?? [], (assignment, assignmentOutput) => {
+      assignmentOutput.writeInt32(assignment.partitionIndex)
+        .writeArray(assignment.brokerIds, (brokerId, brokerOutput) => brokerOutput.writeInt32(brokerId));
+    })
+    .writeArray(topic.configs ?? [], (config, configOutput) => {
+      configOutput.writeString(config.name).writeNullableString(config.value);
+    });
 }
 
 export function decodeCreateTopicsResponseV2(body: Uint8Array): KafkaCreateTopicsResponse {

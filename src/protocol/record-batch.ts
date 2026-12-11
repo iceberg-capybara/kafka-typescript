@@ -44,6 +44,59 @@ export interface KafkaDecodedRecordBatch {
   readonly coordinatorEpoch?: number;
 }
 
+interface DecodeRecordSetOptions {
+  readonly includeControlRecords?: boolean;
+  readonly allowIncompleteLastBatch?: boolean;
+  readonly skipOrdinaryRecordParsing?: boolean;
+  /** @internal Payload arrays alias the input and must not outlive its validation call. */
+  readonly borrowRecordPayloads?: boolean;
+}
+
+interface RecordBatchEnvelope {
+  readonly baseOffset: bigint;
+  readonly bytes: Uint8Array;
+}
+
+interface ParsedRecordBatch {
+  readonly decodedBatch: KafkaDecodedRecordBatch;
+  readonly baseOffset: bigint;
+  readonly baseTimestamp: bigint;
+  readonly maxTimestamp: bigint;
+  readonly lastOffsetDelta: number;
+  readonly recordCount: number;
+  readonly producerId: bigint;
+  readonly isTransactional: boolean;
+  readonly isControlBatch: boolean;
+  readonly compressionType: number;
+  readonly recordPayload: Uint8Array;
+  readonly logAppendTime: boolean;
+}
+
+interface DecodedBatchRecords {
+  readonly batch: KafkaDecodedRecordBatch;
+  readonly records: readonly KafkaDecodedRecord[];
+}
+
+interface RecordBatchCompactionHeader {
+  readonly baseOffset: bigint;
+  readonly partitionLeaderEpoch: number;
+  readonly magic: number;
+  readonly attributes: number;
+  readonly lastOffsetDelta: number;
+  readonly baseTimestamp: bigint;
+  readonly maxTimestamp: bigint;
+  readonly producerId: bigint;
+  readonly producerEpoch: number;
+  readonly baseSequence: number;
+  readonly recordCount: number;
+  readonly recordBytes: Uint8Array;
+}
+
+interface RetainedCompactionRecord {
+  readonly bytes: Uint8Array;
+  readonly record: KafkaDecodedRecord;
+}
+
 const maximumRecordsPerBatch = 1_000_000;
 const maximumDecompressedBytes = 100 * 1024 * 1024;
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -221,145 +274,201 @@ export function compressRecords(compressionType: number, bytes: Uint8Array): Uin
 
 export function decodeRecordSetWithPosition(
   bytes: Uint8Array,
-  options: {
-    readonly includeControlRecords?: boolean;
-    readonly allowIncompleteLastBatch?: boolean;
-    readonly skipOrdinaryRecordParsing?: boolean;
-    /** @internal Payload arrays alias the input and must not outlive its validation call. */
-    readonly borrowRecordPayloads?: boolean;
-  } = {},
+  options: DecodeRecordSetOptions = {},
 ): KafkaDecodedRecordSet {
   const decoder = new KafkaDecoder(bytes);
   const records: KafkaDecodedRecord[] = [];
   const batches: KafkaDecodedRecordBatch[] = [];
   let nextOffset: bigint | null = null;
   while (decoder.remaining > 0) {
-    if (decoder.remaining < 12) {
-      if (options.allowIncompleteLastBatch === true) {
-        break;
-      }
-      throw new KafkaProtocolError('Kafka record set ends with an incomplete batch header');
+    const envelope = readRecordBatchEnvelope(decoder, options.allowIncompleteLastBatch === true);
+    if (envelope === null) {
+      break;
     }
-    const baseOffset = decoder.readInt64();
-    const batchLength = decoder.readInt32();
-    if (batchLength < 49) {
-      throw new KafkaProtocolError(`Kafka record batch has invalid length ${batchLength}`);
-    }
-    if (batchLength > decoder.remaining) {
-      if (options.allowIncompleteLastBatch === true) {
-        break;
-      }
-      throw new KafkaProtocolError(`Kafka record batch has invalid length ${batchLength}`);
-    }
-    const batchBytes = decoder.readRawBytesView(batchLength);
-    const batch = new KafkaDecoder(batchBytes);
-    const leaderEpoch = batch.readInt32();
-    const magic = batch.readInt8();
-    const checksum = batch.readUInt32();
-    if (magic !== 2) {
-      throw new KafkaProtocolError(`Kafka record batch has unsupported magic ${magic}`);
-    }
-    if (crc32c(batchBytes.subarray(9)) !== checksum) {
-      throw new KafkaCorruptMessageError('Kafka record batch failed CRC-32C validation');
-    }
-    const attributes = batch.readInt16();
-    const lastOffsetDelta = batch.readInt32();
-    const baseTimestamp = batch.readInt64();
-    const maxTimestamp = batch.readInt64();
-    const producerId = batch.readInt64();
-    const producerEpoch = batch.readInt16();
-    const baseSequence = batch.readInt32();
-    const recordCount = batch.readInt32();
-    const isTransactional = (attributes & 0x10) !== 0;
-    const isControlBatch = (attributes & 0x20) !== 0;
-    if (leaderEpoch < -1 || recordCount < 0 || recordCount > maximumRecordsPerBatch || lastOffsetDelta < 0 ||
-      producerId < -1n ||
-      (producerId === -1n && (producerEpoch !== -1 || baseSequence !== -1)) ||
-      (producerId >= 0n && (producerEpoch < 0 || baseSequence < -1 ||
-        (isControlBatch && baseSequence !== -1)))) {
-      throw new KafkaProtocolError('Kafka record batch has invalid producer metadata or offset fields');
-    }
-    const decodedBatch: KafkaDecodedRecordBatch = {
-      baseOffset,
-      leaderEpoch,
-      lastOffsetDelta,
-      maxTimestamp,
-      producerId,
-      producerEpoch,
-      baseSequence,
-      recordCount,
-      checksum,
-      isTransactional,
-      isControlBatch,
-      deleteHorizonMs: (attributes & 0x40) !== 0 ? baseTimestamp : null,
-    };
-    const batchNextOffset = baseOffset + BigInt(lastOffsetDelta) + 1n;
+    const result = decodeRecordBatch(envelope, options);
+    records.push(...result.records);
+    batches.push(result.batch);
+    const batchNextOffset = result.batch.baseOffset + BigInt(result.batch.lastOffsetDelta) + 1n;
     if (nextOffset === null || batchNextOffset > nextOffset) {
       nextOffset = batchNextOffset;
     }
-    const compressionType = attributes & 0x07;
-    if (options.skipOrdinaryRecordParsing === true && !isControlBatch) {
-      if (compressionType > 4) {
-        throw new KafkaProtocolError(
-          `Kafka record batch uses unsupported compression codec ${compressionType}`,
-        );
-      }
-      batches.push(decodedBatch);
-      continue;
-    }
-    const recordPayloadStart = batchBytes.byteLength - batch.remaining;
-    const recordPayload = batchBytes.subarray(recordPayloadStart);
-    const recordBytes = decompressRecords(compressionType, recordPayload);
-    const recordDecoder = new KafkaDecoder(recordBytes);
-    const logAppendTime = (attributes & 0x08) !== 0;
-    let controlRecordType: number | undefined;
-    let coordinatorEpoch: number | undefined;
-    for (let index = 0; index < recordCount; index += 1) {
-      const recordLength = recordDecoder.readVarInt();
-      if (recordLength < 0) {
-        throw new KafkaProtocolError('Kafka record has a negative length');
-      }
-      const record = decodeRecord(
-        recordDecoder.readRawBytesView(recordLength),
-        baseOffset,
-        baseTimestamp,
-        maxTimestamp,
-        logAppendTime,
-        isControlBatch,
-        producerId,
-        isTransactional,
-        options.borrowRecordPayloads === true,
-      );
-      if (record.offset > baseOffset + BigInt(lastOffsetDelta)) {
-        throw new KafkaProtocolError('Kafka record offset exceeds its record batch range');
-      }
-      if (isControlBatch && index === 0 && record.key && record.key.byteLength >= 4) {
-        const keyView = new DataView(record.key.buffer, record.key.byteOffset, record.key.byteLength);
-        if (keyView.getInt16(0, false) === 0) {
-          controlRecordType = keyView.getInt16(2, false);
-          if ((controlRecordType === 0 || controlRecordType === 1) && record.value &&
-            record.value.byteLength >= 6) {
-            const valueView = new DataView(record.value.buffer, record.value.byteOffset, record.value.byteLength);
-            const valueVersion = valueView.getInt16(0, false);
-            const markerCoordinatorEpoch = valueView.getInt32(2, false);
-            if ((valueVersion === 0 || valueVersion === 1) && markerCoordinatorEpoch >= 0) {
-              coordinatorEpoch = markerCoordinatorEpoch;
-            }
-          }
-        }
-      }
-      if (!isControlBatch || options.includeControlRecords === true) {
-        records.push(record);
-      }
-    }
-    recordDecoder.expectEnd('Kafka record batch records');
-    batches.push({
-      ...decodedBatch,
-      ...(controlRecordType === undefined ? {} : { controlRecordType }),
-      ...(coordinatorEpoch === undefined ? {} : { coordinatorEpoch }),
-    });
   }
   return { records, batches, nextOffset };
+}
+
+function readRecordBatchEnvelope(decoder: KafkaDecoder, allowIncomplete: boolean): RecordBatchEnvelope | null {
+  if (decoder.remaining < 12) {
+    if (allowIncomplete) {
+      return null;
+    }
+    throw new KafkaProtocolError('Kafka record set ends with an incomplete batch header');
+  }
+  const baseOffset = decoder.readInt64();
+  const batchLength = decoder.readInt32();
+  if (batchLength < 49) {
+    throw new KafkaProtocolError(`Kafka record batch has invalid length ${batchLength}`);
+  }
+  if (batchLength > decoder.remaining) {
+    if (allowIncomplete) {
+      return null;
+    }
+    throw new KafkaProtocolError(`Kafka record batch has invalid length ${batchLength}`);
+  }
+  return { baseOffset, bytes: decoder.readRawBytesView(batchLength) };
+}
+
+function decodeRecordBatch(envelope: RecordBatchEnvelope, options: DecodeRecordSetOptions): DecodedBatchRecords {
+  const parsed = parseRecordBatch(envelope);
+  if (options.skipOrdinaryRecordParsing === true && !parsed.isControlBatch) {
+    if (parsed.compressionType > 4) {
+      throw new KafkaProtocolError(
+        `Kafka record batch uses unsupported compression codec ${parsed.compressionType}`,
+      );
+    }
+    return { batch: parsed.decodedBatch, records: [] };
+  }
+  return decodeBatchRecords(parsed, options);
+}
+
+function parseRecordBatch(envelope: RecordBatchEnvelope): ParsedRecordBatch {
+  const batch = new KafkaDecoder(envelope.bytes);
+  const leaderEpoch = batch.readInt32();
+  const magic = batch.readInt8();
+  const checksum = batch.readUInt32();
+  if (magic !== 2) {
+    throw new KafkaProtocolError(`Kafka record batch has unsupported magic ${magic}`);
+  }
+  if (crc32c(envelope.bytes.subarray(9)) !== checksum) {
+    throw new KafkaCorruptMessageError('Kafka record batch failed CRC-32C validation');
+  }
+  const attributes = batch.readInt16();
+  const lastOffsetDelta = batch.readInt32();
+  const baseTimestamp = batch.readInt64();
+  const maxTimestamp = batch.readInt64();
+  const producerId = batch.readInt64();
+  const producerEpoch = batch.readInt16();
+  const baseSequence = batch.readInt32();
+  const recordCount = batch.readInt32();
+  const isTransactional = (attributes & 0x10) !== 0;
+  const isControlBatch = (attributes & 0x20) !== 0;
+  validateRecordBatchMetadata(leaderEpoch, recordCount, lastOffsetDelta, producerId,
+    producerEpoch, baseSequence, isTransactional, isControlBatch);
+  const decodedBatch: KafkaDecodedRecordBatch = {
+    baseOffset: envelope.baseOffset,
+    leaderEpoch,
+    lastOffsetDelta,
+    maxTimestamp,
+    producerId,
+    producerEpoch,
+    baseSequence,
+    recordCount,
+    checksum,
+    isTransactional,
+    isControlBatch,
+    deleteHorizonMs: (attributes & 0x40) !== 0 ? baseTimestamp : null,
+  };
+  const recordPayloadStart = envelope.bytes.byteLength - batch.remaining;
+  return {
+    decodedBatch,
+    baseOffset: envelope.baseOffset,
+    baseTimestamp,
+    maxTimestamp,
+    lastOffsetDelta,
+    recordCount,
+    producerId,
+    isTransactional,
+    isControlBatch,
+    compressionType: attributes & 0x07,
+    recordPayload: envelope.bytes.subarray(recordPayloadStart),
+    logAppendTime: (attributes & 0x08) !== 0,
+  };
+}
+
+function validateRecordBatchMetadata(
+  leaderEpoch: number,
+  recordCount: number,
+  lastOffsetDelta: number,
+  producerId: bigint,
+  producerEpoch: number,
+  baseSequence: number,
+  isTransactional: boolean,
+  isControlBatch: boolean,
+): void {
+  const invalidProducerMetadata = leaderEpoch < -1 || recordCount < 0 ||
+    recordCount > maximumRecordsPerBatch || lastOffsetDelta < 0 || producerId < -1n ||
+    (producerId === -1n && isTransactional) ||
+    (producerId >= 0n && (producerEpoch < 0 || baseSequence < -1 ||
+      (isControlBatch && baseSequence !== -1)));
+  if (invalidProducerMetadata) {
+    throw new KafkaProtocolError('Kafka record batch has invalid producer metadata or offset fields');
+  }
+}
+
+function decodeBatchRecords(parsed: ParsedRecordBatch, options: DecodeRecordSetOptions): DecodedBatchRecords {
+  const recordBytes = decompressRecords(parsed.compressionType, parsed.recordPayload);
+  const decoder = new KafkaDecoder(recordBytes);
+  const records: KafkaDecodedRecord[] = [];
+  let controlRecordType: number | undefined;
+  let coordinatorEpoch: number | undefined;
+  for (let index = 0; index < parsed.recordCount; index += 1) {
+    const recordLength = decoder.readVarInt();
+    if (recordLength < 0) {
+      throw new KafkaProtocolError('Kafka record has a negative length');
+    }
+    const record = decodeRecord(
+      decoder.readRawBytesView(recordLength),
+      parsed.baseOffset,
+      parsed.baseTimestamp,
+      parsed.maxTimestamp,
+      parsed.logAppendTime,
+      parsed.isControlBatch,
+      parsed.producerId,
+      parsed.isTransactional,
+      options.borrowRecordPayloads === true,
+    );
+    if (record.offset > parsed.baseOffset + BigInt(parsed.lastOffsetDelta)) {
+      throw new KafkaProtocolError('Kafka record offset exceeds its record batch range');
+    }
+    if (parsed.isControlBatch && index === 0) {
+      const marker = decodeTransactionMarker(record);
+      controlRecordType = marker.controlRecordType;
+      coordinatorEpoch = marker.coordinatorEpoch;
+    }
+    if (!parsed.isControlBatch || options.includeControlRecords === true) {
+      records.push(record);
+    }
+  }
+  decoder.expectEnd('Kafka record batch records');
+  return {
+    batch: {
+      ...parsed.decodedBatch,
+      ...(controlRecordType === undefined ? {} : { controlRecordType }),
+      ...(coordinatorEpoch === undefined ? {} : { coordinatorEpoch }),
+    },
+    records,
+  };
+}
+
+function decodeTransactionMarker(
+  record: KafkaDecodedRecord,
+): Pick<KafkaDecodedRecordBatch, 'controlRecordType' | 'coordinatorEpoch'> {
+  if (!record.key || record.key.byteLength < 4) {
+    return {};
+  }
+  const keyView = new DataView(record.key.buffer, record.key.byteOffset, record.key.byteLength);
+  if (keyView.getInt16(0, false) !== 0) {
+    return {};
+  }
+  const controlRecordType = keyView.getInt16(2, false);
+  if ((controlRecordType !== 0 && controlRecordType !== 1) || !record.value || record.value.byteLength < 6) {
+    return { controlRecordType };
+  }
+  const valueView = new DataView(record.value.buffer, record.value.byteOffset, record.value.byteLength);
+  const valueVersion = valueView.getInt16(0, false);
+  const coordinatorEpoch = valueView.getInt32(2, false);
+  return (valueVersion === 0 || valueVersion === 1) && coordinatorEpoch >= 0
+    ? { controlRecordType, coordinatorEpoch }
+    : { controlRecordType };
 }
 
 export function decodeRecordSet(bytes: Uint8Array): readonly KafkaDecodedRecord[] {
@@ -490,7 +599,16 @@ export function filterRecordBatchByRemovedOffsets(
   if (!decodedBatch || decodedBatch.isControlBatch) {
     return bytes;
   }
+  const header = readRecordBatchCompactionHeader(bytes);
+  const retainedRecords = collectRetainedCompactionRecords(header, decoded, removedOffsets);
+  const deleteHorizonMs = resolveRecordBatchDeleteHorizon(decodedBatch, options, retainedRecords);
+  if (retainedRecords.length === header.recordCount && deleteHorizonMs === undefined) {
+    return bytes;
+  }
+  return encodeCompactedRecordBatch(header, decodedBatch, retainedRecords, deleteHorizonMs);
+}
 
+function readRecordBatchCompactionHeader(bytes: Uint8Array): RecordBatchCompactionHeader {
   const batchInput = new KafkaDecoder(bytes);
   const baseOffset = batchInput.readInt64();
   const batchLength = batchInput.readInt32();
@@ -512,12 +630,32 @@ export function filterRecordBatchByRemovedOffsets(
     lastOffsetDelta < 0) {
     throw new KafkaProtocolError('Kafka record batch compaction received invalid batch metadata');
   }
+  return {
+    baseOffset,
+    partitionLeaderEpoch,
+    magic,
+    attributes,
+    lastOffsetDelta,
+    baseTimestamp,
+    maxTimestamp,
+    producerId,
+    producerEpoch,
+    baseSequence,
+    recordCount,
+    recordBytes: batchInput.readRawBytesView(batchInput.remaining),
+  };
+}
 
-  const recordBytes = decompressRecords(attributes & 0x07, batchInput.readRawBytesView(batchInput.remaining));
+function collectRetainedCompactionRecords(
+  header: RecordBatchCompactionHeader,
+  decoded: KafkaDecodedRecordSet,
+  removedOffsets: ReadonlySet<bigint>,
+): RetainedCompactionRecord[] {
+  const recordBytes = decompressRecords(header.attributes & 0x07, header.recordBytes);
   const recordInput = new KafkaDecoder(recordBytes);
   const decodedRecordsByOffset = new Map(decoded.records.map((record) => [record.offset, record]));
-  const retainedRecords: Array<{ readonly bytes: Uint8Array; readonly record: KafkaDecodedRecord }> = [];
-  for (let index = 0; index < recordCount; index += 1) {
+  const retainedRecords: RetainedCompactionRecord[] = [];
+  for (let index = 0; index < header.recordCount; index += 1) {
     const recordLength = recordInput.readVarInt();
     if (recordLength < 0) {
       throw new KafkaProtocolError('Kafka record batch compaction found a negative record length');
@@ -530,7 +668,7 @@ export function filterRecordBatchByRemovedOffsets(
     if (offsetDelta < 0) {
       throw new KafkaProtocolError('Kafka record batch compaction found a negative offset delta');
     }
-    const offset = baseOffset + BigInt(offsetDelta);
+    const offset = header.baseOffset + BigInt(offsetDelta);
     if (!removedOffsets.has(offset)) {
       const decodedRecord = decodedRecordsByOffset.get(offset);
       if (!decodedRecord) {
@@ -540,59 +678,109 @@ export function filterRecordBatchByRemovedOffsets(
     }
   }
   recordInput.expectEnd('Kafka record batch compaction');
-  const hasRetainedTombstone = retainedRecords.some(({ record }) =>
-    record.key !== null && record.value === null);
-  const applyDeleteHorizon = decodedBatch.deleteHorizonMs === null &&
-    options.deleteHorizonMs !== undefined && hasRetainedTombstone;
-  if (applyDeleteHorizon && (options.deleteHorizonMs! < 0n || options.deleteHorizonMs! > 0x7fff_ffff_ffff_ffffn)) {
+  return retainedRecords;
+}
+
+function resolveRecordBatchDeleteHorizon(
+  decodedBatch: KafkaDecodedRecordBatch,
+  options: { readonly deleteHorizonMs?: bigint },
+  retainedRecords: readonly RetainedCompactionRecord[],
+): bigint | undefined {
+  const hasRetainedTombstone = retainedRecords.some(({ record }) => record.key !== null && record.value === null);
+  const deleteHorizonMs = decodedBatch.deleteHorizonMs === null && hasRetainedTombstone
+    ? options.deleteHorizonMs
+    : undefined;
+  if (deleteHorizonMs !== undefined &&
+    (deleteHorizonMs < 0n || deleteHorizonMs > 0x7fff_ffff_ffff_ffffn)) {
     throw new KafkaProtocolError('Kafka record batch compaction delete horizon is outside the supported range');
   }
-  if (retainedRecords.length === recordCount && !applyDeleteHorizon) {
-    return bytes;
-  }
+  return deleteHorizonMs;
+}
 
-  const usesLogAppendTime = (attributes & 0x08) !== 0;
-  const rewrittenBaseTimestamp = applyDeleteHorizon
-    ? options.deleteHorizonMs!
-    : decodedBatch.deleteHorizonMs !== null
-      ? baseTimestamp
-      : retainedRecords.length > 0
-        ? retainedRecords[0]!.record.timestamp
-        : baseTimestamp;
-  let rewrittenMaxTimestamp = maxTimestamp;
-  if (!usesLogAppendTime && retainedRecords.length > 0) {
-    rewrittenMaxTimestamp = retainedRecords.reduce(
-      (maximum, { record }) => record.timestamp > maximum ? record.timestamp : maximum,
-      retainedRecords[0]!.record.timestamp,
-    );
-  }
-
-  const encodedRecords = new KafkaEncoder();
-  for (const { bytes: record } of retainedRecords) {
-    const rewrittenRecord = !usesLogAppendTime && rewrittenBaseTimestamp !== baseTimestamp
-      ? rebaseRecordTimestampDelta(record, baseTimestamp, rewrittenBaseTimestamp)
-      : record;
-    encodedRecords.writeVarInt(rewrittenRecord.byteLength).writeRawBytes(rewrittenRecord);
-  }
-  const rewrittenAttributes = applyDeleteHorizon ? attributes | 0x40 : attributes;
+function encodeCompactedRecordBatch(
+  header: RecordBatchCompactionHeader,
+  decodedBatch: KafkaDecodedRecordBatch,
+  retainedRecords: readonly RetainedCompactionRecord[],
+  deleteHorizonMs: bigint | undefined,
+): Uint8Array {
+  const usesLogAppendTime = (header.attributes & 0x08) !== 0;
+  const rewrittenBaseTimestamp = resolveCompactedBaseTimestamp(
+    header.baseTimestamp,
+    decodedBatch,
+    retainedRecords,
+    deleteHorizonMs,
+  );
+  const rewrittenMaxTimestamp = resolveCompactedMaxTimestamp(
+    header.maxTimestamp,
+    usesLogAppendTime,
+    retainedRecords,
+  );
+  const encodedRecords = encodeCompactedRecords(retainedRecords, usesLogAppendTime,
+    header.baseTimestamp, rewrittenBaseTimestamp);
+  const rewrittenAttributes = deleteHorizonMs === undefined ? header.attributes : header.attributes | 0x40;
   const attributesAndRecords = new KafkaEncoder(maximumDecompressedBytes + 2 * 1024 * 1024)
     .writeInt16(rewrittenAttributes)
-    .writeInt32(lastOffsetDelta)
+    .writeInt32(header.lastOffsetDelta)
     .writeInt64(rewrittenBaseTimestamp)
     .writeInt64(rewrittenMaxTimestamp)
-    .writeInt64(producerId)
-    .writeInt16(producerEpoch)
-    .writeInt32(baseSequence)
+    .writeInt64(header.producerId)
+    .writeInt16(header.producerEpoch)
+    .writeInt32(header.baseSequence)
     .writeInt32(retainedRecords.length)
-    .writeRawBytes(compressRecords(attributes & 0x07, encodedRecords.toUint8Array()))
+    .writeRawBytes(compressRecords(header.attributes & 0x07, encodedRecords))
     .toUint8Array();
   const rewrittenBatchLength = 9 + attributesAndRecords.byteLength;
   return new KafkaEncoder(maximumDecompressedBytes + 2 * 1024 * 1024)
-    .writeInt64(baseOffset)
+    .writeInt64(header.baseOffset)
     .writeInt32(rewrittenBatchLength)
-    .writeInt32(partitionLeaderEpoch)
-    .writeInt8(magic)
+    .writeInt32(header.partitionLeaderEpoch)
+    .writeInt8(header.magic)
     .writeUInt32(crc32c(attributesAndRecords))
     .writeRawBytes(attributesAndRecords)
     .toUint8Array();
+}
+
+function resolveCompactedBaseTimestamp(
+  originalBaseTimestamp: bigint,
+  decodedBatch: KafkaDecodedRecordBatch,
+  retainedRecords: readonly RetainedCompactionRecord[],
+  deleteHorizonMs: bigint | undefined,
+): bigint {
+  if (deleteHorizonMs !== undefined) {
+    return deleteHorizonMs;
+  }
+  if (decodedBatch.deleteHorizonMs === null && retainedRecords.length > 0) {
+    return retainedRecords[0]!.record.timestamp;
+  }
+  return originalBaseTimestamp;
+}
+
+function resolveCompactedMaxTimestamp(
+  originalMaxTimestamp: bigint,
+  usesLogAppendTime: boolean,
+  retainedRecords: readonly RetainedCompactionRecord[],
+): bigint {
+  if (usesLogAppendTime || retainedRecords.length === 0) {
+    return originalMaxTimestamp;
+  }
+  return retainedRecords.reduce(
+    (maximum, { record }) => record.timestamp > maximum ? record.timestamp : maximum,
+    retainedRecords[0]!.record.timestamp,
+  );
+}
+
+function encodeCompactedRecords(
+  retainedRecords: readonly RetainedCompactionRecord[],
+  usesLogAppendTime: boolean,
+  originalBaseTimestamp: bigint,
+  rewrittenBaseTimestamp: bigint,
+): Uint8Array {
+  const encodedRecords = new KafkaEncoder();
+  for (const { bytes: record } of retainedRecords) {
+    const rewrittenRecord = !usesLogAppendTime && rewrittenBaseTimestamp !== originalBaseTimestamp
+      ? rebaseRecordTimestampDelta(record, originalBaseTimestamp, rewrittenBaseTimestamp)
+      : record;
+    encodedRecords.writeVarInt(rewrittenRecord.byteLength).writeRawBytes(rewrittenRecord);
+  }
+  return encodedRecords.toUint8Array();
 }

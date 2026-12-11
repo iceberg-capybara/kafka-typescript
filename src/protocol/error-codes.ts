@@ -61,6 +61,7 @@ export const memberIdRequired = 79;
 export const messageTooLarge = 10;
 export const mismatchedEndpointType = 114;
 export const networkException = 13;
+export const unknownServerError = -1;
 export const newLeaderElected = 108;
 export const noReassignmentInProgress = 85;
 export const notController = 41;
@@ -73,6 +74,7 @@ export const offsetMetadataTooLarge = 12;
 export const offsetMovedToTieredStorage = 109;
 export const offsetNotAvailable = 78;
 export const offsetOutOfRange = 1;
+export const operationNotAttempted = 55;
 export const outOfOrderSequenceNumber = 45;
 export const policyViolation = 44;
 export const preferredLeaderNotAvailable = 80;
@@ -103,6 +105,7 @@ export const unacceptableCredential = 93;
 export const unsupportedAssignor = 112;
 export const unsupportedCompressionType = 76;
 export const unsupportedEndpointType = 115;
+export const unsupportedForMessageFormat = 43;
 export const unsupportedSaslMechanism = 33;
 export const unsupportedVersion = 35;
 export const unreleasedInstanceId = 111;
@@ -114,6 +117,7 @@ export const staleMemberEpoch = 113;
 export const transactionAbortable = 120;
 
 export const kafkaErrorNames: ReadonlyMap<number, string> = new Map([
+  [unknownServerError, 'UNKNOWN_SERVER_ERROR'],
   [offsetOutOfRange, 'OFFSET_OUT_OF_RANGE'],
   [corruptMessage, 'CORRUPT_MESSAGE'],
   [unknownTopicOrPartition, 'UNKNOWN_TOPIC_OR_PARTITION'],
@@ -124,6 +128,7 @@ export const kafkaErrorNames: ReadonlyMap<number, string> = new Map([
   [replicaNotAvailable, 'REPLICA_NOT_AVAILABLE'],
   [messageTooLarge, 'MESSAGE_TOO_LARGE'],
   [offsetMetadataTooLarge, 'OFFSET_METADATA_TOO_LARGE'],
+  [operationNotAttempted, 'OPERATION_NOT_ATTEMPTED'],
   [networkException, 'NETWORK_EXCEPTION'],
   [coordinatorLoadInProgress, 'COORDINATOR_LOAD_IN_PROGRESS'],
   [coordinatorNotAvailable, 'COORDINATOR_NOT_AVAILABLE'],
@@ -190,3 +195,58 @@ export const kafkaErrorNames: ReadonlyMap<number, string> = new Map([
   [voterNotFound, 'VOTER_NOT_FOUND'],
   [controllerIdNotRegistered, 'CONTROLLER_ID_NOT_REGISTERED'],
 ]);
+
+export function kafkaErrorMessage(errorCode: number): string {
+  switch (errorCode) {
+    case unknownServerError:
+      return 'The server experienced an unexpected error when processing the request.';
+    case offsetOutOfRange:
+      return 'The requested offset is not within the range of offsets maintained by the server.';
+    case unknownTopicOrPartition:
+      return 'This server does not host this topic-partition.';
+    case leaderNotAvailable:
+      return 'There is no leader for this topic-partition as we are in the middle of a leadership election.';
+    case notLeaderOrFollower:
+      return 'For requests intended only for the leader, this error indicates that the broker is not the current leader. ' +
+        'For requests intended for any replica, this error indicates that the broker is not a replica of the topic partition.';
+    case requestTimedOut:
+      return 'The request timed out.';
+    case brokerNotAvailable:
+      return 'The broker is not available.';
+    case replicaNotAvailable:
+      return 'The replica is not available for the requested topic-partition. Produce/Fetch requests and other requests ' +
+        'intended only for the leader or follower return NOT_LEADER_OR_FOLLOWER if the broker is not a replica of the topic-partition.';
+    case networkException:
+      return 'The server disconnected before a response was received.';
+    case coordinatorNotAvailable:
+      return 'The coordinator is not available.';
+    case invalidGroupId:
+      return 'The group id is invalid.';
+    case topicAuthorizationFailed:
+      return 'Topic authorization failed.';
+    case groupAuthorizationFailed:
+      return 'Group authorization failed.';
+    case invalidRequest:
+      return 'This most likely occurs because of the request being malformed by the client library or the message was sent to an incompatible broker. See the broker logs for more details.';
+    case clusterAuthorizationFailed:
+      return 'Cluster authorization failed.';
+    case unsupportedForMessageFormat:
+      return 'The message format version on the broker does not support the request.';
+    case kafkaStorageError:
+      return 'Disk error when trying to access log file on the disk.';
+    case nonEmptyGroup:
+      return 'The group is not empty.';
+    case groupIdNotFound:
+      return 'The group id does not exist.';
+    case fencedLeaderEpoch:
+      return 'The leader epoch in the request is older than the epoch on the broker.';
+    case unknownLeaderEpoch:
+      return 'The leader epoch in the request is newer than the epoch on the broker.';
+    case offsetNotAvailable:
+      return 'The leader high watermark has not caught up from a recent leader election so the offsets cannot be guaranteed to be monotonically increasing.';
+    case offsetMovedToTieredStorage:
+      return 'The requested offset is moved to tiered storage.';
+    default:
+      return 'The server experienced an unexpected error when processing the request.';
+  }
+}

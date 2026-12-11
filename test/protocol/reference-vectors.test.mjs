@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { encodeFetchRequest } from '../../dist/protocol/fetch.js';
-import { encodeFetchResponse } from '../../dist/protocol/fetch.js';
+import { encodeFetchRequest,encodeFetchResponse } from '../../dist/protocol/fetch.js';
 import { decodeMetadataResponse, encodeMetadataRequest } from '../../dist/protocol/metadata.js';
 import {
   decodeHeartbeatRequest,
@@ -13,11 +12,15 @@ import {
   encodeHeartbeatResponse,
   encodeJoinGroupRequest,
   encodeJoinGroupResponse,
+  decodeFindCoordinatorRequest,
+  decodeFindCoordinatorResponse,
+  encodeFindCoordinatorRequest,
+  encodeFindCoordinatorResponse
 } from '../../dist/protocol/consumer.js';
-import { encodeOffsetCommitRequest } from '../../dist/protocol/offset.js';
 import {
   decodeOffsetFetchRequest,
   decodeOffsetFetchResponse,
+  encodeOffsetCommitRequest,
   encodeOffsetFetchRequest,
   encodeOffsetFetchResponse,
 } from '../../dist/protocol/offset.js';
@@ -37,12 +40,6 @@ import {
   decodeApiVersionsResponseBody,
   encodeApiVersionsRequestBodyV3,
 } from '../../dist/protocol/api-versions.js';
-import {
-  decodeFindCoordinatorRequest,
-  decodeFindCoordinatorResponse,
-  encodeFindCoordinatorRequest,
-  encodeFindCoordinatorResponse,
-} from '../../dist/protocol/consumer.js';
 import {
   decodeCreateTopicsRequest,
   encodeApiVersionsResponse,

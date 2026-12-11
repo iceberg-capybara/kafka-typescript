@@ -5,6 +5,23 @@ export const describeGroupsApiKey = 15;
 export const listGroupsApiKey = 16;
 export const deleteGroupsApiKey = 42;
 
+function readCompactOrStandardString(decoder: KafkaDecoder, flexible: boolean): string {
+  if (flexible) {
+    return decoder.readCompactString();
+  }
+  return decoder.readString();
+}
+
+function readCompactOrStandardNullableString(
+  decoder: KafkaDecoder,
+  flexible: boolean,
+): string | null {
+  if (flexible) {
+    return decoder.readCompactNullableString();
+  }
+  return decoder.readNullableString();
+}
+
 export interface KafkaDeletedGroup {
   readonly groupId: string;
   readonly errorCode: number;
@@ -143,7 +160,7 @@ export function decodeDeleteGroupsResponse(apiVersion: number, body: Uint8Array)
     const groupId = flexible ? input.readCompactString() : input.readString();
     const errorCode = input.readInt16();
     const errorMessage = apiVersion >= 3
-      ? flexible ? input.readCompactNullableString() : input.readNullableString()
+      ? readCompactOrStandardNullableString(input, flexible)
       : undefined;
     if (flexible) {
       input.readTaggedFields();
@@ -261,9 +278,7 @@ export function decodeListGroupsResponse(apiVersion: number, body: Uint8Array): 
   const readGroup = (input: KafkaDecoder): KafkaListedGroup => {
     const groupId = flexible ? input.readCompactString() : input.readString();
     const protocolType = flexible ? input.readCompactString() : input.readString();
-    const state = apiVersion >= 4
-      ? flexible ? input.readCompactString() : input.readString()
-      : undefined;
+    const state = apiVersion >= 4 ? readCompactOrStandardString(input, flexible) : undefined;
     const type = apiVersion >= 5
       ? input.readCompactString()
       : undefined;
@@ -416,7 +431,7 @@ export function decodeDescribeGroupsResponse(apiVersion: number, body: Uint8Arra
   const readGroup = (input: KafkaDecoder): KafkaDescribedGroup => {
     const errorCode = input.readInt16();
     const errorMessage = apiVersion >= 6
-      ? flexible ? input.readCompactNullableString() : input.readNullableString()
+      ? readCompactOrStandardNullableString(input, flexible)
       : undefined;
     const groupId = flexible ? input.readCompactString() : input.readString();
     const groupState = flexible ? input.readCompactString() : input.readString();
@@ -425,7 +440,7 @@ export function decodeDescribeGroupsResponse(apiVersion: number, body: Uint8Arra
     const readMember = (member: KafkaDecoder): KafkaDescribedGroupMember => {
       const memberId = flexible ? member.readCompactString() : member.readString();
       const groupInstanceId = apiVersion >= 4
-        ? flexible ? member.readCompactNullableString() : member.readNullableString()
+        ? readCompactOrStandardNullableString(member, flexible)
         : undefined;
       const clientId = flexible ? member.readCompactString() : member.readString();
       const clientHost = flexible ? member.readCompactString() : member.readString();

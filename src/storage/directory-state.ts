@@ -26,6 +26,11 @@ interface PersistedDirectoryState {
   readonly moves: readonly KafkaPendingDirectoryMove[];
 }
 
+interface ParsedDirectoryStateInput {
+  readonly assignments: readonly unknown[];
+  readonly moves: readonly unknown[];
+}
+
 export interface KafkaDirectoryState {
   readonly assignments: readonly KafkaLocalDirectoryAssignment[];
   readonly moves: readonly KafkaPendingDirectoryMove[];
@@ -50,14 +55,29 @@ export async function loadKafkaDirectoryState(
   } catch (cause) {
     throw new KafkaProtocolError(`Kafka log directory state at ${statePath} is invalid JSON`, { cause });
   }
-  if (!isObjectRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.assignments) ||
-    !Array.isArray(parsed.moves) || parsed.assignments.length > 1_000_000 || parsed.moves.length > 100_000) {
+  const state = parseDirectoryStateInput(parsed, statePath);
+  return {
+    assignments: parseDirectoryAssignments(state.assignments, statePath, configuredDirectoryIds),
+    moves: parseDirectoryMoves(state.moves, statePath, configuredDirectoryIds),
+  };
+}
+
+function parseDirectoryStateInput(value: unknown, statePath: string): ParsedDirectoryStateInput {
+  if (!isObjectRecord(value) || value.version !== 1 || !Array.isArray(value.assignments) ||
+    !Array.isArray(value.moves) || value.assignments.length > 1_000_000 || value.moves.length > 100_000) {
     throw new KafkaProtocolError(`Kafka log directory state at ${statePath} has an invalid format`);
   }
+  return { assignments: value.assignments, moves: value.moves };
+}
 
+function parseDirectoryAssignments(
+  values: readonly unknown[],
+  statePath: string,
+  configuredDirectoryIds: ReadonlySet<string>,
+): KafkaLocalDirectoryAssignment[] {
   const assignments: KafkaLocalDirectoryAssignment[] = [];
   const assignmentKeys = new Set<string>();
-  for (const value of parsed.assignments) {
+  for (const value of values) {
     if (!isObjectRecord(value) || typeof value.topicId !== 'string' || value.topicId.length === 0 ||
       !isPartitionNumber(value.partition) || typeof value.directoryId !== 'string' ||
       !configuredDirectoryIds.has(value.directoryId) || (value.pathSuffix !== '' &&
@@ -72,10 +92,17 @@ export async function loadKafkaDirectoryState(
     assignmentKeys.add(key);
     assignments.push(assignment);
   }
+  return assignments;
+}
 
+function parseDirectoryMoves(
+  values: readonly unknown[],
+  statePath: string,
+  configuredDirectoryIds: ReadonlySet<string>,
+): KafkaPendingDirectoryMove[] {
   const moves: KafkaPendingDirectoryMove[] = [];
   const moveKeys = new Set<string>();
-  for (const value of parsed.moves) {
+  for (const value of values) {
     if (!isObjectRecord(value) || typeof value.topicId !== 'string' || value.topicId.length === 0 ||
       typeof value.topic !== 'string' || value.topic.length === 0 || !isPartitionNumber(value.partition) ||
       typeof value.sourceDirectoryId !== 'string' || !configuredDirectoryIds.has(value.sourceDirectoryId) ||
@@ -92,7 +119,7 @@ export async function loadKafkaDirectoryState(
     moveKeys.add(key);
     moves.push(move);
   }
-  return { assignments, moves };
+  return moves;
 }
 
 export async function saveKafkaDirectoryState(

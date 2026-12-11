@@ -46,12 +46,12 @@ function startBrokerProcess({ logDirectory, tlsFiles }) {
   const ready = new Promise((resolve, reject) => {
     let settled = false;
     const timeout = setTimeout(() => {
-      if (settled) return;
+      if (settled) {return;}
       settled = true;
       reject(new Error(`Kafka broker did not start before the timeout\n${stderr}`));
     }, 20_000);
     const finish = (operation) => {
-      if (settled) return;
+      if (settled) {return;}
       settled = true;
       clearTimeout(timeout);
       operation();
@@ -93,7 +93,7 @@ function waitForExit(child, timeoutMs = 10_000) {
 }
 
 async function stopBrokerProcess(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) {return;}
   child.kill('SIGTERM');
   try {
     await waitForExit(child);
@@ -107,7 +107,7 @@ async function waitForValue(read, description, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = read();
-    if (value !== undefined && value !== null) return value;
+    if (value !== undefined && value !== null) {return value;}
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.fail(`Timed out waiting for ${description}`);
@@ -145,8 +145,8 @@ test('a SIGKILL during Produce preserves every acknowledged record after restart
   let consumer;
   t.after(async () => {
     await consumer?.close().catch(() => undefined);
-    for (const client of clients) client.disconnect();
-    for (const brokerChild of brokerProcesses) await stopBrokerProcess(brokerChild);
+    for (const client of clients) {client.disconnect();}
+    for (const brokerChild of brokerProcesses) {await stopBrokerProcess(brokerChild);}
     await rm(root, { recursive: true, force: true });
   });
 
@@ -170,7 +170,7 @@ test('a SIGKILL during Produce preserves every acknowledged record after restart
       break;
     } catch (cause) {
       await stopBrokerProcess(brokerProcess.child);
-      if (!String(cause).includes('EADDRINUSE') || attempt === 4) throw cause;
+      if (!String(cause).includes('EADDRINUSE') || attempt === 4) {throw cause;}
     }
   }
   assert.ok(brokerProcess && address && logDirectory && controllerPort);
@@ -213,9 +213,9 @@ test('a SIGKILL during Produce preserves every acknowledged record after restart
           messages: [{ key: value, value }],
         });
         const partition = metadata[0];
-        if (partition) acknowledged.push({ value, offset: partition.baseOffset });
+        if (partition) {acknowledged.push({ value, offset: partition.baseOffset });}
       } catch (cause) {
-        if (keepProducing) chaosErrors.push(cause);
+        if (keepProducing) {chaosErrors.push(cause);}
         return;
       } finally {
         inFlight -= 1;
@@ -229,7 +229,7 @@ test('a SIGKILL during Produce preserves every acknowledged record after restart
   assert.equal(brokerProcess.child.kill('SIGKILL'), true);
   const crashed = await waitForExit(brokerProcess.child);
   assert.equal(crashed.signal, 'SIGKILL');
-  for (const producer of producers) producer.disconnect();
+  for (const producer of producers) {producer.disconnect();}
   await Promise.allSettled(chaosTasks);
   assert.deepEqual(chaosErrors, []);
 

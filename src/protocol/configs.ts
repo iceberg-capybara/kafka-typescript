@@ -11,6 +11,13 @@ export const incrementalAlterConfigsApiKey = 44;
 export const incrementalAlterConfigsMinVersion = 0;
 export const incrementalAlterConfigsMaxVersion = 1;
 
+function readConfigNullableString(decoder: KafkaDecoder, flexible: boolean): string | null {
+  if (flexible) {
+    return decoder.readCompactNullableString();
+  }
+  return decoder.readNullableString();
+}
+
 export interface KafkaDescribeConfigsRequest {
   readonly resources: readonly {
     readonly resourceType: number;
@@ -317,9 +324,7 @@ export function decodeDescribeConfigsResponse(version: number, body: Uint8Array)
           return synonym;
       });
       const configType = version >= 3 ? configInput.readInt8() : 0;
-      const documentation = version >= 3
-        ? flexible ? configInput.readCompactNullableString() : configInput.readNullableString()
-        : null;
+      const documentation = version >= 3 ? readConfigNullableString(configInput, flexible) : null;
       if (flexible) {
         configInput.readTaggedFields();
       }

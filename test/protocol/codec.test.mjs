@@ -41,8 +41,8 @@ test('variable-width integers round trip across the signed wire ranges', () => {
     (1n << 63n) - 1n,
   ];
   const encoder = new KafkaEncoder();
-  for (const value of ints) encoder.writeVarInt(value);
-  for (const value of longs) encoder.writeVarLong(value);
+  for (const value of ints) {encoder.writeVarInt(value);}
+  for (const value of longs) {encoder.writeVarLong(value);}
   const decoder = new KafkaDecoder(encoder.toUint8Array());
 
   assert.deepEqual(ints.map(() => decoder.readVarInt()), ints);

@@ -55,7 +55,7 @@ test('Produce request validation covers record batches, producer metadata, and r
   assert.ok(transactionalBatch.byteLength > 61);
   assert.throws(() => encodeRecordBatch([], 100), /at least one record/);
   assert.throws(() => encodeRecordBatch(new Array(0x8000_0000), 100), /record count limit/u);
-  assert.throws(() => encodeRecordBatch(new Array(1), 100), /no base timestamp/u);
+  assert.throws(() => encodeRecordBatch(new Array(1), 100), /record at index 0 must be an object/u);
   assert.throws(() => encodeRecordBatch([{ value: undefined }], 100), /value must be provided/);
   assert.throws(() => encodeRecordBatch([{ value: 'v', timestamp: Number.NaN }], 100), /safe integer/);
   assert.throws(() => encodeRecordBatch([{ value: 'v' }], 100, { baseTimestamp: Number.POSITIVE_INFINITY }), /safe integer/);

@@ -1230,10 +1230,10 @@ test('partition log resolves queued operations when a redirect is cancelled', as
   source.beginRedirect();
   const pendingOperations = [
     source.appendInternalControlBatch(new Uint8Array()),
-    source.appendTransactional(new Uint8Array(), 1n, 0),
+    source.appendTransactional(transactionalBatch('transaction', 'payload', 100, { producerId: 2n }), 1n, 0),
     source.appendCoordinatorGeneratedTransactionalBatch(new Uint8Array(), 1n, 0),
     source.appendTransactionMarker(new Uint8Array(), 1n, 0, false),
-    source.appendAsFollower(new Uint8Array(), -1),
+    source.appendAsFollower(new Uint8Array(), 0),
   ];
   const pendingCopy = source.copyRetainedStateTo(target);
   source.cancelRedirect();
@@ -1242,7 +1242,7 @@ test('partition log resolves queued operations when a redirect is cancelled', as
   await assert.rejects(pendingOperations[1], /transactional Produce batch metadata/u);
   await assert.rejects(pendingOperations[2], /coordinator-generated transaction batch metadata/u);
   await assert.rejects(pendingOperations[3], /transaction marker batch metadata/u);
-  await assert.rejects(pendingOperations[4], /leader epoch/u);
+  await assert.rejects(pendingOperations[4], /replicated record set must not be empty/u);
   await pendingCopy;
 });
 
@@ -1568,7 +1568,7 @@ test('partition log repairs incomplete tails and removes stale segment artifacts
 
   for (const offset of [-1n, 2n]) {
     const invalidPath = join(root, `invalid-high-watermark-${offset}.log`);
-    let invalidLog = await KafkaPartitionLog.open(options(invalidPath));
+    const invalidLog = await KafkaPartitionLog.open(options(invalidPath));
     await invalidLog.append(batch('invalid', 'offset', 4));
     await invalidLog.close();
     const checkpoint = Buffer.alloc(16);
@@ -1723,7 +1723,7 @@ test('partition log rejects duplicate segment bases and incomplete non-final tai
   await assert.rejects(KafkaPartitionLog.open(options(duplicatePath)), /repeats a segment base offset/u);
 
   const path = join(root, 'incomplete-non-final.log');
-  let log = await KafkaPartitionLog.open(options(path, { logSegmentBytes: 1 }));
+  const log = await KafkaPartitionLog.open(options(path, { logSegmentBytes: 1 }));
   await log.append(batch('first', 'value', 1));
   await log.append(batch('second', 'value', 2));
   await log.close();
@@ -2220,7 +2220,7 @@ test('partition log validates producer snapshots and persisted time indexes', as
       position += 12;
     }
     checkpoint.writeUInt32BE(crc32c(checkpoint.subarray(0, contentLength)), contentLength);
-    if (corruptChecksum) checkpoint[contentLength] ^= 0xff;
+    if (corruptChecksum) {checkpoint[contentLength] ^= 0xff;}
     return checkpoint;
   };
 

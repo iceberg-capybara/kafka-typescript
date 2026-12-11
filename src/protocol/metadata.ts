@@ -139,67 +139,10 @@ export function decodeMetadataResponse(apiVersion: number, body: Uint8Array): Ka
   const flexible = apiVersion >= 9;
   const decoder = new KafkaDecoder(body);
   const throttleTimeMs = apiVersion >= 3 ? decoder.readInt32() : undefined;
-  const readArray = <Value>(input: KafkaDecoder, readValue: (value: KafkaDecoder) => Value): Value[] =>
-    flexible ? input.readCompactArray(readValue) : input.readArray(readValue);
-  const readString = (input: KafkaDecoder): string =>
-    flexible ? input.readCompactString() : input.readString();
-  const readNullableString = (input: KafkaDecoder): string | null =>
-    flexible ? input.readCompactNullableString() : input.readNullableString();
-  const brokers = readArray(decoder, (input) => {
-    const broker = {
-      nodeId: input.readInt32(),
-      host: readString(input),
-      port: input.readInt32(),
-    };
-    const withRack = apiVersion >= 1 ? { ...broker, rack: readNullableString(input) } : broker;
-    if (flexible) {
-      input.readTaggedFields();
-    }
-    return withRack;
-  });
-  const clusterId = apiVersion >= 2 ? readNullableString(decoder) : undefined;
+  const brokers = readKafkaArray(decoder, (input) => decodeMetadataBroker(input, apiVersion, flexible), flexible);
+  const clusterId = apiVersion >= 2 ? readMetadataNullableString(decoder, flexible) : undefined;
   const controllerId = apiVersion >= 1 ? decoder.readInt32() : undefined;
-  const topics = readArray(decoder, (input) => {
-    const errorCode = input.readInt16();
-    const name = apiVersion >= 12 ? readNullableString(input) : readString(input);
-    const topicId = apiVersion >= 10 ? kafkaUuidString(input.readRawBytesView(16)) : undefined;
-    const isInternal = apiVersion >= 1 ? input.readBoolean() : undefined;
-    const partitions = readArray(input, (partition) => {
-      const partitionErrorCode = partition.readInt16();
-      const partitionIndex = partition.readInt32();
-      const leaderId = partition.readInt32();
-      const leaderEpoch = apiVersion >= 7 ? partition.readInt32() : undefined;
-      const replicas = readArray(partition, (replica) => replica.readInt32());
-      const inSyncReplicas = readArray(partition, (replica) => replica.readInt32());
-      const offlineReplicas = apiVersion >= 5
-        ? readArray(partition, (replica) => replica.readInt32())
-        : undefined;
-      if (flexible) {
-        partition.readTaggedFields();
-      }
-      return {
-        errorCode: partitionErrorCode,
-        partitionIndex,
-        leaderId,
-        ...(leaderEpoch === undefined ? {} : { leaderEpoch }),
-        replicas,
-        inSyncReplicas,
-        ...(offlineReplicas === undefined ? {} : { offlineReplicas }),
-      };
-    });
-    const topicAuthorizedOperations = apiVersion >= 8 ? input.readInt32() : undefined;
-    if (flexible) {
-      input.readTaggedFields();
-    }
-    return {
-      errorCode,
-      name,
-      ...(topicId === undefined ? {} : { topicId }),
-      ...(isInternal === undefined ? {} : { isInternal }),
-      ...(topicAuthorizedOperations === undefined ? {} : { topicAuthorizedOperations }),
-      partitions,
-    };
-  });
+  const topics = readKafkaArray(decoder, (input) => decodeMetadataTopic(input, apiVersion, flexible), flexible);
   const clusterAuthorizedOperations = apiVersion >= 8 && apiVersion <= 10
     ? decoder.readInt32()
     : undefined;
@@ -211,6 +154,99 @@ export function decodeMetadataResponse(apiVersion: number, body: Uint8Array): Ka
   if (!brokers || !topics) {
     throw new KafkaProtocolError(`Metadata v${apiVersion} response has a null required array`);
   }
+  const brokerIds = validateMetadataBrokers(brokers);
+  validateMetadataTopics(topics);
+  validateMetadataController(controllerId, brokerIds);
+  return {
+    brokers,
+    topics,
+    ...(clusterId === undefined ? {} : { clusterId }),
+    ...(controllerId === undefined ? {} : { controllerId }),
+    ...(throttleTimeMs === undefined ? {} : { throttleTimeMs }),
+    ...(clusterAuthorizedOperations === undefined ? {} : { clusterAuthorizedOperations }),
+    ...(errorCode === undefined ? {} : { errorCode }),
+  };
+}
+
+function readKafkaArray<Value>(
+  input: KafkaDecoder,
+  readValue: (decoder: KafkaDecoder) => Value,
+  flexible: boolean,
+): Value[] {
+  return flexible ? input.readCompactArray(readValue) : input.readArray(readValue);
+}
+
+function readMetadataString(input: KafkaDecoder, flexible: boolean): string {
+  return flexible ? input.readCompactString() : input.readString();
+}
+
+function readMetadataNullableString(input: KafkaDecoder, flexible: boolean): string | null {
+  return flexible ? input.readCompactNullableString() : input.readNullableString();
+}
+
+function decodeMetadataBroker(input: KafkaDecoder, apiVersion: number, flexible: boolean): KafkaBroker {
+  const broker = {
+    nodeId: input.readInt32(),
+    host: readMetadataString(input, flexible),
+    port: input.readInt32(),
+  };
+  const result = apiVersion >= 1
+    ? { ...broker, rack: readMetadataNullableString(input, flexible) }
+    : broker;
+  if (flexible) {
+    input.readTaggedFields();
+  }
+  return result;
+}
+
+function decodeMetadataTopic(input: KafkaDecoder, apiVersion: number, flexible: boolean): KafkaTopicMetadata {
+  const errorCode = input.readInt16();
+  const name = apiVersion >= 12
+    ? readMetadataNullableString(input, flexible)
+    : readMetadataString(input, flexible);
+  const topicId = apiVersion >= 10 ? kafkaUuidString(input.readRawBytesView(16)) : undefined;
+  const isInternal = apiVersion >= 1 ? input.readBoolean() : undefined;
+  const partitions = readKafkaArray(input, (partition) =>
+    decodeMetadataPartition(partition, apiVersion, flexible), flexible);
+  const topicAuthorizedOperations = apiVersion >= 8 ? input.readInt32() : undefined;
+  if (flexible) {
+    input.readTaggedFields();
+  }
+  return {
+    errorCode,
+    name,
+    ...(topicId === undefined ? {} : { topicId }),
+    ...(isInternal === undefined ? {} : { isInternal }),
+    ...(topicAuthorizedOperations === undefined ? {} : { topicAuthorizedOperations }),
+    partitions,
+  };
+}
+
+function decodeMetadataPartition(input: KafkaDecoder, apiVersion: number, flexible: boolean): KafkaPartitionMetadata {
+  const errorCode = input.readInt16();
+  const partitionIndex = input.readInt32();
+  const leaderId = input.readInt32();
+  const leaderEpoch = apiVersion >= 7 ? input.readInt32() : undefined;
+  const replicas = readKafkaArray(input, (replica) => replica.readInt32(), flexible);
+  const inSyncReplicas = readKafkaArray(input, (replica) => replica.readInt32(), flexible);
+  const offlineReplicas = apiVersion >= 5
+    ? readKafkaArray(input, (replica) => replica.readInt32(), flexible)
+    : undefined;
+  if (flexible) {
+    input.readTaggedFields();
+  }
+  return {
+    errorCode,
+    partitionIndex,
+    leaderId,
+    ...(leaderEpoch === undefined ? {} : { leaderEpoch }),
+    replicas,
+    inSyncReplicas,
+    ...(offlineReplicas === undefined ? {} : { offlineReplicas }),
+  };
+}
+
+function validateMetadataBrokers(brokers: readonly KafkaBroker[]): Set<number> {
   const brokerIds = new Set<number>();
   for (const broker of brokers) {
     if (broker.nodeId < 0 || broker.host.length === 0 || broker.port < 1 || broker.port > 65535) {
@@ -221,17 +257,13 @@ export function decodeMetadataResponse(apiVersion: number, body: Uint8Array): Ka
     }
     brokerIds.add(broker.nodeId);
   }
+  return brokerIds;
+}
+
+function validateMetadataTopics(topics: readonly KafkaTopicMetadata[]): void {
   const topicKeys = new Set<string>();
   for (const topic of topics) {
-    if (topic.name === null && (topic.topicId === undefined || topic.topicId === ZERO_TOPIC_ID)) {
-      throw new KafkaProtocolError('Metadata response has a null topic name without a topic ID');
-    }
-    if (topic.name === null && topic.errorCode === 0) {
-      throw new KafkaProtocolError('Metadata response has a null topic name for a successful topic');
-    }
-    if (topic.topicId === ZERO_TOPIC_ID && topic.errorCode === 0) {
-      throw new KafkaProtocolError('Metadata response has a zero topic ID for a successful topic');
-    }
+    validateMetadataTopicIdentity(topic);
     const topicKey = topic.topicId !== undefined && topic.topicId !== ZERO_TOPIC_ID
       ? `id:${topic.topicId}`
       : `name:${topic.name ?? ''}`;
@@ -239,31 +271,42 @@ export function decodeMetadataResponse(apiVersion: number, body: Uint8Array): Ka
       throw new KafkaProtocolError(`Metadata response repeats topic ${topic.name ?? topic.topicId ?? ''}`);
     }
     topicKeys.add(topicKey);
-    const partitionIds = new Set<number>();
-    for (const partition of topic.partitions) {
-      if (partition.partitionIndex < 0 || partitionIds.has(partition.partitionIndex)) {
-        throw new KafkaProtocolError(`Topic ${topic.name ?? topic.topicId ?? ''} has an invalid partition list`);
-      }
-      partitionIds.add(partition.partitionIndex);
-    }
+    validateMetadataTopicPartitions(topic);
   }
-  if (controllerId !== undefined) {
-    if (controllerId < -1) {
-      throw new KafkaProtocolError('Metadata response contains an invalid controller ID');
-    }
-    if (controllerId >= 0 && !brokerIds.has(controllerId)) {
-      throw new KafkaProtocolError(`Metadata response omitted controller broker ${controllerId}`);
-    }
+}
+
+function validateMetadataTopicIdentity(topic: KafkaTopicMetadata): void {
+  if (topic.name === null && (topic.topicId === undefined || topic.topicId === ZERO_TOPIC_ID)) {
+    throw new KafkaProtocolError('Metadata response has a null topic name without a topic ID');
   }
-  return {
-    brokers,
-    topics,
-    ...(clusterId === undefined ? {} : { clusterId }),
-    ...(controllerId === undefined ? {} : { controllerId }),
-    ...(throttleTimeMs === undefined ? {} : { throttleTimeMs }),
-    ...(clusterAuthorizedOperations === undefined ? {} : { clusterAuthorizedOperations }),
-    ...(errorCode === undefined ? {} : { errorCode }),
-  };
+  if (topic.name === null && topic.errorCode === 0) {
+    throw new KafkaProtocolError('Metadata response has a null topic name for a successful topic');
+  }
+  if (topic.topicId === ZERO_TOPIC_ID && topic.errorCode === 0) {
+    throw new KafkaProtocolError('Metadata response has a zero topic ID for a successful topic');
+  }
+}
+
+function validateMetadataTopicPartitions(topic: KafkaTopicMetadata): void {
+  const partitionIds = new Set<number>();
+  for (const partition of topic.partitions) {
+    if (partition.partitionIndex < 0 || partitionIds.has(partition.partitionIndex)) {
+      throw new KafkaProtocolError(`Topic ${topic.name ?? topic.topicId ?? ''} has an invalid partition list`);
+    }
+    partitionIds.add(partition.partitionIndex);
+  }
+}
+
+function validateMetadataController(controllerId: number | undefined, brokerIds: ReadonlySet<number>): void {
+  if (controllerId === undefined) {
+    return;
+  }
+  if (controllerId < -1) {
+    throw new KafkaProtocolError('Metadata response contains an invalid controller ID');
+  }
+  if (controllerId >= 0 && !brokerIds.has(controllerId)) {
+    throw new KafkaProtocolError(`Metadata response omitted controller broker ${controllerId}`);
+  }
 }
 
 const ZERO_TOPIC_ID = Buffer.alloc(16).toString('base64url');

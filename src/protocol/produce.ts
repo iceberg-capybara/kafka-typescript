@@ -195,50 +195,14 @@ export function encodeRecordBatch(
   maxBytes = 100 * 1024 * 1024,
   options: KafkaRecordBatchOptions = {},
 ): Uint8Array {
-  const producerFieldsPresent = options.producerId !== undefined ||
-    options.producerEpoch !== undefined || options.baseSequence !== undefined;
-  const coordinatorGenerated = options.coordinatorGenerated ?? false;
-  if (producerFieldsPresent && (options.producerId === undefined ||
-    options.producerEpoch === undefined ||
-    (!options.isControlBatch && !coordinatorGenerated && options.baseSequence === undefined))) {
-    throw new KafkaProtocolError('Kafka producer ID, epoch, and sequence must be provided together');
-  }
-  if (options.producerId !== undefined && (options.producerId < 0n ||
-    options.producerId > 0x7fff_ffff_ffff_ffffn ||
-    !Number.isSafeInteger(options.producerEpoch) || options.producerEpoch! < 0 ||
-    options.producerEpoch! > 0x7fff ||
-    (!options.isControlBatch && !coordinatorGenerated && (!Number.isSafeInteger(options.baseSequence) ||
-      options.baseSequence! < 0 || options.baseSequence! > 0x7fff_ffff)) ||
-    (coordinatorGenerated && (!options.isTransactional || options.baseSequence !== -1)) ||
-    (options.isControlBatch && options.baseSequence !== undefined && options.baseSequence !== -1))) {
-    throw new KafkaProtocolError('Kafka record batch producer metadata is outside its valid range');
-  }
-  if (options.isTransactional && options.producerId === undefined) {
-    throw new KafkaProtocolError('A transactional Kafka record batch requires producer metadata');
-  }
-  if (messages.length === 0) {
-    throw new KafkaProtocolError('A Kafka record batch must contain at least one record');
-  }
-  if (messages.length > 0x7fff_ffff) {
-    throw new KafkaProtocolError('Kafka record batch exceeds the record count limit');
-  }
+  validateRecordBatchProducerOptions(options);
+  validateRecordCount(messages.length);
+  validateRecordMessages(messages);
   const defaultTimestamp = options.baseTimestamp ?? Date.now();
   if (!Number.isSafeInteger(defaultTimestamp)) {
     throw new KafkaProtocolError('Kafka record batch timestamp must be a safe integer in milliseconds');
   }
-  let maxTimestamp = Number.MIN_SAFE_INTEGER;
-  const timestamps = messages.map((message) => {
-    const timestamp = message.timestamp ?? defaultTimestamp;
-    if (!Number.isSafeInteger(timestamp)) {
-      throw new KafkaProtocolError('Kafka record timestamp must be a safe integer in milliseconds');
-    }
-    maxTimestamp = Math.max(maxTimestamp, timestamp);
-    return timestamp;
-  });
-  const baseTimestamp = timestamps[0];
-  if (baseTimestamp === undefined) {
-    throw new KafkaProtocolError('Kafka record batch has no base timestamp');
-  }
+  const { baseTimestamp, maxTimestamp } = resolveRecordBatchTimestamps(messages, defaultTimestamp);
   const compressionType = compressionTypes[options.compression ?? 'none'];
   if (compressionType === undefined) {
     throw new KafkaProtocolError(`Kafka record batch uses unsupported compression codec ${options.compression}`);
@@ -269,6 +233,91 @@ export function encodeRecordBatch(
     .writeUInt32(crc32c(attributesAndRecords))
     .writeRawBytes(attributesAndRecords)
     .toUint8Array();
+}
+
+function validateRecordBatchProducerOptions(options: KafkaRecordBatchOptions): void {
+  const producerFieldsPresent = options.producerId !== undefined ||
+    options.producerEpoch !== undefined || options.baseSequence !== undefined;
+  const coordinatorGenerated = options.coordinatorGenerated ?? false;
+  if (producerFieldsPresent && !hasRequiredProducerFields(options, coordinatorGenerated)) {
+    throw new KafkaProtocolError('Kafka producer ID, epoch, and sequence must be provided together');
+  }
+  if (options.producerId !== undefined && !hasValidProducerMetadataRange(options, coordinatorGenerated)) {
+    throw new KafkaProtocolError('Kafka record batch producer metadata is outside its valid range');
+  }
+  if (options.isTransactional && options.producerId === undefined) {
+    throw new KafkaProtocolError('A transactional Kafka record batch requires producer metadata');
+  }
+}
+
+function hasRequiredProducerFields(options: KafkaRecordBatchOptions, coordinatorGenerated: boolean): boolean {
+  return options.producerId !== undefined && options.producerEpoch !== undefined &&
+    (options.isControlBatch || coordinatorGenerated || options.baseSequence !== undefined);
+}
+
+function hasValidProducerMetadataRange(options: KafkaRecordBatchOptions, coordinatorGenerated: boolean): boolean {
+  return isValidProducerId(options.producerId) && isValidProducerEpoch(options.producerEpoch) &&
+    hasValidProducerSequence(options, coordinatorGenerated);
+}
+
+function isValidProducerId(producerId: bigint | undefined): boolean {
+  return producerId !== undefined && producerId >= 0n && producerId <= 0x7fff_ffff_ffff_ffffn;
+}
+
+function isValidProducerEpoch(producerEpoch: number | undefined): boolean {
+  return producerEpoch !== undefined && Number.isSafeInteger(producerEpoch) &&
+    producerEpoch >= 0 && producerEpoch <= 0x7fff;
+}
+
+function hasValidProducerSequence(options: KafkaRecordBatchOptions, coordinatorGenerated: boolean): boolean {
+  const controlSequenceIsValid = !options.isControlBatch || options.baseSequence === undefined ||
+    options.baseSequence === -1;
+  const generatedSequenceIsValid = !coordinatorGenerated ||
+    (options.isTransactional === true && options.baseSequence === -1);
+  const clientSequenceIsValid = options.isControlBatch || coordinatorGenerated ||
+    (Number.isSafeInteger(options.baseSequence) && options.baseSequence! >= 0 &&
+      options.baseSequence! <= 0x7fff_ffff);
+  return controlSequenceIsValid && generatedSequenceIsValid && clientSequenceIsValid;
+}
+
+function validateRecordCount(recordCount: number): void {
+  if (recordCount === 0) {
+    throw new KafkaProtocolError('A Kafka record batch must contain at least one record');
+  }
+  if (recordCount > 0x7fff_ffff) {
+    throw new KafkaProtocolError('Kafka record batch exceeds the record count limit');
+  }
+}
+
+function validateRecordMessages(messages: readonly KafkaProduceMessage[]): void {
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message === undefined || message === null || typeof message !== 'object' || Array.isArray(message)) {
+      throw new KafkaProtocolError(`Kafka record batch record at index ${index} must be an object`);
+    }
+  }
+}
+
+function resolveRecordBatchTimestamps(
+  messages: readonly KafkaProduceMessage[],
+  defaultTimestamp: number,
+): { readonly baseTimestamp: number; readonly maxTimestamp: number } {
+  let maxTimestamp = Number.MIN_SAFE_INTEGER;
+  let baseTimestamp: number | undefined;
+  for (const message of messages) {
+    const timestamp = message.timestamp ?? defaultTimestamp;
+    if (!Number.isSafeInteger(timestamp)) {
+      throw new KafkaProtocolError('Kafka record timestamp must be a safe integer in milliseconds');
+    }
+    if (baseTimestamp === undefined) {
+      baseTimestamp = timestamp;
+    }
+    maxTimestamp = Math.max(maxTimestamp, timestamp);
+  }
+  if (baseTimestamp === undefined) {
+    throw new KafkaProtocolError('Kafka record batch has no base timestamp');
+  }
+  return { baseTimestamp, maxTimestamp };
 }
 
 function validateProduceVersion(apiVersion: number): void {

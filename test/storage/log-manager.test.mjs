@@ -184,7 +184,7 @@ async function waitForDirectoryMove(manager, topic, path) {
   const deadline = Date.now() + 3_000;
   while (Date.now() < deadline) {
     const directory = manager.getLogDirectoryViews().find((entry) => entry.path === path);
-    if (directory?.partitions.some((entry) => entry.topic === topic && !entry.isFuture)) return;
+    if (directory?.partitions.some((entry) => entry.topic === topic && !entry.isFuture)) {return;}
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.fail(`replica log for ${topic} did not move to ${path}`);
@@ -250,7 +250,7 @@ test('log manager retries and stops a failed replica directory move worker', asy
 
 test('log manager commits topic lifecycle changes and exposes the committed metadata', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-'));
-  let manager = await openManager(root);
+  const manager = await openManager(root);
   t.after(async () => {
     await manager.close();
     await rm(root, { recursive: true, force: true });
@@ -913,7 +913,7 @@ test('log manager replays committed topics after reopening formatted storage', a
 test('log manager creates, streams, and installs committed metadata snapshots', async (t) => {
   const sourceRoot = await mkdtemp(join(tmpdir(), 'kafka-log-manager-snapshot-source-'));
   const targetRoot = await mkdtemp(join(tmpdir(), 'kafka-log-manager-snapshot-target-'));
-  let source = await openManager(sourceRoot, { metadataSnapshotMaxRecordBytesBetweenSnapshots: 1n });
+  const source = await openManager(sourceRoot, { metadataSnapshotMaxRecordBytesBetweenSnapshots: 1n });
   let target = await openManager(targetRoot);
   t.after(async () => {
     await source.close();
@@ -1146,7 +1146,7 @@ test('log manager rejects metadata snapshots that do not match the retained meta
     logRetentionCheckIntervalMs: 60_000,
     metadataSnapshotMaxRecordBytesBetweenSnapshots: 1n,
   };
-  let manager = await openManager(root, { metadataSnapshotMaxRecordBytesBetweenSnapshots: 1n });
+  const manager = await openManager(root, { metadataSnapshotMaxRecordBytesBetweenSnapshots: 1n });
   t.after(async () => {
     await manager.close();
     await rm(root, { recursive: true, force: true });

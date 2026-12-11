@@ -146,9 +146,10 @@ function readGroupMember(
   flexible: boolean,
 ): KafkaClassicGroupMemberMetadata {
   const memberId = flexible ? decoder.readCompactString() : decoder.readString();
-  const groupInstanceId = version >= 3
-    ? flexible ? decoder.readCompactNullableString() : decoder.readNullableString()
-    : null;
+  let groupInstanceId: string | null = null;
+  if (version >= 3) {
+    groupInstanceId = flexible ? decoder.readCompactNullableString() : decoder.readNullableString();
+  }
   const clientId = flexible ? decoder.readCompactString() : decoder.readString();
   const clientHost = flexible ? decoder.readCompactString() : decoder.readString();
   const rebalanceTimeoutMs = version >= 1 ? decoder.readInt32() : undefined;
@@ -171,7 +172,8 @@ function readGroupMember(
 }
 
 function validateGroupMetadata(value: KafkaClassicGroupMetadata, version: number): void {
-  if (version < 0 || version > flexibleGroupMetadataVersion || value.protocolType.length === 0 ||
+  if (version < 0 || version > flexibleGroupMetadataVersion ||
+    (value.protocolType.length === 0 && value.members.length > 0) ||
     !Number.isInteger(value.generationId) || value.generationId < 0 || value.generationId > 0x7fff_ffff ||
     value.members.some((member) => member.memberId.length === 0 || member.sessionTimeoutMs < 1 ||
       member.rebalanceTimeoutMs < 1) || new Set(value.members.map(({ memberId }) => memberId)).size !== value.members.length) {

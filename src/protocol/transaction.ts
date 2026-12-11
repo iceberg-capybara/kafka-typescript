@@ -135,8 +135,11 @@ function validateProducerIdentity(producerId: bigint, producerEpoch: number): vo
   }
 }
 
-function validateTransactionTopics(topics: readonly KafkaTransactionTopicPartitions[]): void {
-  if (topics.some(({ name, partitions }) => name.length === 0 ||
+function validateTransactionTopics(
+  topics: readonly KafkaTransactionTopicPartitions[],
+  allowEmptyNames = false,
+): void {
+  if (topics.some(({ name, partitions }) => (!allowEmptyNames && name.length === 0) ||
     partitions.some((partition) => !Number.isSafeInteger(partition) || partition < 0))) {
     throw new KafkaProtocolError('Kafka transaction request contains invalid topic partitions');
   }
@@ -349,7 +352,7 @@ export function decodeTxnOffsetCommitRequestV0(body: Uint8Array): KafkaTxnOffset
     throw new KafkaProtocolError('TxnOffsetCommit v0 request contains invalid top-level fields');
   }
   validateProducerIdentity(producerId, producerEpoch);
-  validateTxnOffsetTopics(topics, 0);
+  validateTxnOffsetTopics(topics, 0, true);
   return { transactionalId, groupId, producerId, producerEpoch, topics };
 }
 
@@ -393,14 +396,18 @@ export function decodeTxnOffsetCommitResponseV0(body: Uint8Array): {
   return { throttleTimeMs, topics };
 }
 
-function validateTxnOffsetTopics(topics: readonly KafkaTxnOffsetCommitTopic[], apiVersion: number): void {
+function validateTxnOffsetTopics(
+  topics: readonly KafkaTxnOffsetCommitTopic[],
+  apiVersion: number,
+  allowEmptyNames = false,
+): void {
   for (const topic of topics) {
     if (apiVersion >= 6) {
       if (!('topicId' in topic)) {
         throw new KafkaProtocolError('TxnOffsetCommit v6 topics require a topic ID');
       }
       encodeKafkaUuid(topic.topicId, 'TxnOffsetCommit topic ID');
-    } else if (!('name' in topic) || topic.name.length === 0) {
+    } else if (!('name' in topic) || (!allowEmptyNames && topic.name.length === 0)) {
       throw new KafkaProtocolError(`TxnOffsetCommit v${apiVersion} topics require a topic name`);
     }
     if (!topic.partitions || topic.partitions.some((partition) =>
@@ -475,7 +482,7 @@ export function decodeAddPartitionsToTxnRequest(
   }
   validateProducerIdentity(producerId, producerEpoch);
   const normalizedTopics = topics.map((topic) => ({ name: topic.name, partitions: topic.partitions! }));
-  validateTransactionTopics(normalizedTopics);
+  validateTransactionTopics(normalizedTopics, true);
   return { transactionalId, producerId, producerEpoch, topics: normalizedTopics };
 }
 
@@ -827,7 +834,7 @@ export function decodeTxnOffsetCommitRequest(
       ...(apiVersion < 2 ? {} : { committedLeaderEpoch: partition.committedLeaderEpoch }),
     })),
   }));
-  validateTxnOffsetTopics(normalizedTopics, apiVersion);
+  validateTxnOffsetTopics(normalizedTopics, apiVersion, true);
   return {
     transactionalId,
     groupId,

@@ -48,7 +48,7 @@ function connectedClient(partitions = [partition(0), partition(1), partition(2)]
     const apiVersion = 9;
     const request = decodeProduceRequest(apiVersion, bodyForVersion(apiVersion));
     requests.push({ broker, request, expectResponse });
-    if (!expectResponse) return { apiVersion, response: undefined };
+    if (!expectResponse) {return { apiVersion, response: undefined };}
     return {
       apiVersion,
       response: {

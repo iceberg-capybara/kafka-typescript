@@ -109,7 +109,7 @@ function startKafkaTool(command, args) {
         child.kill('SIGKILL');
         await completion;
       } finally {
-        if (timeout !== undefined) clearTimeout(timeout);
+        if (timeout !== undefined) {clearTimeout(timeout);}
       }
     },
   };

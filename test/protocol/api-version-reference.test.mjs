@@ -13,10 +13,13 @@ function parseVersionRanges(specification) {
   return specification.split(',').map((part) => {
     const match = /^(\d+)(?:-(\d+)|\+)?$/u.exec(part.trim());
     assert.ok(match, 'Kafka schema contains an unsupported version range: ' + specification);
-    return [
-      Number(match[1]),
-      match[2] ? Number(match[2]) : match[0].endsWith('+') ? Number.MAX_SAFE_INTEGER : Number(match[1]),
-    ];
+    let maximum = Number(match[1]);
+    if (match[2]) {
+      maximum = Number(match[2]);
+    } else if (match[0].endsWith('+')) {
+      maximum = Number.MAX_SAFE_INTEGER;
+    }
+    return [Number(match[1]), maximum];
   });
 }
 

@@ -231,20 +231,44 @@ function safeEpochMillis(value: bigint): number {
 }
 
 function validateState(state: KafkaTransactionLogState): void {
-  if (!state.transactionalId || state.producerId < 0n || state.producerId > 0x7fff_ffff_ffff_ffffn ||
-    !Number.isSafeInteger(state.producerEpoch) || state.producerEpoch < 0 || state.producerEpoch > 0x7fff ||
-    !validProducerIdOrUnset(state.previousProducerId ?? -1n) || !validProducerIdOrUnset(state.nextProducerId ?? -1n) ||
-    !Number.isSafeInteger(state.nextProducerEpoch ?? -1) || (state.nextProducerEpoch ?? -1) < -1 ||
-    (state.nextProducerEpoch ?? -1) > 0x7fff || !Number.isSafeInteger(state.clientTransactionVersion ?? 0) ||
-    (state.clientTransactionVersion ?? 0) < 0 || (state.clientTransactionVersion ?? 0) > 2 ||
-    ((state.nextProducerId ?? -1n) === -1n && (state.nextProducerEpoch ?? -1) !== -1) ||
-    !Number.isSafeInteger(state.transactionTimeoutMs) || state.transactionTimeoutMs < 1 ||
-    state.transactionTimeoutMs > 0x7fff_ffff || !Number.isSafeInteger(state.lastUpdateTimeMs) ||
-    state.lastUpdateTimeMs < 0 || (state.transactionStartTimeMs !== null &&
-      (!Number.isSafeInteger(state.transactionStartTimeMs) || state.transactionStartTimeMs < 0)) ||
-    state.partitions.some(({ topic, partition }) => !topic || !Number.isSafeInteger(partition) || partition < 0)) {
+  if (!hasValidTransactionIdentity(state) || !hasValidTransactionTiming(state) ||
+    !hasValidTransactionPartitions(state)) {
     throw new KafkaProtocolError('Kafka transaction state log record contains invalid fields');
   }
+}
+
+function hasValidTransactionIdentity(state: KafkaTransactionLogState): boolean {
+  return state.transactionalId.length > 0 && hasValidProducerIdentity(state) && hasValidNextProducerIdentity(state);
+}
+
+function hasValidProducerIdentity(state: KafkaTransactionLogState): boolean {
+  return state.producerId >= 0n && state.producerId <= 0x7fff_ffff_ffff_ffffn &&
+    Number.isSafeInteger(state.producerEpoch) && state.producerEpoch >= 0 && state.producerEpoch <= 0x7fff;
+}
+
+function hasValidNextProducerIdentity(state: KafkaTransactionLogState): boolean {
+  const nextProducerId = state.nextProducerId ?? -1n;
+  const nextProducerEpoch = state.nextProducerEpoch ?? -1;
+  const version = state.clientTransactionVersion ?? 0;
+  return validProducerIdOrUnset(state.previousProducerId ?? -1n) &&
+    validProducerIdOrUnset(nextProducerId) && Number.isSafeInteger(nextProducerEpoch) &&
+    nextProducerEpoch >= -1 && nextProducerEpoch <= 0x7fff &&
+    Number.isSafeInteger(version) && version >= 0 && version <= 2 &&
+    (nextProducerId !== -1n || nextProducerEpoch === -1);
+}
+
+function hasValidTransactionTiming(state: KafkaTransactionLogState): boolean {
+  const validTimeout = Number.isSafeInteger(state.transactionTimeoutMs) &&
+    state.transactionTimeoutMs >= 1 && state.transactionTimeoutMs <= 0x7fff_ffff;
+  const validUpdateTime = Number.isSafeInteger(state.lastUpdateTimeMs) && state.lastUpdateTimeMs >= 0;
+  const validStartTime = state.transactionStartTimeMs === null ||
+    (Number.isSafeInteger(state.transactionStartTimeMs) && state.transactionStartTimeMs >= 0);
+  return validTimeout && validUpdateTime && validStartTime;
+}
+
+function hasValidTransactionPartitions(state: KafkaTransactionLogState): boolean {
+  return state.partitions.every(({ topic, partition }) =>
+    topic.length > 0 && Number.isSafeInteger(partition) && partition >= 0);
 }
 
 function validProducerIdOrUnset(producerId: bigint): boolean {

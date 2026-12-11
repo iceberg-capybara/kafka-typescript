@@ -5,12 +5,10 @@ import { debuglog } from 'node:util';
 import { KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import type { KafkaClientRequestObserver } from '../observability.js';
 import { KafkaDecoder } from '../protocol/codec.js';
-import { KafkaFrameDecoder } from '../protocol/frame.js';
-import {
+import { KafkaFrameDecoder,
   decodeResponseBody,
   encodeRequestFrame,
-  type ResponseHeaderVersion,
-} from '../protocol/frame.js';
+  type ResponseHeaderVersion } from '../protocol/frame.js';
 
 export interface KafkaConnectionOptions {
   readonly host: string;

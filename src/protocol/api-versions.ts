@@ -93,6 +93,92 @@ export function encodeApiVersionsRequestBodyV3(): Uint8Array {
     .toUint8Array();
 }
 
+function readApiVersion(input: KafkaDecoder, flexible: boolean): KafkaApiVersion {
+  const version = {
+    apiKey: input.readInt16(),
+    minVersion: input.readInt16(),
+    maxVersion: input.readInt16(),
+  };
+  if (flexible) {
+    input.readTaggedFields();
+  }
+  return version;
+}
+
+function readSupportedFeatures(bytes: Uint8Array): KafkaSupportedFeature[] {
+  const decoder = new KafkaDecoder(bytes);
+  const features = decoder.readCompactArray((input) => {
+    const feature = {
+      name: input.readCompactString(),
+      minVersion: input.readInt16(),
+      maxVersion: input.readInt16(),
+    };
+    input.readTaggedFields();
+    return feature;
+  });
+  decoder.expectEnd('ApiVersions supported features');
+  if (features === null) {
+    throw new KafkaProtocolError('ApiVersions response has a null supported feature list');
+  }
+  return features;
+}
+
+function readFinalizedFeatures(bytes: Uint8Array): KafkaFinalizedFeature[] {
+  const decoder = new KafkaDecoder(bytes);
+  const features = decoder.readCompactArray((input) => {
+    const feature = {
+      name: input.readCompactString(),
+      maxVersionLevel: input.readInt16(),
+      minVersionLevel: input.readInt16(),
+    };
+    input.readTaggedFields();
+    return feature;
+  });
+  decoder.expectEnd('ApiVersions finalized features');
+  if (features === null) {
+    throw new KafkaProtocolError('ApiVersions response has a null finalized feature list');
+  }
+  return features;
+}
+
+function readFinalizedFeaturesEpoch(bytes: Uint8Array): bigint {
+  const decoder = new KafkaDecoder(bytes);
+  const epoch = decoder.readInt64();
+  decoder.expectEnd('ApiVersions finalized features epoch');
+  return epoch;
+}
+
+function readMigrationReadiness(bytes: Uint8Array): boolean {
+  const decoder = new KafkaDecoder(bytes);
+  const ready = decoder.readBoolean();
+  decoder.expectEnd('ApiVersions ZooKeeper migration readiness');
+  return ready;
+}
+
+function validateApiVersionRanges(versions: readonly KafkaApiVersion[]): void {
+  for (const version of versions) {
+    if (version.apiKey < 0 || version.minVersion < 0 || version.maxVersion < version.minVersion) {
+      throw new KafkaProtocolError('ApiVersions response contains an invalid API version range');
+    }
+  }
+}
+
+function validateSupportedFeatureRanges(features: readonly KafkaSupportedFeature[]): void {
+  for (const feature of features) {
+    if (!feature.name || feature.minVersion < 0 || feature.maxVersion < feature.minVersion) {
+      throw new KafkaProtocolError('ApiVersions response contains an invalid supported feature range');
+    }
+  }
+}
+
+function validateFinalizedFeatureRanges(features: readonly KafkaFinalizedFeature[]): void {
+  for (const feature of features) {
+    if (!feature.name || feature.minVersionLevel < 0 || feature.maxVersionLevel < feature.minVersionLevel) {
+      throw new KafkaProtocolError('ApiVersions response contains an invalid finalized feature range');
+    }
+  }
+}
+
 export function decodeApiVersionsResponseBody(
   apiVersion: number,
   body: Uint8Array,
@@ -102,107 +188,49 @@ export function decodeApiVersionsResponseBody(
   }
   const decoder = new KafkaDecoder(body);
   const errorCode = decoder.readInt16();
-  const readVersion = (input: KafkaDecoder): KafkaApiVersion => {
-    const version = {
-      apiKey: input.readInt16(),
-      minVersion: input.readInt16(),
-      maxVersion: input.readInt16(),
-    };
-    if (apiVersion >= 3) {
-      input.readTaggedFields();
-    }
-    return version;
-  };
+  const flexible = apiVersion >= 3;
   const versions = apiVersion >= 3
-    ? decoder.readCompactArray(readVersion)
-    : decoder.readArray(readVersion);
+    ? decoder.readCompactArray((input) => readApiVersion(input, flexible))
+    : decoder.readArray((input) => readApiVersion(input, flexible));
   if (versions === null) {
     throw new KafkaProtocolError('ApiVersions response has a null API version list');
   }
   if (apiVersion >= 1) {
     decoder.readInt32();
   }
-  const supportedFeatures: KafkaSupportedFeature[] = [];
   let finalizedFeaturesEpoch = -1n;
-  const finalizedFeatures: KafkaFinalizedFeature[] = [];
+  let supportedFeatures: KafkaSupportedFeature[] = [];
+  let finalizedFeatures: KafkaFinalizedFeature[] = [];
   let zkMigrationReady = false;
-  if (apiVersion >= 3) {
+  if (flexible) {
     const taggedFields = decoder.readTaggedFields();
     const featureBytes = taggedFields.get(0);
     if (featureBytes) {
-      const featureDecoder = new KafkaDecoder(featureBytes);
-      const features = featureDecoder.readCompactArray((input) => {
-        const feature = {
-          name: input.readCompactString(),
-          minVersion: input.readInt16(),
-          maxVersion: input.readInt16(),
-        };
-        input.readTaggedFields();
-        return feature;
-      });
-      featureDecoder.expectEnd('ApiVersions supported features');
-      if (features === null) {
-        throw new KafkaProtocolError('ApiVersions response has a null supported feature list');
-      }
-      for (const feature of features) {
-        supportedFeatures.push(feature);
-      }
+      supportedFeatures = readSupportedFeatures(featureBytes);
     }
     const finalizedFeaturesEpochBytes = taggedFields.get(1);
     if (finalizedFeaturesEpochBytes) {
-      const epochDecoder = new KafkaDecoder(finalizedFeaturesEpochBytes);
-      finalizedFeaturesEpoch = epochDecoder.readInt64();
-      epochDecoder.expectEnd('ApiVersions finalized features epoch');
+      finalizedFeaturesEpoch = readFinalizedFeaturesEpoch(finalizedFeaturesEpochBytes);
     }
     const finalizedFeatureBytes = taggedFields.get(2);
     if (finalizedFeatureBytes) {
-      const featureDecoder = new KafkaDecoder(finalizedFeatureBytes);
-      const features = featureDecoder.readCompactArray((input) => {
-        const feature = {
-          name: input.readCompactString(),
-          maxVersionLevel: input.readInt16(),
-          minVersionLevel: input.readInt16(),
-        };
-        input.readTaggedFields();
-        return feature;
-      });
-      featureDecoder.expectEnd('ApiVersions finalized features');
-      if (features === null) {
-        throw new KafkaProtocolError('ApiVersions response has a null finalized feature list');
-      }
-      for (const feature of features) {
-        finalizedFeatures.push(feature);
-      }
+      finalizedFeatures = readFinalizedFeatures(finalizedFeatureBytes);
     }
     const migrationReadyBytes = taggedFields.get(3);
     if (migrationReadyBytes) {
-      const migrationDecoder = new KafkaDecoder(migrationReadyBytes);
-      zkMigrationReady = migrationDecoder.readBoolean();
-      migrationDecoder.expectEnd('ApiVersions ZooKeeper migration readiness');
+      zkMigrationReady = readMigrationReadiness(migrationReadyBytes);
     }
   }
   decoder.expectEnd(`ApiVersions v${apiVersion} response`);
   if (errorCode !== 0) {
     throw new KafkaProtocolError(`Kafka ApiVersions request failed with error code ${errorCode}`);
   }
-  for (const version of versions) {
-    if (version.apiKey < 0 || version.minVersion < 0 || version.maxVersion < version.minVersion) {
-      throw new KafkaProtocolError('ApiVersions response contains an invalid API version range');
-    }
-  }
-  for (const feature of supportedFeatures) {
-    if (!feature.name || feature.minVersion < 0 || feature.maxVersion < feature.minVersion) {
-      throw new KafkaProtocolError('ApiVersions response contains an invalid supported feature range');
-    }
-  }
+  validateApiVersionRanges(versions);
+  validateSupportedFeatureRanges(supportedFeatures);
   if (finalizedFeaturesEpoch < -1n) {
     throw new KafkaProtocolError('ApiVersions response contains an invalid finalized features epoch');
   }
-  for (const feature of finalizedFeatures) {
-    if (!feature.name || feature.minVersionLevel < 0 || feature.maxVersionLevel < feature.minVersionLevel) {
-      throw new KafkaProtocolError('ApiVersions response contains an invalid finalized feature range');
-    }
-  }
+  validateFinalizedFeatureRanges(finalizedFeatures);
   return { errorCode, versions, supportedFeatures, finalizedFeaturesEpoch, finalizedFeatures, zkMigrationReady };
 }
 

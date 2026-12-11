@@ -51,18 +51,7 @@ export function generateKafkaUuid(): string {
 export async function formatKafkaStorage(options: FormatKafkaStorageOptions): Promise<KafkaStorageIdentity> {
   validateStorageOptions(options);
   const requestedDirectories = [options.logDirectory, ...(options.logDirectories ?? [])];
-  if (requestedDirectories.some((directory) => typeof directory !== 'string' || directory.length === 0)) {
-    throw new KafkaProtocolError('Kafka log directories must not be empty');
-  }
-  const canonicalDirectories = new Set<string>();
-  for (const directory of requestedDirectories) {
-    await mkdir(directory, { recursive: true });
-    const canonicalPath = await realpath(directory);
-    if (canonicalDirectories.has(canonicalPath)) {
-      throw new KafkaProtocolError(`Kafka log directory ${directory} is already listed`);
-    }
-    canonicalDirectories.add(canonicalPath);
-  }
+  await validateAndCreateStorageDirectories(requestedDirectories);
   const directories = requestedDirectories;
   const defaultEndpoint = options.controllerEndpoint ?? {
     name: 'CONTROLLER',
@@ -91,13 +80,7 @@ export async function formatKafkaStorage(options: FormatKafkaStorageOptions): Pr
     localEndpoint.port < 1 || localEndpoint.port > 0xffff) {
     throw new KafkaProtocolError('Kafka local controller must have a valid controller endpoint');
   }
-  for (const directory of directories) {
-    const entries = await readdir(directory);
-    if (entries.length > 0) {
-      const reason = entries.includes(metaPropertiesFile) ? 'is already formatted' : 'must be empty before formatting';
-      throw new KafkaProtocolError(`Kafka storage directory ${directory} ${reason}`);
-    }
-  }
+  await ensureStorageDirectoriesAreEmpty(directories);
 
   const identity: KafkaStorageIdentity = {
     clusterId: options.clusterId,
@@ -110,38 +93,89 @@ export async function formatKafkaStorage(options: FormatKafkaStorageOptions): Pr
   let snapshotPath: string | undefined;
   try {
     snapshotPath = await writeBootstrapSnapshot(options, identity);
-    for (const [index, directory] of directories.entries()) {
-      let directoryIdentity = identity;
-      if (index > 0) {
-        let directoryId = generateKafkaUuid();
-        while (usedDirectoryIds.has(directoryId)) {
-          directoryId = generateKafkaUuid();
-        }
-        usedDirectoryIds.add(directoryId);
-        directoryIdentity = { ...identity, directoryId };
-      }
-      const metadataPath = join(directory, metaPropertiesFile);
-      const file = await open(metadataPath, 'wx');
-      try {
-        await file.writeFile(serializeMetaProperties(directoryIdentity), 'utf8');
-        await file.sync();
-      } catch (cause) {
-        await file.close().catch(() => undefined);
-        await unlink(metadataPath).catch(() => undefined);
-        throw cause;
-      }
-      await file.close();
-      await syncDirectory(directory);
-    }
+    await writeDirectoryIdentities(directories, identity, usedDirectoryIds);
   } catch (cause) {
-    await Promise.all(directories.map((directory) => unlink(join(directory, metaPropertiesFile)).catch(() => undefined)));
-    if (snapshotPath) {
-      await unlink(snapshotPath).catch(() => undefined);
-      await rmdir(join(options.logDirectory, '__cluster_metadata-0')).catch(() => undefined);
-    }
+    await rollbackStorageFormat(directories, options.logDirectory, snapshotPath);
     throw cause;
   }
   return identity;
+}
+
+async function validateAndCreateStorageDirectories(directories: readonly string[]): Promise<void> {
+  if (directories.some((directory) => typeof directory !== 'string' || directory.length === 0)) {
+    throw new KafkaProtocolError('Kafka log directories must not be empty');
+  }
+  const canonicalDirectories = new Set<string>();
+  for (const directory of directories) {
+    await mkdir(directory, { recursive: true });
+    const canonicalPath = await realpath(directory);
+    if (canonicalDirectories.has(canonicalPath)) {
+      throw new KafkaProtocolError(`Kafka log directory ${directory} is already listed`);
+    }
+    canonicalDirectories.add(canonicalPath);
+  }
+}
+
+async function ensureStorageDirectoriesAreEmpty(directories: readonly string[]): Promise<void> {
+  for (const directory of directories) {
+    const entries = await readdir(directory);
+    if (entries.length === 0) {
+      continue;
+    }
+    const reason = entries.includes(metaPropertiesFile) ? 'is already formatted' : 'must be empty before formatting';
+    throw new KafkaProtocolError(`Kafka storage directory ${directory} ${reason}`);
+  }
+}
+
+async function writeDirectoryIdentities(
+  directories: readonly string[],
+  identity: KafkaStorageIdentity,
+  usedDirectoryIds: Set<string>,
+): Promise<void> {
+  for (const [index, directory] of directories.entries()) {
+    const directoryIdentity = index === 0 ? identity : nextDirectoryIdentity(identity, usedDirectoryIds);
+    await writeDirectoryIdentity(directory, directoryIdentity);
+  }
+}
+
+function nextDirectoryIdentity(
+  identity: KafkaStorageIdentity,
+  usedDirectoryIds: Set<string>,
+): KafkaStorageIdentity {
+  let directoryId = generateKafkaUuid();
+  while (usedDirectoryIds.has(directoryId)) {
+    directoryId = generateKafkaUuid();
+  }
+  usedDirectoryIds.add(directoryId);
+  return { ...identity, directoryId };
+}
+
+async function writeDirectoryIdentity(directory: string, identity: KafkaStorageIdentity): Promise<void> {
+  const metadataPath = join(directory, metaPropertiesFile);
+  const file = await open(metadataPath, 'wx');
+  try {
+    await file.writeFile(serializeMetaProperties(identity), 'utf8');
+    await file.sync();
+  } catch (cause) {
+    await file.close().catch(() => undefined);
+    await unlink(metadataPath).catch(() => undefined);
+    throw cause;
+  }
+  await file.close();
+  await syncDirectory(directory);
+}
+
+async function rollbackStorageFormat(
+  directories: readonly string[],
+  logDirectory: string,
+  snapshotPath: string | undefined,
+): Promise<void> {
+  await Promise.all(directories.map((directory) => unlink(join(directory, metaPropertiesFile)).catch(() => undefined)));
+  if (snapshotPath === undefined) {
+    return;
+  }
+  await unlink(snapshotPath).catch(() => undefined);
+  await rmdir(join(logDirectory, '__cluster_metadata-0')).catch(() => undefined);
 }
 
 async function writeBootstrapSnapshot(
@@ -283,6 +317,18 @@ function serializeMetaProperties(identity: KafkaStorageIdentity): string {
 }
 
 function parseMetaProperties(contents: string, path: string): ParsedKafkaMetaProperties {
+  const properties = parseMetaPropertyMap(contents, path);
+  const { clusterId, nodeId, directoryId } = parseMetaPropertyIdentity(properties, path);
+  const controllerEndpoint = parseMetaPropertyControllerEndpoint(properties, path);
+  return {
+    clusterId,
+    nodeId,
+    directoryId,
+    ...(controllerEndpoint === undefined ? {} : { controllerEndpoint }),
+  };
+}
+
+function parseMetaPropertyMap(contents: string, path: string): Map<string, string> {
   const properties = new Map<string, string>();
   for (const sourceLine of contents.split(/\r?\n/u)) {
     const line = sourceLine.trim();
@@ -300,7 +346,13 @@ function parseMetaProperties(contents: string, path: string): ParsedKafkaMetaPro
     }
     properties.set(key, value);
   }
+  return properties;
+}
 
+function parseMetaPropertyIdentity(
+  properties: ReadonlyMap<string, string>,
+  path: string,
+): Pick<ParsedKafkaMetaProperties, 'clusterId' | 'nodeId' | 'directoryId'> {
   const version = properties.get('version');
   const clusterId = properties.get('cluster.id');
   const nodeIdText = properties.get('node.id');
@@ -311,6 +363,14 @@ function parseMetaProperties(contents: string, path: string): ParsedKafkaMetaPro
   if (!clusterId || !isKafkaUuid(clusterId)) {
     throw new KafkaProtocolError(`Kafka storage metadata at ${path} has an invalid cluster ID`);
   }
+  if (!directoryId || !isKafkaUuid(directoryId)) {
+    throw new KafkaProtocolError(`Kafka storage metadata at ${path} has an invalid directory ID`);
+  }
+  const nodeId = parseMetaPropertyNodeId(nodeIdText, path);
+  return { clusterId, nodeId, directoryId };
+}
+
+function parseMetaPropertyNodeId(nodeIdText: string | undefined, path: string): number {
   if (!nodeIdText || !/^(0|[1-9]\d*)$/u.test(nodeIdText)) {
     throw new KafkaProtocolError(`Kafka storage metadata at ${path} has an invalid node ID`);
   }
@@ -318,9 +378,13 @@ function parseMetaProperties(contents: string, path: string): ParsedKafkaMetaPro
   if (!Number.isSafeInteger(nodeId) || nodeId > 0x7fff_ffff) {
     throw new KafkaProtocolError(`Kafka storage metadata at ${path} has an invalid node ID`);
   }
-  if (!directoryId || !isKafkaUuid(directoryId)) {
-    throw new KafkaProtocolError(`Kafka storage metadata at ${path} has an invalid directory ID`);
-  }
+  return nodeId;
+}
+
+function parseMetaPropertyControllerEndpoint(
+  properties: ReadonlyMap<string, string>,
+  path: string,
+): KafkaControllerEndpoint | undefined {
   const endpointName = properties.get('controller.endpoint.name');
   const endpointHost = properties.get('controller.endpoint.host');
   const endpointPortText = properties.get('controller.endpoint.port');
@@ -338,12 +402,7 @@ function parseMetaProperties(contents: string, path: string): ParsedKafkaMetaPro
     }
     controllerEndpoint = { name: endpointName, host: endpointHost, port };
   }
-  return {
-    clusterId,
-    nodeId,
-    directoryId,
-    ...(controllerEndpoint === undefined ? {} : { controllerEndpoint }),
-  };
+  return controllerEndpoint;
 }
 
 function isKafkaUuid(value: string): boolean {

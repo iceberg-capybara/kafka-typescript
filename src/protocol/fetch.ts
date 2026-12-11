@@ -249,79 +249,116 @@ export function decodeFetchRequest(apiVersion: number, body: Uint8Array): KafkaF
   assertFetchVersion(apiVersion, 'request');
   const flexible = apiVersion >= flexibleFetchVersion;
   const decoder = new KafkaDecoder(body);
-  let replicaId = -1;
-  let replicaEpoch = -1n;
-  if (apiVersion <= 14) {
-    replicaId = decoder.readInt32();
-  }
-  const maxWaitMs = decoder.readInt32();
-  const minBytes = decoder.readInt32();
-  const maxBytes = decoder.readInt32();
-  const isolationLevel = decoder.readInt8();
-  const sessionId = apiVersion >= 7 ? decoder.readInt32() : 0;
-  const sessionEpoch = apiVersion >= 7 ? decoder.readInt32() : -1;
-  const readTopic = (input: KafkaDecoder): KafkaFetchRequestTopic => {
-    const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytesView(16)) : undefined;
-    const name = topicId === undefined ? readString(input, flexible) : null;
-    const partitions = readArray(input, (partition) => {
-      const partitionIndex = partition.readInt32();
-      const currentLeaderEpoch = apiVersion >= 9 ? partition.readInt32() : -1;
-      const fetchOffset = partition.readInt64();
-      const lastFetchedEpoch = apiVersion >= flexibleFetchVersion ? partition.readInt32() : -1;
-      const logStartOffset = apiVersion >= 5 ? partition.readInt64() : -1n;
-      const partitionMaxBytes = partition.readInt32();
-      let replicaDirectoryId: string | undefined;
-      let partitionHighWatermark: bigint | undefined;
-      if (flexible) {
-        const tags = partition.readTaggedFields();
-        if (tags.has(0)) {
-          if (apiVersion < 17) {
-            throw new KafkaProtocolError(`Fetch v${apiVersion} request includes a future partition tag`);
-          }
-          replicaDirectoryId = uuidString(tags.get(0) ?? new Uint8Array(0));
-        }
-        if (tags.has(1)) {
-          if (apiVersion < 18) {
-            throw new KafkaProtocolError(`Fetch v${apiVersion} request includes a future high-watermark tag`);
-          }
-          const tagDecoder = new KafkaDecoder(tags.get(1) ?? new Uint8Array(0));
-          partitionHighWatermark = tagDecoder.readInt64();
-          tagDecoder.expectEnd('Fetch high-watermark tag');
-        }
-      }
-      return {
-        partitionIndex,
-        currentLeaderEpoch,
-        fetchOffset,
-        lastFetchedEpoch,
-        logStartOffset,
-        maxBytes: partitionMaxBytes,
-        ...(replicaDirectoryId === undefined ? {} : { replicaDirectoryId }),
-        ...(partitionHighWatermark === undefined ? {} : { highWatermark: partitionHighWatermark }),
-      };
-    }, flexible);
-    if (flexible) {
-      input.readTaggedFields();
-    }
-    return {
-      name,
-      ...(topicId === undefined ? {} : { topicId }),
-      partitions,
-    };
-  };
-  const topics = readArray(decoder, readTopic, flexible);
-  const forgottenTopics = apiVersion >= 7
-    ? readArray(decoder, (input) => {
-      const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytesView(16)) : undefined;
-      const name = topicId === undefined ? readString(input, flexible) : null;
-      const partitions = readArray(input, (partition) => partition.readInt32(), flexible);
-      if (flexible) {
-        input.readTaggedFields();
-      }
-      return { name, ...(topicId === undefined ? {} : { topicId }), partitions };
-    }, flexible)
-    : [];
+  const header = readFetchRequestHeader(decoder, apiVersion);
+  const topics = readArray(decoder, (input) => decodeFetchRequestTopic(input, apiVersion, flexible), flexible);
+  const forgottenTopics = apiVersion >= 7 ? readArray(
+    decoder,
+    (input) => decodeForgottenFetchTopic(input, apiVersion, flexible),
+    flexible,
+  ) : [];
   const rackId = apiVersion >= 11 ? readString(decoder, flexible) : '';
+  const trailer = readFetchRequestTrailer(decoder, apiVersion, flexible, header.replicaId, header.replicaEpoch);
+  decoder.expectEnd(`Fetch v${apiVersion} request`);
+  const request: KafkaFetchRequest = {
+    ...header,
+    topics,
+    forgottenTopics,
+    rackId,
+    ...trailer,
+  };
+  validateFetchRequest(apiVersion, request);
+  return request;
+}
+
+function readFetchRequestHeader(decoder: KafkaDecoder, apiVersion: number): Omit<
+  KafkaFetchRequest,
+  'topics' | 'forgottenTopics' | 'rackId' | 'clusterId'
+> {
+  const replicaId = apiVersion <= 14 ? decoder.readInt32() : -1;
+  return {
+    replicaId,
+    replicaEpoch: -1n,
+    maxWaitMs: decoder.readInt32(),
+    minBytes: decoder.readInt32(),
+    maxBytes: decoder.readInt32(),
+    isolationLevel: decoder.readInt8() as 0 | 1,
+    sessionId: apiVersion >= 7 ? decoder.readInt32() : 0,
+    sessionEpoch: apiVersion >= 7 ? decoder.readInt32() : -1,
+  };
+}
+
+function decodeFetchRequestTopic(input: KafkaDecoder, apiVersion: number, flexible: boolean): KafkaFetchRequestTopic {
+  const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytesView(16)) : undefined;
+  const name = topicId === undefined ? readString(input, flexible) : null;
+  const partitions = readArray(input, (partition) =>
+    decodeFetchRequestPartition(partition, apiVersion, flexible), flexible);
+  if (flexible) {
+    input.readTaggedFields();
+  }
+  return { name, ...(topicId === undefined ? {} : { topicId }), partitions };
+}
+
+function decodeFetchRequestPartition(input: KafkaDecoder, apiVersion: number, flexible: boolean): KafkaFetchRequestPartition {
+  const partitionIndex = input.readInt32();
+  const currentLeaderEpoch = apiVersion >= 9 ? input.readInt32() : -1;
+  const fetchOffset = input.readInt64();
+  const lastFetchedEpoch = apiVersion >= flexibleFetchVersion ? input.readInt32() : -1;
+  const logStartOffset = apiVersion >= 5 ? input.readInt64() : -1n;
+  const maxBytes = input.readInt32();
+  const tagged = flexible ? readFetchPartitionTags(input, apiVersion) : {};
+  return { partitionIndex, currentLeaderEpoch, fetchOffset, lastFetchedEpoch, logStartOffset, maxBytes, ...tagged };
+}
+
+function readFetchPartitionTags(
+  input: KafkaDecoder,
+  apiVersion: number,
+): Pick<KafkaFetchRequestPartition, 'replicaDirectoryId' | 'highWatermark'> {
+  const tags = input.readTaggedFields();
+  let replicaDirectoryId: string | undefined;
+  let highWatermark: bigint | undefined;
+  if (tags.has(0)) {
+    if (apiVersion < 17) {
+      throw new KafkaProtocolError(`Fetch v${apiVersion} request includes a future partition tag`);
+    }
+    replicaDirectoryId = uuidString(tags.get(0) ?? new Uint8Array(0));
+  }
+  if (tags.has(1)) {
+    if (apiVersion < 18) {
+      throw new KafkaProtocolError(`Fetch v${apiVersion} request includes a future high-watermark tag`);
+    }
+    const tagDecoder = new KafkaDecoder(tags.get(1) ?? new Uint8Array(0));
+    highWatermark = tagDecoder.readInt64();
+    tagDecoder.expectEnd('Fetch high-watermark tag');
+  }
+  return {
+    ...(replicaDirectoryId === undefined ? {} : { replicaDirectoryId }),
+    ...(highWatermark === undefined ? {} : { highWatermark }),
+  };
+}
+
+function decodeForgottenFetchTopic(
+  input: KafkaDecoder,
+  apiVersion: number,
+  flexible: boolean,
+): KafkaForgottenFetchTopic {
+  const topicId = apiVersion >= topicIdsFetchVersion ? uuidString(input.readRawBytesView(16)) : undefined;
+  const name = topicId === undefined ? readString(input, flexible) : null;
+  const partitions = readArray(input, (partition) => partition.readInt32(), flexible);
+  if (flexible) {
+    input.readTaggedFields();
+  }
+  return { name, ...(topicId === undefined ? {} : { topicId }), partitions };
+}
+
+function readFetchRequestTrailer(
+  decoder: KafkaDecoder,
+  apiVersion: number,
+  flexible: boolean,
+  initialReplicaId: number,
+  initialReplicaEpoch: bigint,
+): Pick<KafkaFetchRequest, 'replicaId' | 'replicaEpoch' | 'clusterId'> {
+  let replicaId = initialReplicaId;
+  let replicaEpoch = initialReplicaEpoch;
   let clusterId: string | null = null;
   if (flexible) {
     const tags = decoder.readTaggedFields();
@@ -341,41 +378,36 @@ export function decodeFetchRequest(apiVersion: number, body: Uint8Array): KafkaF
       tagDecoder.expectEnd('Fetch replica-state tag');
     }
   }
-  decoder.expectEnd(`Fetch v${apiVersion} request`);
-  if (replicaId < -1 || replicaEpoch < -1n || maxWaitMs < 0 || minBytes < 0 || maxBytes < 0 ||
-    (isolationLevel !== 0 && isolationLevel !== 1) || sessionId < 0 || sessionEpoch < -1) {
+  return { replicaId, replicaEpoch, clusterId };
+}
+
+function validateFetchRequest(apiVersion: number, request: KafkaFetchRequest): void {
+  if (request.replicaId < -1 || request.replicaEpoch < -1n || request.maxWaitMs < 0 || request.minBytes < 0 ||
+    request.maxBytes < 0 || (request.isolationLevel !== 0 && request.isolationLevel !== 1) ||
+    request.sessionId < 0 || request.sessionEpoch < -1) {
     throw new KafkaProtocolError(`Fetch v${apiVersion} request contains invalid top-level fields`);
   }
-  for (const topic of topics) {
-    if (apiVersion < topicIdsFetchVersion && !topic.name ||
-      (apiVersion >= topicIdsFetchVersion && (!topic.topicId || topic.topicId === zeroUuid)) ||
-      topic.partitions.some((partition) => partition.partitionIndex < 0 || partition.fetchOffset < 0n ||
-        partition.currentLeaderEpoch < -1 || partition.lastFetchedEpoch < -1 || partition.logStartOffset < -1n ||
-        partition.maxBytes < 0)) {
+  for (const topic of request.topics) {
+    if (!isValidFetchTopic(apiVersion, topic) || topic.partitions.some((partition) =>
+      partition.partitionIndex < 0 || partition.fetchOffset < 0n || partition.currentLeaderEpoch < -1 ||
+      partition.lastFetchedEpoch < -1 || partition.logStartOffset < -1n || partition.maxBytes < 0)) {
       throw new KafkaProtocolError(`Fetch v${apiVersion} request contains invalid topic or partition data`);
     }
   }
-  for (const topic of forgottenTopics) {
-    if (apiVersion < topicIdsFetchVersion && !topic.name ||
-      (apiVersion >= topicIdsFetchVersion && (!topic.topicId || topic.topicId === zeroUuid)) ||
-      topic.partitions.some((partition) => partition < 0)) {
+  for (const topic of request.forgottenTopics) {
+    if (!isValidFetchTopic(apiVersion, topic) || topic.partitions.some((partition) => partition < 0)) {
       throw new KafkaProtocolError(`Fetch v${apiVersion} request contains invalid forgotten-topic data`);
     }
   }
-  return {
-    replicaId,
-    replicaEpoch,
-    maxWaitMs,
-    minBytes,
-    maxBytes,
-    isolationLevel: isolationLevel as 0 | 1,
-    sessionId,
-    sessionEpoch,
-    topics,
-    forgottenTopics,
-    rackId,
-    clusterId,
-  };
+}
+
+function isValidFetchTopic(
+  apiVersion: number,
+  topic: KafkaFetchRequestTopic | KafkaForgottenFetchTopic,
+): boolean {
+  return apiVersion < topicIdsFetchVersion
+    ? Boolean(topic.name)
+    : Boolean(topic.topicId && topic.topicId !== zeroUuid);
 }
 
 export function encodeFetchResponse(

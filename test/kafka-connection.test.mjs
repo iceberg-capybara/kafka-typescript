@@ -222,7 +222,7 @@ test('connection matches out-of-order classic and flexible responses', async (t)
         .writeInt16(222)
         .toUint8Array());
     }
-    if (responses.length === 2) socket.write(Buffer.concat([responses[1], responses[0]]));
+    if (responses.length === 2) {socket.write(Buffer.concat([responses[1], responses[0]]));}
   }));
   const port = await listen(server);
   const connection = makeConnection(port);

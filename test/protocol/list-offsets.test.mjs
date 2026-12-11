@@ -96,11 +96,11 @@ test('ListOffsets decoders reject invalid request fields and malformed response 
 
   const responseBytes = (topics, version = 2) => {
     const encoder = new KafkaEncoder();
-    if (version >= 2) encoder.writeInt32(0);
+    if (version >= 2) {encoder.writeInt32(0);}
     encoder.writeArray(topics, (topic, output) => {
       output.writeString(topic.name).writeArray(topic.partitions, (partition, nested) => {
         nested.writeInt32(partition.index).writeInt16(0).writeInt64(0n).writeInt64(1n);
-        if (version >= 4) nested.writeInt32(partition.leaderEpoch);
+        if (version >= 4) {nested.writeInt32(partition.leaderEpoch);}
       });
     });
     return encoder.toUint8Array();

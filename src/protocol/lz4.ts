@@ -17,6 +17,21 @@ interface Lz4Block {
   readonly uncompressed: boolean;
 }
 
+interface Lz4FrameDescriptor {
+  readonly inputOffset: number;
+  readonly blockMaximumSize: number;
+  readonly contentSize: bigint | null;
+  readonly independent: boolean;
+  readonly hasBlockChecksum: boolean;
+  readonly hasContentChecksum: boolean;
+}
+
+interface Lz4FrameBlocks {
+  readonly blocks: readonly Lz4Block[];
+  readonly inputOffset: number;
+  readonly totalOutputLength: number;
+}
+
 function readUInt32LE(bytes: Uint8Array, offset: number): number {
   return (
     bytes[offset]! +
@@ -237,6 +252,17 @@ function decodeLz4Block(
 }
 
 export function decodeKafkaLz4(bytes: Uint8Array, maximumOutputBytes: number): Uint8Array {
+  const descriptor = readLz4FrameDescriptor(bytes, maximumOutputBytes);
+  const frameBlocks = readLz4FrameBlocks(bytes, descriptor, maximumOutputBytes);
+  if (descriptor.contentSize !== null && descriptor.contentSize !== BigInt(frameBlocks.totalOutputLength)) {
+    throw new KafkaProtocolError('Kafka LZ4 record batch has an invalid content size');
+  }
+  const output = decodeLz4FrameBlocks(bytes, frameBlocks, descriptor.independent);
+  validateLz4FrameTrailer(bytes, frameBlocks.inputOffset, output, descriptor.hasContentChecksum);
+  return output;
+}
+
+function readLz4FrameDescriptor(bytes: Uint8Array, maximumOutputBytes: number): Lz4FrameDescriptor {
   if (bytes.length < 7 || readUInt32LE(bytes, 0) !== lz4FrameMagic) {
     throw new KafkaProtocolError('Kafka LZ4 record batch has an invalid frame header');
   }
@@ -280,10 +306,24 @@ export function decodeKafkaLz4(bytes: Uint8Array, maximumOutputBytes: number): U
   if ((xxhash32(bytes, descriptorStart, inputOffset - 1) >>> 8 & 0xff) !== descriptorChecksum) {
     throw new KafkaProtocolError('Kafka LZ4 record batch failed its descriptor checksum');
   }
+  return {
+    inputOffset,
+    blockMaximumSize,
+    contentSize,
+    independent: (flags & 0x20) !== 0,
+    hasBlockChecksum,
+    hasContentChecksum,
+  };
+}
 
-  const independent = (flags & 0x20) !== 0;
+function readLz4FrameBlocks(
+  bytes: Uint8Array,
+  descriptor: Lz4FrameDescriptor,
+  maximumOutputBytes: number,
+): Lz4FrameBlocks {
   const blocks: Lz4Block[] = [];
   let totalOutputLength = 0;
+  let inputOffset = descriptor.inputOffset;
   let hasEndMark = false;
   while (inputOffset < bytes.length) {
     if (bytes.length - inputOffset < 4) {
@@ -297,7 +337,7 @@ export function decodeKafkaLz4(bytes: Uint8Array, maximumOutputBytes: number): U
     }
     const uncompressed = (encodedBlockLength & 0x80000000) !== 0;
     const blockLength = encodedBlockLength & 0x7fffffff;
-    if ((!uncompressed && blockLength === 0) || blockLength > blockMaximumSize) {
+    if ((!uncompressed && blockLength === 0) || blockLength > descriptor.blockMaximumSize) {
       throw new KafkaProtocolError('Kafka LZ4 record batch has an invalid block length');
     }
     if (blocks.length >= maximumFrameBlocks) {
@@ -309,7 +349,7 @@ export function decodeKafkaLz4(bytes: Uint8Array, maximumOutputBytes: number): U
     const blockStart = inputOffset;
     const blockEnd = blockStart + blockLength;
     inputOffset = blockEnd;
-    if (hasBlockChecksum) {
+    if (descriptor.hasBlockChecksum) {
       if (bytes.length - inputOffset < 4) {
         throw new KafkaProtocolError('Kafka LZ4 record batch has an incomplete block checksum');
       }
@@ -323,9 +363,9 @@ export function decodeKafkaLz4(bytes: Uint8Array, maximumOutputBytes: number): U
       ? blockLength
       : measureLz4Block(
           bytes.subarray(blockStart, blockEnd),
-          blockMaximumSize,
+          descriptor.blockMaximumSize,
           totalOutputLength,
-          independent,
+          descriptor.independent,
         );
     if (outputLength > maximumOutputBytes - totalOutputLength) {
       throw new KafkaProtocolError('Kafka LZ4 record batch exceeds the decompressed size limit');
@@ -336,12 +376,17 @@ export function decodeKafkaLz4(bytes: Uint8Array, maximumOutputBytes: number): U
   if (!hasEndMark) {
     throw new KafkaProtocolError('Kafka LZ4 record batch is missing its frame end mark');
   }
-  if (contentSize !== null && contentSize !== BigInt(totalOutputLength)) {
-    throw new KafkaProtocolError('Kafka LZ4 record batch has an invalid content size');
-  }
-  const output = new Uint8Array(totalOutputLength);
+  return { blocks, inputOffset, totalOutputLength };
+}
+
+function decodeLz4FrameBlocks(
+  bytes: Uint8Array,
+  frame: Lz4FrameBlocks,
+  independent: boolean,
+): Uint8Array {
+  const output = new Uint8Array(frame.totalOutputLength);
   let outputOffset = 0;
-  for (const block of blocks) {
+  for (const block of frame.blocks) {
     const blockBytes = bytes.subarray(block.inputStart, block.inputEnd);
     if (block.uncompressed) {
       output.set(blockBytes, outputOffset);
@@ -350,6 +395,15 @@ export function decodeKafkaLz4(bytes: Uint8Array, maximumOutputBytes: number): U
     }
     outputOffset += block.outputLength;
   }
+  return output;
+}
+
+function validateLz4FrameTrailer(
+  bytes: Uint8Array,
+  inputOffset: number,
+  output: Uint8Array,
+  hasContentChecksum: boolean,
+): void {
   if (hasContentChecksum) {
     if (bytes.length - inputOffset < 4) {
       throw new KafkaProtocolError('Kafka LZ4 record batch has an incomplete content checksum');
@@ -363,7 +417,6 @@ export function decodeKafkaLz4(bytes: Uint8Array, maximumOutputBytes: number): U
   if (inputOffset !== bytes.length) {
     throw new KafkaProtocolError('Kafka LZ4 record batch has trailing frame data');
   }
-  return output;
 }
 
 export function encodeKafkaLz4(bytes: Uint8Array): Uint8Array {

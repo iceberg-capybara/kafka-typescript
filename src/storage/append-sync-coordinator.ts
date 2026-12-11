@@ -70,7 +70,7 @@ export class KafkaAppendSyncCoordinator {
     }
     while (this.pending.length > 0 || this.activeFlushes.size > 0) {
       this.flushPending();
-      await Promise.allSettled([...this.activeFlushes]);
+      await Promise.allSettled(this.activeFlushes);
     }
   }
 

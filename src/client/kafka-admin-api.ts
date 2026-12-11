@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
-import { decodeMetadataResponseV1, type KafkaMetadata, type KafkaMetadataTopicInput } from '../protocol/metadata.js';
+import { decodeMetadataResponseV1, type KafkaMetadata, type KafkaMetadataTopicInput,type KafkaBroker } from '../protocol/metadata.js';
 import { decodeUpdateFeaturesResponse, encodeUpdateFeaturesRequest, updateFeaturesApiKey, updateFeaturesMaxVersion, type KafkaUpdateFeaturesOptions, type KafkaUpdateFeaturesResponse } from '../protocol/update-features.js';
 import { createDelegationTokenApiKey, createDelegationTokenMaxVersion, createDelegationTokenMinVersion, decodeCreateDelegationTokenResponse, decodeDescribeDelegationTokenResponse, decodeExpireDelegationTokenResponse, decodeRenewDelegationTokenResponse, describeDelegationTokenApiKey, describeDelegationTokenMaxVersion, describeDelegationTokenMinVersion, encodeCreateDelegationTokenRequest, encodeDescribeDelegationTokenRequest, encodeExpireDelegationTokenRequest, encodeRenewDelegationTokenRequest, expireDelegationTokenApiKey, expireDelegationTokenMaxVersion, expireDelegationTokenMinVersion, renewDelegationTokenApiKey, renewDelegationTokenMaxVersion, renewDelegationTokenMinVersion, type KafkaCreateDelegationTokenRequest, type KafkaCreateDelegationTokenResponse, type KafkaDescribeDelegationTokenRequest, type KafkaDescribeDelegationTokenResponse, type KafkaExpireDelegationTokenRequest, type KafkaExpireDelegationTokenResponse, type KafkaRenewDelegationTokenRequest, type KafkaRenewDelegationTokenResponse } from '../protocol/delegation-token.js';
 import { decodeFindCoordinatorResponseV1, encodeFindCoordinatorRequestV1, findCoordinatorApiKey, type KafkaCoordinator } from '../protocol/consumer.js';
@@ -17,13 +17,21 @@ import { decodeGetTelemetrySubscriptionsResponse, decodePushTelemetryResponse, e
 import { alterUserScramCredentialsApiKey, decodeAlterUserScramCredentialsResponse, decodeDescribeUserScramCredentialsResponse, describeUserScramCredentialsApiKey, encodeAlterUserScramCredentialsRequest, encodeDescribeUserScramCredentialsRequest, type KafkaAlterUserScramCredentialsResponse, type KafkaDescribeUserScramCredentialsResponse, type KafkaScramCredentialUpsertionInput, type KafkaScramMechanismName } from '../protocol/scram-admin.js';
 import { aclsMaxVersion, aclsMinVersion, createAclsApiKey, decodeCreateAclsResponse, decodeDeleteAclsResponse, decodeDescribeAclsResponse, deleteAclsApiKey, describeAclsApiKey, encodeCreateAclsRequest, encodeDeleteAclsRequest, encodeDescribeAclsRequest, type KafkaAclFilter, type KafkaCreateAclsResponse, type KafkaDeleteAclsResponse, type KafkaDescribeAclsResponse } from '../protocol/acl.js';
 import { alterClientQuotasApiKey, clientQuotasMaxVersion, clientQuotasMinVersion, decodeAlterClientQuotasResponse, decodeDescribeClientQuotasResponse, describeClientQuotasApiKey, encodeAlterClientQuotasRequest, encodeDescribeClientQuotasRequest, type KafkaAlterClientQuotasRequest, type KafkaAlterClientQuotasResponse, type KafkaDescribeClientQuotasRequest, type KafkaDescribeClientQuotasResponse } from '../protocol/client-quotas.js';
-import type { KafkaBroker } from '../protocol/metadata.js';
 import { decodeDeleteGroupsResponse, decodeDescribeGroupsResponse, decodeListGroupsResponse, deleteGroupsApiKey, describeGroupsApiKey, encodeDeleteGroupsRequest, encodeDescribeGroupsRequest, encodeListGroupsRequest, listGroupsApiKey, type KafkaDeletedGroup, type KafkaDescribedGroup, type KafkaListedGroup } from '../protocol/group-admin.js';
 import { decodeOffsetDeleteResponseV0, encodeOffsetDeleteRequestV0, offsetDeleteApiKey, offsetDeleteApiVersion, type KafkaOffsetDeleteResponse } from '../protocol/offset-admin.js';
+import {
+  decodeListOffsetsResponse,
+  encodeListOffsetsRequest,
+  listOffsetsApiKey,
+  listOffsetsApiMaxVersion,
+  listOffsetsApiMinVersion,
+  listOffsetsEarliestTimestamp,
+  listOffsetsLatestTimestamp,
+} from '../protocol/list-offsets.js';
+import type { KafkaBrokerRequestOptions } from './kafka-client-shared.js';
 import type {
   KafkaAlterConfigsOptions,
   KafkaAlterUserScramCredentialsOptions,
-  KafkaBrokerRequestOptions,
   KafkaCreateAclsOptions,
   KafkaCreatePartitionsOptions,
   KafkaCreateTopicsOptions,
@@ -33,6 +41,7 @@ import type {
   KafkaDeleteRecordsOptions,
   KafkaDeleteRecordsResult,
   KafkaDeleteTopicsOptions,
+  KafkaOffsetBounds,
   KafkaDescribeConfigsOptions,
   KafkaDescribeConsumerGroupsOptions,
   KafkaDescribeGroupsOptions,
@@ -42,6 +51,26 @@ import type {
 } from './kafka-client.js';
 
 type KafkaAdminApiVersionRange = { readonly minimum: number; readonly maximum: number };
+type KafkaDeleteRecordsPartition = KafkaDeleteRecordsOptions['partitions'][number];
+
+function validateDeleteRecordsPartitions(partitions: readonly KafkaDeleteRecordsPartition[]): void {
+  const seen = new Set<string>();
+  for (const partition of partitions) {
+    if (!partition.topic || partition.topic.length > 249 || !/^[a-zA-Z0-9._-]+$/u.test(partition.topic) ||
+      partition.topic === '.' || partition.topic === '..' ||
+      !Number.isSafeInteger(partition.partition) || partition.partition < 0 ||
+      partition.offset < -1n || partition.offset > 0x7fff_ffff_ffff_ffffn) {
+      throw new KafkaProtocolError('DeleteRecords contains an invalid topic, partition, or offset');
+    }
+    const key = JSON.stringify([partition.topic, partition.partition]);
+    if (seen.has(key)) {
+      throw new KafkaProtocolError(
+        `DeleteRecords contains duplicate ${partition.topic} partition ${partition.partition}`,
+      );
+    }
+    seen.add(key);
+  }
+}
 
 export interface KafkaAdminApiTransport {
   readonly requestTimeoutMs: number;
@@ -73,27 +102,106 @@ export class KafkaAdminApi {
   constructor(private readonly api: KafkaAdminApiTransport) {}
 
   /** @internal */
+  async fetchOffsetBounds(topicName: string): Promise<readonly KafkaOffsetBounds[]> {
+    const metadata = await this.api.fetchMetadata([topicName]);
+    const topic = metadata.topics.find(({ name }) => name === topicName);
+    if (!topic) {
+      throw this.api.produceError(3, topicName);
+    }
+    if (topic.errorCode !== 0) {
+      throw this.api.produceError(topic.errorCode, topicName);
+    }
+    const brokers = new Map(metadata.brokers.map((broker) => [broker.nodeId, broker]));
+    type PartitionMetadata = (typeof topic.partitions)[number];
+    const groups = new Map<number, {
+      broker: KafkaBroker;
+      partitions: PartitionMetadata[];
+    }>();
+    for (const partition of topic.partitions) {
+      if (partition.errorCode !== 0) {
+        throw this.api.produceError(partition.errorCode, topicName, partition.partitionIndex);
+      }
+      if (partition.leaderId < 0) {
+        throw this.api.produceError(5, topicName, partition.partitionIndex);
+      }
+      const broker = brokers.get(partition.leaderId);
+      if (!broker) {
+        throw new KafkaProtocolError(
+          `Kafka metadata has no address for leader ${partition.leaderId}`,
+        );
+      }
+      const group = groups.get(broker.nodeId) ?? { broker, partitions: [] as PartitionMetadata[] };
+      group.partitions.push(partition);
+      groups.set(broker.nodeId, group);
+    }
+
+    const bounds = await Promise.all([...groups.values()].map(async ({ broker, partitions }) => {
+      const fetch = async (timestamp: bigint): Promise<Map<number, bigint>> => {
+        const { response, apiVersion } = await this.api.requestBrokerWithVersion(
+          broker,
+          listOffsetsApiKey,
+          { minimum: listOffsetsApiMinVersion, maximum: listOffsetsApiMaxVersion },
+          (version) => encodeListOffsetsRequest(version, {
+            replicaId: -1,
+            isolationLevel: 0,
+            timeoutMs: this.api.requestTimeoutMs,
+            topics: [{
+              name: topicName,
+              partitions: partitions.map(({ partitionIndex, leaderEpoch }) => ({
+                partitionIndex,
+                timestamp,
+                currentLeaderEpoch: leaderEpoch ?? -1,
+              })),
+            }],
+          }),
+        );
+        const topicResponse = decodeListOffsetsResponse(apiVersion, response.body)
+          .topics.find(({ name }) => name === topicName);
+        if (!topicResponse) {
+          throw new KafkaProtocolError(
+            `ListOffsets response omitted topic ${topicName}`,
+          );
+        }
+        const offsets = new Map<number, bigint>();
+        for (const partition of partitions) {
+          const result = topicResponse.partitions.find(({ partitionIndex }) =>
+            partitionIndex === partition.partitionIndex);
+          if (!result) {
+            throw new KafkaProtocolError(
+              `ListOffsets response omitted ${topicName} partition ${partition.partitionIndex}`,
+            );
+          }
+          if (result.errorCode !== 0) {
+            throw this.api.produceError(
+              result.errorCode,
+              topicName,
+              partition.partitionIndex,
+            );
+          }
+          offsets.set(partition.partitionIndex, result.offset < 0n ? 0n : result.offset);
+        }
+        return offsets;
+      };
+      const [low, high] = await Promise.all([
+        fetch(listOffsetsEarliestTimestamp),
+        fetch(listOffsetsLatestTimestamp),
+      ]);
+      return partitions.map(({ partitionIndex }) => ({
+        partition: partitionIndex,
+        low: low.get(partitionIndex) ?? 0n,
+        high: high.get(partitionIndex) ?? 0n,
+      }));
+    }));
+    return bounds.flat().sort((left, right) => left.partition - right.partition);
+  }
+
+  /** @internal */
   async deleteRecords(options: KafkaDeleteRecordsOptions): Promise<readonly KafkaDeleteRecordsResult[]> {
     const timeoutMs = options.timeoutMs ?? this.api.requestTimeoutMs;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff) {
       throw new KafkaProtocolError('DeleteRecords timeout must be a non-negative INT32');
     }
-    const seen = new Set<string>();
-    for (const partition of options.partitions) {
-      if (!partition.topic || partition.topic.length > 249 || !/^[a-zA-Z0-9._-]+$/u.test(partition.topic) ||
-        partition.topic === '.' || partition.topic === '..' ||
-        !Number.isSafeInteger(partition.partition) || partition.partition < 0 ||
-        partition.offset < -1n || partition.offset > 0x7fff_ffff_ffff_ffffn) {
-        throw new KafkaProtocolError('DeleteRecords contains an invalid topic, partition, or offset');
-      }
-      const key = JSON.stringify([partition.topic, partition.partition]);
-      if (seen.has(key)) {
-        throw new KafkaProtocolError(
-          `DeleteRecords contains duplicate ${partition.topic} partition ${partition.partition}`,
-        );
-      }
-      seen.add(key);
-    }
+    validateDeleteRecordsPartitions(options.partitions);
     if (options.partitions.length === 0) {
       return [];
     }

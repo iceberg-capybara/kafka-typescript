@@ -24,7 +24,7 @@ function apiVersionsBody(version, overrides = {}) {
       output.writeInt16(value.apiKey).writeInt16(value.minVersion).writeInt16(value.maxVersion);
     });
   }
-  if (version >= 1) encoder.writeInt32(overrides.throttleTimeMs ?? 4);
+  if (version >= 1) {encoder.writeInt32(overrides.throttleTimeMs ?? 4);}
   if (version >= 3) {
     const tags = new Map();
     if (overrides.supportedFeatures !== undefined) {

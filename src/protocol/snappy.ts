@@ -29,12 +29,10 @@ function readUInt32LE(bytes: Uint8Array, offset: number): number {
   );
 }
 
-function decodeRawSnappyBlock(
+function readSnappyBlockLength(
   bytes: Uint8Array,
-  output: Uint8Array | null,
-  outputStart: number,
   maximumOutputLength: number,
-): number {
+): { readonly inputOffset: number; readonly declaredLength: number } {
   let inputOffset = 0;
   let declaredLength = 0;
   let shift = 0;
@@ -58,6 +56,105 @@ function decodeRawSnappyBlock(
   if (!hasLengthTerminator || declaredLength > maximumOutputLength) {
     throw new KafkaProtocolError('Kafka Snappy block exceeds the decompressed size limit');
   }
+  return { inputOffset, declaredLength };
+}
+
+function readSnappyLiteral(
+  bytes: Uint8Array,
+  tag: number,
+  output: Uint8Array | null,
+  outputStart: number,
+  declaredLength: number,
+  inputOffset: number,
+  outputOffset: number,
+): { readonly inputOffset: number; readonly outputOffset: number } {
+  const encodedLength = tag >>> 2;
+  let literalLength = encodedLength + 1;
+  if (encodedLength >= 60) {
+    const byteCount = encodedLength - 59;
+    if (bytes.length - inputOffset < byteCount) {
+      throw new KafkaProtocolError('Kafka Snappy block has an incomplete literal length');
+    }
+    let rawLength = 0;
+    for (let index = 0; index < byteCount; index += 1) {
+      rawLength += bytes[inputOffset + index]! * 2 ** (index * 8);
+    }
+    inputOffset += byteCount;
+    literalLength = rawLength + 1;
+  }
+  if (literalLength > bytes.length - inputOffset || literalLength > declaredLength - outputOffset) {
+    throw new KafkaProtocolError('Kafka Snappy block has an invalid literal length');
+  }
+  if (output !== null) {
+    output.set(bytes.subarray(inputOffset, inputOffset + literalLength), outputStart + outputOffset);
+  }
+  return { inputOffset: inputOffset + literalLength, outputOffset: outputOffset + literalLength };
+}
+
+function readSnappyCopyParameters(
+  bytes: Uint8Array,
+  tag: number,
+  type: number,
+  inputOffset: number,
+): { readonly copyLength: number; readonly copyOffset: number; readonly inputOffset: number } {
+  if (type === 1) {
+    if (inputOffset >= bytes.length) {
+      throw new KafkaProtocolError('Kafka Snappy block has an incomplete copy offset');
+    }
+    return {
+      copyLength: 4 + ((tag >>> 2) & 0x07),
+      copyOffset: ((tag & 0xe0) << 3) | bytes[inputOffset]!,
+      inputOffset: inputOffset + 1,
+    };
+  }
+  if (type === 2) {
+    if (bytes.length - inputOffset < 2) {
+      throw new KafkaProtocolError('Kafka Snappy block has an incomplete copy offset');
+    }
+    return {
+      copyLength: 1 + (tag >>> 2),
+      copyOffset: bytes[inputOffset]! | (bytes[inputOffset + 1]! << 8),
+      inputOffset: inputOffset + 2,
+    };
+  }
+  if (bytes.length - inputOffset < 4) {
+    throw new KafkaProtocolError('Kafka Snappy block has an incomplete copy offset');
+  }
+  return {
+    copyLength: 1 + (tag >>> 2),
+    copyOffset: readUInt32LE(bytes, inputOffset),
+    inputOffset: inputOffset + 4,
+  };
+}
+
+function copySnappyReference(
+  output: Uint8Array | null,
+  outputStart: number,
+  outputOffset: number,
+  declaredLength: number,
+  copyLength: number,
+  copyOffset: number,
+): number {
+  if (copyOffset === 0 || copyOffset > outputOffset || copyLength > declaredLength - outputOffset) {
+    throw new KafkaProtocolError('Kafka Snappy block has an invalid copy operation');
+  }
+  if (output !== null) {
+    for (let index = 0; index < copyLength; index += 1) {
+      output[outputStart + outputOffset + index] = output[outputStart + outputOffset + index - copyOffset]!;
+    }
+  }
+  return outputOffset + copyLength;
+}
+
+function decodeRawSnappyBlock(
+  bytes: Uint8Array,
+  output: Uint8Array | null,
+  outputStart: number,
+  maximumOutputLength: number,
+): number {
+  const length = readSnappyBlockLength(bytes, maximumOutputLength);
+  const declaredLength = length.declaredLength;
+  let inputOffset = length.inputOffset;
 
   let outputOffset = 0;
   while (inputOffset < bytes.length) {
@@ -65,75 +162,30 @@ function decodeRawSnappyBlock(
     inputOffset += 1;
     const type = tag & 0x03;
     if (type === 0) {
-      const encodedLength = tag >>> 2;
-      let literalLength = encodedLength + 1;
-      if (encodedLength >= 60) {
-        const byteCount = encodedLength - 59;
-        if (bytes.length - inputOffset < byteCount) {
-          throw new KafkaProtocolError('Kafka Snappy block has an incomplete literal length');
-        }
-        let rawLength = 0;
-        for (let index = 0; index < byteCount; index += 1) {
-          rawLength += bytes[inputOffset + index]! * 2 ** (index * 8);
-        }
-        inputOffset += byteCount;
-        literalLength = rawLength + 1;
-      }
-      if (
-        literalLength > bytes.length - inputOffset ||
-        literalLength > declaredLength - outputOffset
-      ) {
-        throw new KafkaProtocolError('Kafka Snappy block has an invalid literal length');
-      }
-      if (output !== null) {
-        output.set(
-          bytes.subarray(inputOffset, inputOffset + literalLength),
-          outputStart + outputOffset,
-        );
-      }
-      inputOffset += literalLength;
-      outputOffset += literalLength;
+      const literal = readSnappyLiteral(
+        bytes,
+        tag,
+        output,
+        outputStart,
+        declaredLength,
+        inputOffset,
+        outputOffset,
+      );
+      inputOffset = literal.inputOffset;
+      outputOffset = literal.outputOffset;
       continue;
     }
 
-    let copyLength: number;
-    let copyOffset: number;
-    if (type === 1) {
-      if (inputOffset >= bytes.length) {
-        throw new KafkaProtocolError('Kafka Snappy block has an incomplete copy offset');
-      }
-      copyLength = 4 + ((tag >>> 2) & 0x07);
-      copyOffset = ((tag & 0xe0) << 3) | bytes[inputOffset]!;
-      inputOffset += 1;
-    } else if (type === 2) {
-      if (bytes.length - inputOffset < 2) {
-        throw new KafkaProtocolError('Kafka Snappy block has an incomplete copy offset');
-      }
-      copyLength = 1 + (tag >>> 2);
-      copyOffset = bytes[inputOffset]! | (bytes[inputOffset + 1]! << 8);
-      inputOffset += 2;
-    } else {
-      if (bytes.length - inputOffset < 4) {
-        throw new KafkaProtocolError('Kafka Snappy block has an incomplete copy offset');
-      }
-      copyLength = 1 + (tag >>> 2);
-      copyOffset = readUInt32LE(bytes, inputOffset);
-      inputOffset += 4;
-    }
-    if (
-      copyOffset === 0 ||
-      copyOffset > outputOffset ||
-      copyLength > declaredLength - outputOffset
-    ) {
-      throw new KafkaProtocolError('Kafka Snappy block has an invalid copy operation');
-    }
-    if (output !== null) {
-      for (let index = 0; index < copyLength; index += 1) {
-        output[outputStart + outputOffset + index] =
-          output[outputStart + outputOffset + index - copyOffset]!;
-      }
-    }
-    outputOffset += copyLength;
+    const copy = readSnappyCopyParameters(bytes, tag, type, inputOffset);
+    inputOffset = copy.inputOffset;
+    outputOffset = copySnappyReference(
+      output,
+      outputStart,
+      outputOffset,
+      declaredLength,
+      copy.copyLength,
+      copy.copyOffset,
+    );
   }
 
   if (outputOffset !== declaredLength) {
@@ -153,7 +205,7 @@ export function decodeKafkaSnappy(bytes: Uint8Array, maximumOutputBytes: number)
   }
   const version = readUInt32BE(bytes, 8);
   const compatibleVersion = readUInt32BE(bytes, 12);
-  if (version < 1 || compatibleVersion < 1 || compatibleVersion > 1 || version < compatibleVersion) {
+  if (version < 1 || compatibleVersion !== 1 || version < compatibleVersion) {
     throw new KafkaProtocolError('Kafka Snappy record batch uses an unsupported Xerial version');
   }
 

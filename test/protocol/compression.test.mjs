@@ -66,7 +66,7 @@ function lz4Frame({
   }
   const descriptorChecksum = Buffer.from([(xxhash32(descriptor) >>> 8) & 0xff]);
   const frame = [Buffer.from([0x04, 0x22, 0x4d, 0x18]), descriptor];
-  if (!omitDescriptorChecksum) frame.push(descriptorChecksum);
+  if (!omitDescriptorChecksum) {frame.push(descriptorChecksum);}
   for (const { bytes, uncompressed = false } of blocks) {
     const blockHeader = Buffer.alloc(4);
     blockHeader.writeUInt32LE(uncompressed ? (bytes.byteLength | 0x8000_0000) >>> 0 : bytes.byteLength);
@@ -77,7 +77,7 @@ function lz4Frame({
       frame.push(checksum);
     }
   }
-  if (!omitEndMark) frame.push(Buffer.alloc(4));
+  if (!omitEndMark) {frame.push(Buffer.alloc(4));}
   if (contentChecksum) {
     const checksum = Buffer.alloc(4);
     checksum.writeUInt32LE(xxhash32(content));

@@ -64,7 +64,7 @@ test('metadata snapshots encode, stream, decode, and decode from disk', async (t
   assert.equal(snapshot.featureLevels.has('disabled.feature'), false);
 
   const streamingDecoder = new KafkaMetadataSnapshotDecoder();
-  for (const batch of batches) streamingDecoder.appendBatch(batch);
+  for (const batch of batches) {streamingDecoder.appendBatch(batch);}
   assert.deepEqual(streamingDecoder.finish(), snapshot);
 
   const directory = await mkdtemp(join(tmpdir(), 'kafka-metadata-snapshot-'));
@@ -324,14 +324,14 @@ test('metadata snapshot decoder rejects empty and combined batches, missing KRaf
 
   const malformedFooter = new KafkaEncoder().writeInt16(1).writeTaggedFields().toUint8Array();
   const footerDecoder = new KafkaMetadataSnapshotDecoder();
-  for (const batch of validBatches.slice(0, 3)) footerDecoder.appendBatch(batch);
+  for (const batch of validBatches.slice(0, 3)) {footerDecoder.appendBatch(batch);}
   assert.throws(() => footerDecoder.appendBatch(controlBatch(4, malformedFooter, 6n)), /unsupported footer version/u);
 });
 
 test('metadata snapshot decoder rejects records after the footer', () => {
   const batches = [...encodeKafkaMetadataSnapshotBatches(snapshotOptions())];
   const decoder = new KafkaMetadataSnapshotDecoder();
-  for (const batch of batches) decoder.appendBatch(batch);
+  for (const batch of batches) {decoder.appendBatch(batch);}
 
   const trailing = encodeRecordBatch([{
     key: null,

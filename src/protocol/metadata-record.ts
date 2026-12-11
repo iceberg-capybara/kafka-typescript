@@ -293,9 +293,12 @@ function writePartitionRecord(record: KafkaPartitionRecord, encoder: KafkaEncode
 }
 
 function writePartitionChangeRecord(record: KafkaPartitionChangeRecord, encoder: KafkaEncoder): void {
-  const version = record.eligibleLeaderReplicas != null || record.lastKnownElr != null
-    ? 2
-    : record.directories !== undefined ? 1 : 0;
+  let version = 0;
+  if (record.eligibleLeaderReplicas != null || record.lastKnownElr != null) {
+    version = 2;
+  } else if (record.directories !== undefined) {
+    version = 1;
+  }
   encoder.writeUnsignedVarInt(version)
     .writeInt32(record.partitionId)
     .writeRawBytes(uuidBytes(record.topicId, 'Kafka topic ID'));
@@ -335,204 +338,271 @@ function writePartitionChangeRecord(record: KafkaPartitionChangeRecord, encoder:
   encoder.writeTaggedFields(fields);
 }
 
-export function encodeKafkaMetadataRecord(record: KafkaMetadataRecord): Uint8Array {
-  const encoder = new KafkaEncoder()
-    .writeUnsignedVarInt(metadataFrameVersion);
-  if (record.type === 'topic') {
-    encoder.writeUnsignedVarInt(topicRecordType)
-      .writeUnsignedVarInt(0)
-      .writeCompactString(record.name)
-      .writeRawBytes(uuidBytes(record.topicId, 'Kafka topic ID'))
-      .writeTaggedFields();
-  } else if (record.type === 'partition') {
-    encoder.writeUnsignedVarInt(partitionRecordType);
-    writePartitionRecord(record, encoder);
-  } else if (record.type === 'partition-change') {
-    encoder.writeUnsignedVarInt(partitionChangeRecordType);
-    writePartitionChangeRecord(record, encoder);
-  } else if (record.type === 'remove-topic') {
-    encoder.writeUnsignedVarInt(removeTopicRecordType)
-      .writeUnsignedVarInt(0)
-      .writeRawBytes(uuidBytes(record.topicId, 'Kafka topic ID'))
-      .writeTaggedFields();
-  } else if (record.type === 'unregister-broker') {
-    encoder.writeUnsignedVarInt(unregisterBrokerRecordType)
-      .writeUnsignedVarInt(0)
-      .writeInt32(record.brokerId)
-      .writeInt64(record.brokerEpoch)
-      .writeTaggedFields();
-  } else if (record.type === 'producer-ids') {
-    encoder.writeUnsignedVarInt(producerIdsRecordType)
-      .writeUnsignedVarInt(0)
-      .writeInt32(record.brokerId)
-      .writeInt64(record.brokerEpoch)
-      .writeInt64(record.nextProducerId)
-      .writeTaggedFields();
-  } else if (record.type === 'broker-registration') {
-    const version = 4;
-    const fields = new Map<number, Uint8Array>();
-    fields.set(0, encodeUuidArray(record.logDirs, 'Kafka log directory ID'));
-    if (record.cordonedLogDirs !== null) {
-      fields.set(1, encodeNullableUuidArray(record.cordonedLogDirs, 'Kafka cordoned log directory ID'));
-    }
-    encoder.writeUnsignedVarInt(brokerRegistrationRecordType)
-      .writeUnsignedVarInt(version)
-      .writeInt32(record.brokerId)
-      .writeBoolean(record.isMigratingZkBroker)
-      .writeRawBytes(uuidBytes(record.incarnationId, 'Kafka broker incarnation ID'))
-      .writeInt64(record.brokerEpoch)
-      .writeCompactArray(record.endpoints, (endpoint, output) => {
-        output.writeCompactString(endpoint.name)
-          .writeCompactString(endpoint.host)
-          .writeUInt16(endpoint.port)
-          .writeInt16(endpoint.securityProtocol);
-      })
-      .writeCompactArray(record.features, (feature, output) => {
-        output.writeCompactString(feature.name)
-          .writeInt16(feature.minSupportedVersion)
-          .writeInt16(feature.maxSupportedVersion);
-      })
-      .writeCompactNullableString(record.rack)
-      .writeBoolean(record.fenced)
-      .writeBoolean(record.inControlledShutdown)
-      .writeTaggedFields(fields);
-  } else if (record.type === 'broker-registration-change') {
-    const fields = new Map<number, Uint8Array>();
-    if (record.fenced !== undefined) {
-      fields.set(0, new KafkaEncoder(1).writeInt8(record.fenced).toUint8Array());
-    }
-    if (record.inControlledShutdown !== undefined) {
-      fields.set(1, new KafkaEncoder(1).writeInt8(record.inControlledShutdown).toUint8Array());
-    }
-    if (record.logDirs !== undefined) {
-      fields.set(2, encodeUuidArray(record.logDirs, 'Kafka log directory ID'));
-    }
-    if (record.cordonedLogDirs !== undefined) {
-      fields.set(3, record.cordonedLogDirs === null
-        ? new KafkaEncoder(1).writeUnsignedVarInt(0).toUint8Array()
-        : encodeUuidArray(record.cordonedLogDirs, 'Kafka cordoned log directory ID'));
-    }
-    encoder.writeUnsignedVarInt(brokerRegistrationChangeRecordType)
-      .writeUnsignedVarInt(3)
-      .writeInt32(record.brokerId)
-      .writeInt64(record.brokerEpoch)
-      .writeTaggedFields(fields);
-  } else if (record.type === 'controller-registration') {
-    encoder.writeUnsignedVarInt(controllerRegistrationRecordType)
-      .writeUnsignedVarInt(0)
-      .writeInt32(record.controllerId)
-      .writeRawBytes(uuidBytes(record.incarnationId, 'Kafka controller incarnation ID'))
-      .writeBoolean(record.zkMigrationReady)
-      .writeCompactArray(record.endpoints, (endpoint, output) => {
-        output.writeCompactString(endpoint.name)
-          .writeCompactString(endpoint.host)
-          .writeUInt16(endpoint.port)
-          .writeInt16(endpoint.securityProtocol);
-      })
-      .writeCompactArray(record.features, (feature, output) => {
-        output.writeCompactString(feature.name)
-          .writeInt16(feature.minSupportedVersion)
-          .writeInt16(feature.maxSupportedVersion);
-      })
-      .writeTaggedFields();
-  } else if (record.type === 'unregister-controller') {
-    encoder.writeUnsignedVarInt(unregisterControllerRecordType)
-      .writeUnsignedVarInt(0)
-      .writeInt32(record.controllerId)
-      .writeTaggedFields();
-  } else if (record.type === 'user-scram-credential') {
-    encoder.writeUnsignedVarInt(userScramCredentialRecordType)
-      .writeUnsignedVarInt(0)
-      .writeCompactString(record.name)
-      .writeInt8(record.mechanism)
-      .writeCompactBytes(record.salt)
-      .writeCompactBytes(record.storedKey)
-      .writeCompactBytes(record.serverKey)
-      .writeInt32(record.iterations)
-      .writeTaggedFields();
-  } else if (record.type === 'remove-user-scram-credential') {
-    encoder.writeUnsignedVarInt(removeUserScramCredentialRecordType)
-      .writeUnsignedVarInt(0)
-      .writeCompactString(record.name)
-      .writeInt8(record.mechanism)
-      .writeTaggedFields();
-  } else if (record.type === 'delegation-token') {
-    encoder.writeUnsignedVarInt(delegationTokenRecordType)
-      .writeUnsignedVarInt(0)
-      .writeCompactString(record.owner)
-      .writeCompactString(record.requester)
-      .writeCompactArray(record.renewers, (renewer, output) => output.writeCompactString(renewer))
-      .writeInt64(record.issueTimestamp)
-      .writeInt64(record.maxTimestamp)
-      .writeInt64(record.expirationTimestamp)
-      .writeCompactString(record.tokenId)
-      .writeTaggedFields();
-  } else if (record.type === 'remove-delegation-token') {
-    encoder.writeUnsignedVarInt(removeDelegationTokenRecordType)
-      .writeUnsignedVarInt(0)
-      .writeCompactString(record.tokenId)
-      .writeTaggedFields();
-  } else if (record.type === 'access-control-entry') {
-    encoder.writeUnsignedVarInt(accessControlEntryRecordType)
-      .writeUnsignedVarInt(0)
-      .writeRawBytes(uuidBytes(record.id, 'Kafka ACL ID'))
-      .writeInt8(record.resourceType)
-      .writeCompactString(record.resourceName)
-      .writeInt8(record.patternType)
-      .writeCompactString(record.principal)
-      .writeCompactString(record.host)
-      .writeInt8(record.operation)
-      .writeInt8(record.permissionType)
-      .writeTaggedFields();
-  } else if (record.type === 'remove-access-control-entry') {
-    encoder.writeUnsignedVarInt(removeAccessControlEntryRecordType)
-      .writeUnsignedVarInt(0)
-      .writeRawBytes(uuidBytes(record.id, 'Kafka ACL ID'))
-      .writeTaggedFields();
-  } else if (record.type === 'client-quota') {
-    encoder.writeUnsignedVarInt(clientQuotaRecordType)
-      .writeUnsignedVarInt(0)
-      .writeCompactArray(record.entity, (component, output) => {
-        output.writeCompactString(component.entityType)
-          .writeCompactNullableString(component.entityName);
-      })
-      .writeCompactString(record.key)
-      .writeFloat64(record.value)
-      .writeBoolean(record.remove)
-      .writeTaggedFields();
-  } else if (record.type === 'feature-level') {
-    if (record.name.length === 0 || !Number.isInteger(record.featureLevel) ||
-      record.featureLevel < 0 || record.featureLevel > 0x7fff) {
-      throw new KafkaProtocolError('Kafka FeatureLevelRecord contains invalid feature metadata');
-    }
-    encoder.writeUnsignedVarInt(featureLevelRecordType)
-      .writeUnsignedVarInt(0)
-      .writeCompactString(record.name)
-      .writeInt16(record.featureLevel)
-      .writeTaggedFields();
-  } else if (record.type === 'client-metrics-config') {
-    if (record.resourceName.length === 0 || record.name.length === 0) {
-      throw new KafkaProtocolError('Kafka client metrics ConfigRecord contains an empty name');
-    }
-    encoder.writeUnsignedVarInt(configRecordType)
-      .writeUnsignedVarInt(0)
-      .writeInt8(16)
-      .writeCompactString(record.resourceName)
-      .writeCompactString(record.name)
-      .writeCompactNullableString(record.value)
-      .writeTaggedFields();
-  } else {
-    encoder.writeUnsignedVarInt(configRecordType)
-      .writeUnsignedVarInt(0)
-      .writeInt8(2)
-      .writeCompactString(record.topicName)
-      .writeCompactString(record.name)
-      .writeCompactNullableString(record.value)
-      .writeTaggedFields();
-  }
-  return encoder.toUint8Array();
+type MetadataRecordEncoderMap = {
+  [T in KafkaMetadataRecord['type']]: (record: Extract<KafkaMetadataRecord, { type: T }>, encoder: KafkaEncoder) => void;
+};
+
+function encodeTopicMetadataRecord(record: KafkaTopicRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(topicRecordType)
+    .writeUnsignedVarInt(0)
+    .writeCompactString(record.name)
+    .writeRawBytes(uuidBytes(record.topicId, 'Kafka topic ID'))
+    .writeTaggedFields();
 }
 
+function encodePartitionMetadataRecord(record: KafkaPartitionRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(partitionRecordType);
+  writePartitionRecord(record, encoder);
+}
+
+function encodePartitionChangeMetadataRecord(record: KafkaPartitionChangeRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(partitionChangeRecordType);
+  writePartitionChangeRecord(record, encoder);
+}
+
+function encodeRemoveTopicMetadataRecord(record: KafkaRemoveTopicRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(removeTopicRecordType)
+    .writeUnsignedVarInt(0)
+    .writeRawBytes(uuidBytes(record.topicId, 'Kafka topic ID'))
+    .writeTaggedFields();
+}
+
+function encodeUnregisterBrokerMetadataRecord(record: KafkaUnregisterBrokerRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(unregisterBrokerRecordType)
+    .writeUnsignedVarInt(0)
+    .writeInt32(record.brokerId)
+    .writeInt64(record.brokerEpoch)
+    .writeTaggedFields();
+}
+
+function encodeProducerIdsMetadataRecord(record: KafkaProducerIdsRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(producerIdsRecordType)
+    .writeUnsignedVarInt(0)
+    .writeInt32(record.brokerId)
+    .writeInt64(record.brokerEpoch)
+    .writeInt64(record.nextProducerId)
+    .writeTaggedFields();
+}
+
+function encodeBrokerRegistrationMetadataRecord(record: KafkaBrokerRegistrationRecord, encoder: KafkaEncoder): void {
+  const version = 4;
+  const fields = new Map<number, Uint8Array>();
+  fields.set(0, encodeUuidArray(record.logDirs, 'Kafka log directory ID'));
+  if (record.cordonedLogDirs !== null) {
+    fields.set(1, encodeNullableUuidArray(record.cordonedLogDirs, 'Kafka cordoned log directory ID'));
+  }
+  encoder.writeUnsignedVarInt(brokerRegistrationRecordType)
+    .writeUnsignedVarInt(version)
+    .writeInt32(record.brokerId)
+    .writeBoolean(record.isMigratingZkBroker)
+    .writeRawBytes(uuidBytes(record.incarnationId, 'Kafka broker incarnation ID'))
+    .writeInt64(record.brokerEpoch)
+    .writeCompactArray(record.endpoints, (endpoint, output) => {
+      output.writeCompactString(endpoint.name)
+        .writeCompactString(endpoint.host)
+        .writeUInt16(endpoint.port)
+        .writeInt16(endpoint.securityProtocol);
+    })
+    .writeCompactArray(record.features, (feature, output) => {
+      output.writeCompactString(feature.name)
+        .writeInt16(feature.minSupportedVersion)
+        .writeInt16(feature.maxSupportedVersion);
+    })
+    .writeCompactNullableString(record.rack)
+    .writeBoolean(record.fenced)
+    .writeBoolean(record.inControlledShutdown)
+    .writeTaggedFields(fields);
+}
+
+function encodeBrokerRegistrationChangeMetadataRecord(record: KafkaBrokerRegistrationChangeRecord, encoder: KafkaEncoder): void {
+  const fields = new Map<number, Uint8Array>();
+  if (record.fenced !== undefined) {
+    fields.set(0, new KafkaEncoder(1).writeInt8(record.fenced).toUint8Array());
+  }
+  if (record.inControlledShutdown !== undefined) {
+    fields.set(1, new KafkaEncoder(1).writeInt8(record.inControlledShutdown).toUint8Array());
+  }
+  if (record.logDirs !== undefined) {
+    fields.set(2, encodeUuidArray(record.logDirs, 'Kafka log directory ID'));
+  }
+  if (record.cordonedLogDirs !== undefined) {
+    fields.set(3, record.cordonedLogDirs === null
+      ? new KafkaEncoder(1).writeUnsignedVarInt(0).toUint8Array()
+      : encodeUuidArray(record.cordonedLogDirs, 'Kafka cordoned log directory ID'));
+  }
+  encoder.writeUnsignedVarInt(brokerRegistrationChangeRecordType)
+    .writeUnsignedVarInt(3)
+    .writeInt32(record.brokerId)
+    .writeInt64(record.brokerEpoch)
+    .writeTaggedFields(fields);
+}
+
+function encodeControllerRegistrationMetadataRecord(record: KafkaControllerRegistrationRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(controllerRegistrationRecordType)
+    .writeUnsignedVarInt(0)
+    .writeInt32(record.controllerId)
+    .writeRawBytes(uuidBytes(record.incarnationId, 'Kafka controller incarnation ID'))
+    .writeBoolean(record.zkMigrationReady)
+    .writeCompactArray(record.endpoints, (endpoint, output) => {
+      output.writeCompactString(endpoint.name)
+        .writeCompactString(endpoint.host)
+        .writeUInt16(endpoint.port)
+        .writeInt16(endpoint.securityProtocol);
+    })
+    .writeCompactArray(record.features, (feature, output) => {
+      output.writeCompactString(feature.name)
+        .writeInt16(feature.minSupportedVersion)
+        .writeInt16(feature.maxSupportedVersion);
+    })
+    .writeTaggedFields();
+}
+
+function encodeUnregisterControllerMetadataRecord(record: KafkaUnregisterControllerRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(unregisterControllerRecordType)
+    .writeUnsignedVarInt(0)
+    .writeInt32(record.controllerId)
+    .writeTaggedFields();
+}
+
+function encodeUserScramCredentialMetadataRecord(record: KafkaUserScramCredentialRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(userScramCredentialRecordType)
+    .writeUnsignedVarInt(0)
+    .writeCompactString(record.name)
+    .writeInt8(record.mechanism)
+    .writeCompactBytes(record.salt)
+    .writeCompactBytes(record.storedKey)
+    .writeCompactBytes(record.serverKey)
+    .writeInt32(record.iterations)
+    .writeTaggedFields();
+}
+
+function encodeRemoveUserScramCredentialMetadataRecord(record: KafkaRemoveUserScramCredentialRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(removeUserScramCredentialRecordType)
+    .writeUnsignedVarInt(0)
+    .writeCompactString(record.name)
+    .writeInt8(record.mechanism)
+    .writeTaggedFields();
+}
+
+function encodeDelegationTokenMetadataRecord(record: KafkaDelegationTokenRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(delegationTokenRecordType)
+    .writeUnsignedVarInt(0)
+    .writeCompactString(record.owner)
+    .writeCompactString(record.requester)
+    .writeCompactArray(record.renewers, (renewer, output) => output.writeCompactString(renewer))
+    .writeInt64(record.issueTimestamp)
+    .writeInt64(record.maxTimestamp)
+    .writeInt64(record.expirationTimestamp)
+    .writeCompactString(record.tokenId)
+    .writeTaggedFields();
+}
+
+function encodeRemoveDelegationTokenMetadataRecord(record: KafkaRemoveDelegationTokenRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(removeDelegationTokenRecordType)
+    .writeUnsignedVarInt(0)
+    .writeCompactString(record.tokenId)
+    .writeTaggedFields();
+}
+
+function encodeAccessControlEntryMetadataRecord(record: KafkaAccessControlEntryRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(accessControlEntryRecordType)
+    .writeUnsignedVarInt(0)
+    .writeRawBytes(uuidBytes(record.id, 'Kafka ACL ID'))
+    .writeInt8(record.resourceType)
+    .writeCompactString(record.resourceName)
+    .writeInt8(record.patternType)
+    .writeCompactString(record.principal)
+    .writeCompactString(record.host)
+    .writeInt8(record.operation)
+    .writeInt8(record.permissionType)
+    .writeTaggedFields();
+}
+
+function encodeRemoveAccessControlEntryMetadataRecord(record: KafkaRemoveAccessControlEntryRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(removeAccessControlEntryRecordType)
+    .writeUnsignedVarInt(0)
+    .writeRawBytes(uuidBytes(record.id, 'Kafka ACL ID'))
+    .writeTaggedFields();
+}
+
+function encodeClientQuotaMetadataRecord(record: KafkaClientQuotaRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(clientQuotaRecordType)
+    .writeUnsignedVarInt(0)
+    .writeCompactArray(record.entity, (component, output) => {
+      output.writeCompactString(component.entityType)
+        .writeCompactNullableString(component.entityName);
+    })
+    .writeCompactString(record.key)
+    .writeFloat64(record.value)
+    .writeBoolean(record.remove)
+    .writeTaggedFields();
+}
+
+function encodeFeatureLevelMetadataRecord(record: KafkaFeatureLevelRecord, encoder: KafkaEncoder): void {
+  if (record.name.length === 0 || !Number.isInteger(record.featureLevel) ||
+    record.featureLevel < 0 || record.featureLevel > 0x7fff) {
+    throw new KafkaProtocolError('Kafka FeatureLevelRecord contains invalid feature metadata');
+  }
+  encoder.writeUnsignedVarInt(featureLevelRecordType)
+    .writeUnsignedVarInt(0)
+    .writeCompactString(record.name)
+    .writeInt16(record.featureLevel)
+    .writeTaggedFields();
+}
+
+function encodeClientMetricsConfigMetadataRecord(record: KafkaClientMetricsConfigRecord, encoder: KafkaEncoder): void {
+  if (record.resourceName.length === 0 || record.name.length === 0) {
+    throw new KafkaProtocolError('Kafka client metrics ConfigRecord contains an empty name');
+  }
+  encoder.writeUnsignedVarInt(configRecordType)
+    .writeUnsignedVarInt(0)
+    .writeInt8(16)
+    .writeCompactString(record.resourceName)
+    .writeCompactString(record.name)
+    .writeCompactNullableString(record.value)
+    .writeTaggedFields();
+}
+
+function encodeTopicConfigMetadataRecord(record: KafkaTopicConfigRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(configRecordType)
+    .writeUnsignedVarInt(0)
+    .writeInt8(2)
+    .writeCompactString(record.topicName)
+    .writeCompactString(record.name)
+    .writeCompactNullableString(record.value)
+    .writeTaggedFields();
+}
+
+const metadataRecordEncoders: MetadataRecordEncoderMap = {
+  'topic': encodeTopicMetadataRecord,
+  'partition': encodePartitionMetadataRecord,
+  'partition-change': encodePartitionChangeMetadataRecord,
+  'remove-topic': encodeRemoveTopicMetadataRecord,
+  'unregister-broker': encodeUnregisterBrokerMetadataRecord,
+  'producer-ids': encodeProducerIdsMetadataRecord,
+  'broker-registration': encodeBrokerRegistrationMetadataRecord,
+  'broker-registration-change': encodeBrokerRegistrationChangeMetadataRecord,
+  'controller-registration': encodeControllerRegistrationMetadataRecord,
+  'unregister-controller': encodeUnregisterControllerMetadataRecord,
+  'user-scram-credential': encodeUserScramCredentialMetadataRecord,
+  'remove-user-scram-credential': encodeRemoveUserScramCredentialMetadataRecord,
+  'delegation-token': encodeDelegationTokenMetadataRecord,
+  'remove-delegation-token': encodeRemoveDelegationTokenMetadataRecord,
+  'access-control-entry': encodeAccessControlEntryMetadataRecord,
+  'remove-access-control-entry': encodeRemoveAccessControlEntryMetadataRecord,
+  'client-quota': encodeClientQuotaMetadataRecord,
+  'feature-level': encodeFeatureLevelMetadataRecord,
+  'client-metrics-config': encodeClientMetricsConfigMetadataRecord,
+  'topic-config': encodeTopicConfigMetadataRecord,
+};
+
+export function encodeKafkaMetadataRecord(record: KafkaMetadataRecord): Uint8Array {
+  const encoder = new KafkaEncoder().writeUnsignedVarInt(metadataFrameVersion);
+  const encodeRecord = metadataRecordEncoders[record.type] as unknown as
+    (value: KafkaMetadataRecord, output: KafkaEncoder) => void;
+  encodeRecord(record, encoder);
+  return encoder.toUint8Array();
+}
 function encodeUuidArray(values: readonly string[], label: string): Uint8Array {
   return new KafkaEncoder().writeCompactArray(values, (value, output) => {
     output.writeRawBytes(uuidBytes(value, label));
@@ -556,481 +626,510 @@ function decodeUuidArray(bytes: Uint8Array, label: string, nullable = false): st
   return values;
 }
 
-function validateRecordType(apiKey: number): void {
-  if (apiKey !== topicRecordType && apiKey !== unregisterBrokerRecordType && apiKey !== partitionRecordType &&
-    apiKey !== partitionChangeRecordType &&
-    apiKey !== removeTopicRecordType && apiKey !== producerIdsRecordType && apiKey !== configRecordType &&
-    apiKey !== brokerRegistrationRecordType && apiKey !== brokerRegistrationChangeRecordType &&
-    apiKey !== controllerRegistrationRecordType && apiKey !== unregisterControllerRecordType &&
-    apiKey !== userScramCredentialRecordType &&
-    apiKey !== removeUserScramCredentialRecordType && apiKey !== accessControlEntryRecordType &&
-    apiKey !== removeAccessControlEntryRecordType && apiKey !== featureLevelRecordType &&
-    apiKey !== clientQuotaRecordType && apiKey !== delegationTokenRecordType &&
-    apiKey !== removeDelegationTokenRecordType) {
-    throw new KafkaProtocolError(`Kafka metadata record uses unsupported type ${apiKey}`);
+type MetadataRecordDecoder = (decoder: KafkaDecoder, version: number) => KafkaMetadataRecord;
+
+function decodeTopicRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka TopicRecord uses unsupported version ${version}`);
   }
+  const record: KafkaTopicRecord = {
+    type: 'topic',
+    name: decoder.readCompactString(),
+    topicId: readUuid(decoder),
+  };
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka TopicRecord');
+  return record;
 }
 
-export function decodeKafkaMetadataRecord(bytes: Uint8Array): KafkaMetadataRecord {
-  const decoder = new KafkaDecoder(bytes);
-  const frameVersion = decoder.readUnsignedVarInt();
-  if (frameVersion !== metadataFrameVersion) {
-    throw new KafkaProtocolError(`Kafka metadata record uses unsupported frame version ${frameVersion}`);
+function decodeRemoveTopicRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka RemoveTopicRecord uses unsupported version ${version}`);
   }
-  const apiKey = decoder.readUnsignedVarInt();
-  validateRecordType(apiKey);
-  const version = decoder.readUnsignedVarInt();
+  const record: KafkaRemoveTopicRecord = { type: 'remove-topic', topicId: readUuid(decoder) };
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka RemoveTopicRecord');
+  return record;
+}
 
-  if (apiKey === topicRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka TopicRecord uses unsupported version ${version}`);
-    }
-    const record: KafkaTopicRecord = {
-      type: 'topic',
-      name: decoder.readCompactString(),
-      topicId: readUuid(decoder),
-    };
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka TopicRecord');
-    return record;
+function decodeUnregisterBrokerRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka UnregisterBrokerRecord uses unsupported version ${version}`);
   }
-
-  if (apiKey === removeTopicRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka RemoveTopicRecord uses unsupported version ${version}`);
-    }
-    const record: KafkaRemoveTopicRecord = { type: 'remove-topic', topicId: readUuid(decoder) };
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka RemoveTopicRecord');
-    return record;
+  const brokerId = decoder.readInt32();
+  const brokerEpoch = decoder.readInt64();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka UnregisterBrokerRecord');
+  if (brokerId < 0 || brokerEpoch < 0n) {
+    throw new KafkaProtocolError('Kafka UnregisterBrokerRecord contains invalid broker metadata');
   }
+  return { type: 'unregister-broker', brokerId, brokerEpoch };
+}
 
-  if (apiKey === unregisterBrokerRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka UnregisterBrokerRecord uses unsupported version ${version}`);
-    }
-    const brokerId = decoder.readInt32();
-    const brokerEpoch = decoder.readInt64();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka UnregisterBrokerRecord');
-    if (brokerId < 0 || brokerEpoch < 0n) {
-      throw new KafkaProtocolError('Kafka UnregisterBrokerRecord contains invalid broker metadata');
-    }
-    return { type: 'unregister-broker', brokerId, brokerEpoch };
+function decodeProducerIdsRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka ProducerIdsRecord uses unsupported version ${version}`);
   }
-
-  if (apiKey === producerIdsRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka ProducerIdsRecord uses unsupported version ${version}`);
-    }
-    const brokerId = decoder.readInt32();
-    const brokerEpoch = decoder.readInt64();
-    const nextProducerId = decoder.readInt64();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka ProducerIdsRecord');
-    const snapshotProducerId = brokerId === -1 && brokerEpoch === -1n;
-    if ((!snapshotProducerId && brokerId < 0) || brokerEpoch < -1n ||
-      (brokerId === -1 && !snapshotProducerId) || nextProducerId < 0n ||
-      (nextProducerId === 0n && !snapshotProducerId)) {
-      throw new KafkaProtocolError('Kafka ProducerIdsRecord contains invalid producer ID allocation data');
-    }
-    return { type: 'producer-ids', brokerId, brokerEpoch, nextProducerId };
+  const brokerId = decoder.readInt32();
+  const brokerEpoch = decoder.readInt64();
+  const nextProducerId = decoder.readInt64();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka ProducerIdsRecord');
+  const snapshotProducerId = brokerId === -1 && brokerEpoch === -1n;
+  if ((!snapshotProducerId && brokerId < 0) || brokerEpoch < -1n ||
+    (brokerId === -1 && !snapshotProducerId) || nextProducerId < 0n ||
+    (nextProducerId === 0n && !snapshotProducerId)) {
+    throw new KafkaProtocolError('Kafka ProducerIdsRecord contains invalid producer ID allocation data');
   }
+  return { type: 'producer-ids', brokerId, brokerEpoch, nextProducerId };
+}
 
-  if (apiKey === brokerRegistrationRecordType) {
-    if (version > 4) {
-      throw new KafkaProtocolError(`Kafka RegisterBrokerRecord uses unsupported version ${version}`);
-    }
-    const brokerId = decoder.readInt32();
-    const isMigratingZkBroker = version >= 2 ? decoder.readBoolean() : false;
-    const incarnationId = readUuid(decoder);
-    const brokerEpoch = decoder.readInt64();
-    const endpoints = decoder.readCompactArray((input) => ({
-      name: input.readCompactString(),
-      host: input.readCompactString(),
-      port: input.readUInt16(),
-      securityProtocol: input.readInt16(),
-    }));
-    const features = decoder.readCompactArray((input) => ({
-      name: input.readCompactString(),
-      minSupportedVersion: input.readInt16(),
-      maxSupportedVersion: input.readInt16(),
-    }));
-    const rack = decoder.readCompactNullableString();
-    const fenced = decoder.readBoolean();
-    const inControlledShutdown = version >= 1 ? decoder.readBoolean() : false;
-    const fields = decoder.readTaggedFields();
-    const logDirsTag = fields.get(0);
-    const cordonedLogDirsTag = fields.get(1);
-    const logDirs = version >= 3 && logDirsTag
-      ? decodeUuidArray(logDirsTag, 'Kafka RegisterBrokerRecord log directories') ?? []
-      : [];
-    const cordonedLogDirs = version >= 4 && cordonedLogDirsTag
-      ? decodeUuidArray(cordonedLogDirsTag, 'Kafka RegisterBrokerRecord cordoned log directories', true)
-      : null;
-    decoder.expectEnd('Kafka RegisterBrokerRecord');
-    if (brokerId < 0 || brokerEpoch < 0n || endpoints.length === 0 ||
-      endpoints.some(({ name, host, securityProtocol }) => name.length === 0 || host.length === 0 ||
-        securityProtocol < 0 || securityProtocol > 3) ||
-      features.some(({ name, minSupportedVersion, maxSupportedVersion }) => name.length === 0 ||
-        minSupportedVersion < 0 || maxSupportedVersion < minSupportedVersion)) {
-      throw new KafkaProtocolError('Kafka RegisterBrokerRecord contains invalid broker metadata');
-    }
-    return {
-      type: 'broker-registration',
-      brokerId,
-      incarnationId,
-      brokerEpoch,
-      endpoints,
-      features,
-      rack,
-      fenced,
-      inControlledShutdown,
-      isMigratingZkBroker,
-      logDirs,
-      cordonedLogDirs,
-    };
+function decodeBrokerRegistrationRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version > 4) {
+    throw new KafkaProtocolError(`Kafka RegisterBrokerRecord uses unsupported version ${version}`);
   }
-
-  if (apiKey === brokerRegistrationChangeRecordType) {
-    if (version > 3) {
-      throw new KafkaProtocolError(`Kafka BrokerRegistrationChangeRecord uses unsupported version ${version}`);
-    }
-    const brokerId = decoder.readInt32();
-    const brokerEpoch = decoder.readInt64();
-    const fields = decoder.readTaggedFields();
-    const readInt8Tag = (tag: number, label: string): number | undefined => {
-      const bytes = fields.get(tag);
-      if (!bytes) {
-        return undefined;
-      }
-      const input = new KafkaDecoder(bytes);
-      const value = input.readInt8();
-      input.expectEnd(`Kafka BrokerRegistrationChangeRecord ${label}`);
-      return value;
-    };
-    const fenced = readInt8Tag(0, 'fenced');
-    const inControlledShutdown = version >= 1 ? readInt8Tag(1, 'controlled shutdown') : undefined;
-    const logDirsTag = version >= 2 ? fields.get(2) : undefined;
-    const cordonedLogDirsTag = version >= 3 ? fields.get(3) : undefined;
-    const logDirs = logDirsTag
-      ? decodeUuidArray(logDirsTag, 'Kafka BrokerRegistrationChangeRecord log directories') ?? undefined
-      : undefined;
-    const cordonedLogDirs = cordonedLogDirsTag
-      ? decodeUuidArray(cordonedLogDirsTag, 'Kafka BrokerRegistrationChangeRecord cordoned log directories', true)
-      : undefined;
-    decoder.expectEnd('Kafka BrokerRegistrationChangeRecord');
-    if (brokerId < 0 || brokerEpoch < 0n ||
-      (fenced !== undefined && fenced !== -1 && fenced !== 0 && fenced !== 1) ||
-      (inControlledShutdown !== undefined && inControlledShutdown !== -1 && inControlledShutdown !== 0 &&
-        inControlledShutdown !== 1)) {
-      throw new KafkaProtocolError('Kafka BrokerRegistrationChangeRecord contains invalid broker metadata');
-    }
-    return {
-      type: 'broker-registration-change',
-      brokerId,
-      brokerEpoch,
-      ...(fenced === undefined ? {} : { fenced: fenced as -1 | 0 | 1 }),
-      ...(inControlledShutdown === undefined ? {} : { inControlledShutdown: inControlledShutdown as -1 | 0 | 1 }),
-      ...(logDirs === undefined ? {} : { logDirs }),
-      ...(cordonedLogDirs === undefined ? {} : { cordonedLogDirs }),
-    };
+  const brokerId = decoder.readInt32();
+  const isMigratingZkBroker = version >= 2 ? decoder.readBoolean() : false;
+  const incarnationId = readUuid(decoder);
+  const brokerEpoch = decoder.readInt64();
+  const endpoints = decoder.readCompactArray((input) => ({
+    name: input.readCompactString(),
+    host: input.readCompactString(),
+    port: input.readUInt16(),
+    securityProtocol: input.readInt16(),
+  }));
+  const features = decoder.readCompactArray((input) => ({
+    name: input.readCompactString(),
+    minSupportedVersion: input.readInt16(),
+    maxSupportedVersion: input.readInt16(),
+  }));
+  const rack = decoder.readCompactNullableString();
+  const fenced = decoder.readBoolean();
+  const inControlledShutdown = version >= 1 ? decoder.readBoolean() : false;
+  const fields = decoder.readTaggedFields();
+  const logDirsTag = fields.get(0);
+  const cordonedLogDirsTag = fields.get(1);
+  const logDirs = version >= 3 && logDirsTag
+    ? decodeUuidArray(logDirsTag, 'Kafka RegisterBrokerRecord log directories') ?? []
+    : [];
+  const cordonedLogDirs = version >= 4 && cordonedLogDirsTag
+    ? decodeUuidArray(cordonedLogDirsTag, 'Kafka RegisterBrokerRecord cordoned log directories', true)
+    : null;
+  decoder.expectEnd('Kafka RegisterBrokerRecord');
+  if (brokerId < 0 || brokerEpoch < 0n || endpoints.length === 0 ||
+    endpoints.some(({ name, host, securityProtocol }) => name.length === 0 || host.length === 0 ||
+      securityProtocol < 0 || securityProtocol > 3) ||
+    features.some(({ name, minSupportedVersion, maxSupportedVersion }) => name.length === 0 ||
+      minSupportedVersion < 0 || maxSupportedVersion < minSupportedVersion)) {
+    throw new KafkaProtocolError('Kafka RegisterBrokerRecord contains invalid broker metadata');
   }
+  return {
+    type: 'broker-registration',
+    brokerId,
+    incarnationId,
+    brokerEpoch,
+    endpoints,
+    features,
+    rack,
+    fenced,
+    inControlledShutdown,
+    isMigratingZkBroker,
+    logDirs,
+    cordonedLogDirs,
+  };
+}
 
-  if (apiKey === controllerRegistrationRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka RegisterControllerRecord uses unsupported version ${version}`);
-    }
-    const controllerId = decoder.readInt32();
-    const incarnationId = readUuid(decoder);
-    const zkMigrationReady = decoder.readBoolean();
-    const endpoints = decoder.readCompactArray((input) => ({
-      name: input.readCompactString(),
-      host: input.readCompactString(),
-      port: input.readUInt16(),
-      securityProtocol: input.readInt16(),
-    }));
-    const features = decoder.readCompactArray((input) => ({
-      name: input.readCompactString(),
-      minSupportedVersion: input.readInt16(),
-      maxSupportedVersion: input.readInt16(),
-    }));
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka RegisterControllerRecord');
-    if (controllerId < 0 || endpoints.length === 0 ||
-      new Set(endpoints.map(({ name }) => name)).size !== endpoints.length ||
-      new Set(features.map(({ name }) => name)).size !== features.length ||
-      endpoints.some(({ name, host, port, securityProtocol }) => name.length === 0 || host.length === 0 || port === 0 ||
-        securityProtocol < 0 || securityProtocol > 3) ||
-      features.some(({ name, minSupportedVersion, maxSupportedVersion }) => name.length === 0 ||
-        minSupportedVersion < 0 || maxSupportedVersion < minSupportedVersion)) {
-      throw new KafkaProtocolError('Kafka RegisterControllerRecord contains invalid controller metadata');
-    }
-    return { type: 'controller-registration', controllerId, incarnationId, zkMigrationReady, endpoints, features };
+function decodeBrokerRegistrationChangeRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version > 3) {
+    throw new KafkaProtocolError(`Kafka BrokerRegistrationChangeRecord uses unsupported version ${version}`);
   }
-
-  if (apiKey === unregisterControllerRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka UnregisterControllerRecord uses unsupported version ${version}`);
+  const brokerId = decoder.readInt32();
+  const brokerEpoch = decoder.readInt64();
+  const fields = decoder.readTaggedFields();
+  const readInt8Tag = (tag: number, label: string): number | undefined => {
+    const bytes = fields.get(tag);
+    if (!bytes) {
+      return undefined;
     }
-    const controllerId = decoder.readInt32();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka UnregisterControllerRecord');
-    if (controllerId < 0) {
-      throw new KafkaProtocolError('Kafka UnregisterControllerRecord contains an invalid controller ID');
-    }
-    return { type: 'unregister-controller', controllerId };
+    const input = new KafkaDecoder(bytes);
+    const value = input.readInt8();
+    input.expectEnd(`Kafka BrokerRegistrationChangeRecord ${label}`);
+    return value;
+  };
+  const fenced = readInt8Tag(0, 'fenced');
+  const inControlledShutdown = version >= 1 ? readInt8Tag(1, 'controlled shutdown') : undefined;
+  const logDirsTag = version >= 2 ? fields.get(2) : undefined;
+  const cordonedLogDirsTag = version >= 3 ? fields.get(3) : undefined;
+  const logDirs = logDirsTag
+    ? decodeUuidArray(logDirsTag, 'Kafka BrokerRegistrationChangeRecord log directories') ?? undefined
+    : undefined;
+  const cordonedLogDirs = cordonedLogDirsTag
+    ? decodeUuidArray(cordonedLogDirsTag, 'Kafka BrokerRegistrationChangeRecord cordoned log directories', true)
+    : undefined;
+  decoder.expectEnd('Kafka BrokerRegistrationChangeRecord');
+  if (brokerId < 0 || brokerEpoch < 0n ||
+    (fenced !== undefined && fenced !== -1 && fenced !== 0 && fenced !== 1) ||
+    (inControlledShutdown !== undefined && inControlledShutdown !== -1 && inControlledShutdown !== 0 &&
+      inControlledShutdown !== 1)) {
+    throw new KafkaProtocolError('Kafka BrokerRegistrationChangeRecord contains invalid broker metadata');
   }
+  return {
+    type: 'broker-registration-change',
+    brokerId,
+    brokerEpoch,
+    ...(fenced === undefined ? {} : { fenced: fenced as -1 | 0 | 1 }),
+    ...(inControlledShutdown === undefined ? {} : { inControlledShutdown: inControlledShutdown as -1 | 0 | 1 }),
+    ...(logDirs === undefined ? {} : { logDirs }),
+    ...(cordonedLogDirs === undefined ? {} : { cordonedLogDirs }),
+  };
+}
 
-  if (apiKey === configRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka ConfigRecord uses unsupported version ${version}`);
-    }
-    const resourceType = decoder.readInt8();
-    const topicName = decoder.readCompactString();
-    const name = decoder.readCompactString();
-    const value = decoder.readCompactNullableString();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka ConfigRecord');
-    if ((resourceType !== 2 && resourceType !== 16) || topicName.length === 0 || name.length === 0) {
-      throw new KafkaProtocolError('Kafka ConfigRecord has an unsupported resource type or empty name');
-    }
-    return resourceType === 2
-      ? { type: 'topic-config', topicName, name, value }
-      : { type: 'client-metrics-config', resourceName: topicName, name, value };
+function decodeControllerRegistrationRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka RegisterControllerRecord uses unsupported version ${version}`);
   }
-
-  if (apiKey === featureLevelRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka FeatureLevelRecord uses unsupported version ${version}`);
-    }
-    const name = decoder.readCompactString();
-    const featureLevel = decoder.readInt16();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka FeatureLevelRecord');
-    if (name.length === 0 || featureLevel < 0) {
-      throw new KafkaProtocolError('Kafka FeatureLevelRecord contains invalid feature metadata');
-    }
-    return { type: 'feature-level', name, featureLevel };
+  const controllerId = decoder.readInt32();
+  const incarnationId = readUuid(decoder);
+  const zkMigrationReady = decoder.readBoolean();
+  const endpoints = decoder.readCompactArray((input) => ({
+    name: input.readCompactString(),
+    host: input.readCompactString(),
+    port: input.readUInt16(),
+    securityProtocol: input.readInt16(),
+  }));
+  const features = decoder.readCompactArray((input) => ({
+    name: input.readCompactString(),
+    minSupportedVersion: input.readInt16(),
+    maxSupportedVersion: input.readInt16(),
+  }));
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka RegisterControllerRecord');
+  if (controllerId < 0 || endpoints.length === 0 ||
+    new Set(endpoints.map(({ name }) => name)).size !== endpoints.length ||
+    new Set(features.map(({ name }) => name)).size !== features.length ||
+    endpoints.some(({ name, host, port, securityProtocol }) => name.length === 0 || host.length === 0 || port === 0 ||
+      securityProtocol < 0 || securityProtocol > 3) ||
+    features.some(({ name, minSupportedVersion, maxSupportedVersion }) => name.length === 0 ||
+      minSupportedVersion < 0 || maxSupportedVersion < minSupportedVersion)) {
+    throw new KafkaProtocolError('Kafka RegisterControllerRecord contains invalid controller metadata');
   }
+  return { type: 'controller-registration', controllerId, incarnationId, zkMigrationReady, endpoints, features };
+}
 
-  if (apiKey === userScramCredentialRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka UserScramCredentialRecord uses unsupported version ${version}`);
-    }
-    const name = decoder.readCompactString();
-    const mechanism = decoder.readInt8();
-    const salt = decoder.readCompactBytes();
-    const storedKey = decoder.readCompactBytes();
-    const serverKey = decoder.readCompactBytes();
-    const iterations = decoder.readInt32();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka UserScramCredentialRecord');
-    const expectedKeyLength = mechanism === 1 ? 32 : mechanism === 2 ? 64 : 0;
-    if (name.length === 0 || expectedKeyLength === 0 || salt.byteLength === 0 ||
-      storedKey.byteLength !== expectedKeyLength || serverKey.byteLength !== expectedKeyLength ||
-      iterations < 4_096 || iterations > 16_384) {
-      throw new KafkaProtocolError('Kafka UserScramCredentialRecord contains invalid credentials');
-    }
-    return {
-      type: 'user-scram-credential',
-      name,
-      mechanism: mechanism as 1 | 2,
-      salt,
-      storedKey,
-      serverKey,
-      iterations,
-    };
+function decodeUnregisterControllerRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka UnregisterControllerRecord uses unsupported version ${version}`);
   }
-
-  if (apiKey === removeUserScramCredentialRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka RemoveUserScramCredentialRecord uses unsupported version ${version}`);
-    }
-    const name = decoder.readCompactString();
-    const mechanism = decoder.readInt8();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka RemoveUserScramCredentialRecord');
-    if (name.length === 0 || (mechanism !== 1 && mechanism !== 2)) {
-      throw new KafkaProtocolError('Kafka RemoveUserScramCredentialRecord contains invalid credentials');
-    }
-    return { type: 'remove-user-scram-credential', name, mechanism };
+  const controllerId = decoder.readInt32();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka UnregisterControllerRecord');
+  if (controllerId < 0) {
+    throw new KafkaProtocolError('Kafka UnregisterControllerRecord contains an invalid controller ID');
   }
+  return { type: 'unregister-controller', controllerId };
+}
 
-  if (apiKey === delegationTokenRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka DelegationTokenRecord uses unsupported version ${version}`);
-    }
-    const owner = decoder.readCompactString();
-    const requester = decoder.readCompactString();
-    const renewers = decoder.readCompactArray((input) => input.readCompactString());
-    const issueTimestamp = decoder.readInt64();
-    const maxTimestamp = decoder.readInt64();
-    const expirationTimestamp = decoder.readInt64();
-    const tokenId = decoder.readCompactString();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka DelegationTokenRecord');
-    if (!owner.includes(':') || !requester.includes(':') || renewers.some((renewer) => !renewer.includes(':')) ||
-      issueTimestamp < 0n || maxTimestamp < issueTimestamp || expirationTimestamp > maxTimestamp ||
-      tokenId.length === 0) {
-      throw new KafkaProtocolError('Kafka DelegationTokenRecord contains invalid token metadata');
-    }
-    return {
-      type: 'delegation-token',
-      owner,
-      requester,
-      renewers,
-      issueTimestamp,
-      maxTimestamp,
-      expirationTimestamp,
-      tokenId,
-    };
+function decodeConfigRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka ConfigRecord uses unsupported version ${version}`);
   }
-
-  if (apiKey === removeDelegationTokenRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka RemoveDelegationTokenRecord uses unsupported version ${version}`);
-    }
-    const tokenId = decoder.readCompactString();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka RemoveDelegationTokenRecord');
-    if (tokenId.length === 0) {
-      throw new KafkaProtocolError('Kafka RemoveDelegationTokenRecord has an empty token ID');
-    }
-    return { type: 'remove-delegation-token', tokenId };
+  const resourceType = decoder.readInt8();
+  const topicName = decoder.readCompactString();
+  const name = decoder.readCompactString();
+  const value = decoder.readCompactNullableString();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka ConfigRecord');
+  if ((resourceType !== 2 && resourceType !== 16) || topicName.length === 0 || name.length === 0) {
+    throw new KafkaProtocolError('Kafka ConfigRecord has an unsupported resource type or empty name');
   }
+  return resourceType === 2
+    ? { type: 'topic-config', topicName, name, value }
+    : { type: 'client-metrics-config', resourceName: topicName, name, value };
+}
 
-  if (apiKey === accessControlEntryRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka AccessControlEntryRecord uses unsupported version ${version}`);
-    }
-    const id = readUuid(decoder);
-    const resourceType = decoder.readInt8();
-    const resourceName = decoder.readCompactString();
-    const patternType = decoder.readInt8();
-    const principal = decoder.readCompactString();
-    const host = decoder.readCompactString();
-    const operation = decoder.readInt8();
-    const permissionType = decoder.readInt8();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka AccessControlEntryRecord');
-    if (resourceType < 2 || resourceType > 7 || resourceName.length === 0 ||
-      (patternType !== 3 && patternType !== 4) || !principal.includes(':') || host.length === 0 ||
-      operation < 2 || operation > 15 || (permissionType !== 2 && permissionType !== 3)) {
-      throw new KafkaProtocolError('Kafka AccessControlEntryRecord contains invalid ACL data');
-    }
-    return {
-      type: 'access-control-entry', id, resourceType, resourceName, patternType,
-      principal, host, operation, permissionType,
-    };
+function decodeFeatureLevelRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka FeatureLevelRecord uses unsupported version ${version}`);
   }
-
-  if (apiKey === removeAccessControlEntryRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka RemoveAccessControlEntryRecord uses unsupported version ${version}`);
-    }
-    const id = readUuid(decoder);
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka RemoveAccessControlEntryRecord');
-    return { type: 'remove-access-control-entry', id };
+  const name = decoder.readCompactString();
+  const featureLevel = decoder.readInt16();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka FeatureLevelRecord');
+  if (name.length === 0 || featureLevel < 0) {
+    throw new KafkaProtocolError('Kafka FeatureLevelRecord contains invalid feature metadata');
   }
+  return { type: 'feature-level', name, featureLevel };
+}
 
-  if (apiKey === clientQuotaRecordType) {
-    if (version !== 0) {
-      throw new KafkaProtocolError(`Kafka ClientQuotaRecord uses unsupported version ${version}`);
-    }
-    const entity = decoder.readCompactArray((input) => ({
-      entityType: input.readCompactString(),
-      entityName: input.readCompactNullableString(),
-    }));
-    const key = decoder.readCompactString();
-    const value = decoder.readFloat64();
-    const remove = decoder.readBoolean();
-    decoder.readTaggedFields();
-    decoder.expectEnd('Kafka ClientQuotaRecord');
-    const entityTypes = new Set(entity.map(({ entityType }) => entityType));
-    if (entity.length === 0 || entity.length > 2 || entity.some(({ entityType, entityName }) =>
-      entityType.length === 0 || entityName === '' || entityTypes.size !== entity.length) ||
-      key.length === 0 || !Number.isFinite(value)) {
-      throw new KafkaProtocolError('Kafka ClientQuotaRecord contains invalid quota metadata');
-    }
-    return { type: 'client-quota', entity, key, value, remove };
+function decodeUserScramCredentialRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka UserScramCredentialRecord uses unsupported version ${version}`);
   }
-
-  if (apiKey === partitionChangeRecordType) {
-    if (version > latestPartitionRecordVersion) {
-      throw new KafkaProtocolError(`Kafka PartitionChangeRecord uses unsupported version ${version}`);
+  const name = decoder.readCompactString();
+  const mechanism = decoder.readInt8();
+  const salt = decoder.readCompactBytes();
+  const storedKey = decoder.readCompactBytes();
+  const serverKey = decoder.readCompactBytes();
+  const iterations = decoder.readInt32();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka UserScramCredentialRecord');
+    let expectedKeyLength = 0;
+    if (mechanism === 1) {
+      expectedKeyLength = 32;
+    } else if (mechanism === 2) {
+      expectedKeyLength = 64;
     }
-    const partitionId = decoder.readInt32();
-    const topicId = readUuid(decoder);
-    const fields = decoder.readTaggedFields();
-    let isr: readonly number[] | null = null;
-    let leader = -2;
-    let leaderRecoveryState = -1;
-    const isrTag = fields.get(0);
-    if (isrTag) {
-      const input = new KafkaDecoder(isrTag);
-      isr = input.readCompactArray((tagged) => tagged.readInt32(), true);
-      input.expectEnd('Kafka PartitionChangeRecord ISR');
-    }
-    const leaderTag = fields.get(1);
-    if (leaderTag) {
-      const input = new KafkaDecoder(leaderTag);
-      leader = input.readInt32();
-      input.expectEnd('Kafka PartitionChangeRecord leader');
-    }
-    const readReplicaTag = (tag: number, label: string): readonly number[] | null => {
-      const value = fields.get(tag);
-      if (!value) {
-        return null;
-      }
-      const input = new KafkaDecoder(value);
-      const result = input.readCompactArray((nested) => nested.readInt32(), true);
-      input.expectEnd(`Kafka PartitionChangeRecord ${label}`);
-      return result;
-    };
-    const replicas = readReplicaTag(2, 'replicas');
-    const removingReplicas = readReplicaTag(3, 'removing replicas');
-    const addingReplicas = readReplicaTag(4, 'adding replicas');
-    const eligibleLeaderReplicas = readReplicaTag(6, 'eligible leader replicas');
-    const lastKnownElr = readReplicaTag(7, 'last known ELR');
-    const directoriesTag = version >= 1 ? fields.get(8) : undefined;
-    const directories = directoriesTag
-      ? decodeUuidArray(directoriesTag, 'Kafka PartitionChangeRecord directories', true)
-      : undefined;
-    const recoveryStateTag = fields.get(5);
-    if (recoveryStateTag) {
-      const input = new KafkaDecoder(recoveryStateTag);
-      leaderRecoveryState = input.readInt8();
-      input.expectEnd('Kafka PartitionChangeRecord leader recovery state');
-    }
-    decoder.expectEnd('Kafka PartitionChangeRecord');
-    if (partitionId < 0 || (isr !== null && isr.length > maximumMetadataCollectionLength) ||
-      (replicas !== null && replicas.length > maximumMetadataCollectionLength) ||
-      (removingReplicas !== null && removingReplicas.length > maximumMetadataCollectionLength) ||
-      (addingReplicas !== null && addingReplicas.length > maximumMetadataCollectionLength) ||
-      (directories !== undefined && directories !== null && directories.length > maximumMetadataCollectionLength) ||
-      (eligibleLeaderReplicas !== null && eligibleLeaderReplicas.length > maximumMetadataCollectionLength) ||
-      (lastKnownElr !== null && lastKnownElr.length > maximumMetadataCollectionLength) || leader < -2 ||
-      (leaderRecoveryState !== -1 && leaderRecoveryState !== 0 && leaderRecoveryState !== 1)) {
-      throw new KafkaProtocolError('Kafka PartitionChangeRecord contains invalid partition metadata');
-    }
-    return {
-      type: 'partition-change',
-      partitionId,
-      topicId,
-      isr,
-      leader,
-      replicas,
-      removingReplicas,
-      addingReplicas,
-      leaderRecoveryState,
-      ...(directories === undefined ? {} : { directories }),
-      eligibleLeaderReplicas,
-      lastKnownElr,
-    };
+  if (name.length === 0 || expectedKeyLength === 0 || salt.byteLength === 0 ||
+    storedKey.byteLength !== expectedKeyLength || serverKey.byteLength !== expectedKeyLength ||
+    iterations < 4_096 || iterations > 16_384) {
+    throw new KafkaProtocolError('Kafka UserScramCredentialRecord contains invalid credentials');
   }
+  return {
+    type: 'user-scram-credential',
+    name,
+    mechanism: mechanism as 1 | 2,
+    salt,
+    storedKey,
+    serverKey,
+    iterations,
+  };
+}
 
+function decodeRemoveUserScramCredentialRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka RemoveUserScramCredentialRecord uses unsupported version ${version}`);
+  }
+  const name = decoder.readCompactString();
+  const mechanism = decoder.readInt8();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka RemoveUserScramCredentialRecord');
+  if (name.length === 0 || (mechanism !== 1 && mechanism !== 2)) {
+    throw new KafkaProtocolError('Kafka RemoveUserScramCredentialRecord contains invalid credentials');
+  }
+  return { type: 'remove-user-scram-credential', name, mechanism };
+}
+
+function decodeDelegationTokenRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka DelegationTokenRecord uses unsupported version ${version}`);
+  }
+  const owner = decoder.readCompactString();
+  const requester = decoder.readCompactString();
+  const renewers = decoder.readCompactArray((input) => input.readCompactString());
+  const issueTimestamp = decoder.readInt64();
+  const maxTimestamp = decoder.readInt64();
+  const expirationTimestamp = decoder.readInt64();
+  const tokenId = decoder.readCompactString();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka DelegationTokenRecord');
+  if (!owner.includes(':') || !requester.includes(':') || renewers.some((renewer) => !renewer.includes(':')) ||
+    issueTimestamp < 0n || maxTimestamp < issueTimestamp || expirationTimestamp > maxTimestamp ||
+    tokenId.length === 0) {
+    throw new KafkaProtocolError('Kafka DelegationTokenRecord contains invalid token metadata');
+  }
+  return {
+    type: 'delegation-token',
+    owner,
+    requester,
+    renewers,
+    issueTimestamp,
+    maxTimestamp,
+    expirationTimestamp,
+    tokenId,
+  };
+}
+
+function decodeRemoveDelegationTokenRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka RemoveDelegationTokenRecord uses unsupported version ${version}`);
+  }
+  const tokenId = decoder.readCompactString();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka RemoveDelegationTokenRecord');
+  if (tokenId.length === 0) {
+    throw new KafkaProtocolError('Kafka RemoveDelegationTokenRecord has an empty token ID');
+  }
+  return { type: 'remove-delegation-token', tokenId };
+}
+
+function decodeAccessControlEntryRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka AccessControlEntryRecord uses unsupported version ${version}`);
+  }
+  const id = readUuid(decoder);
+  const resourceType = decoder.readInt8();
+  const resourceName = decoder.readCompactString();
+  const patternType = decoder.readInt8();
+  const principal = decoder.readCompactString();
+  const host = decoder.readCompactString();
+  const operation = decoder.readInt8();
+  const permissionType = decoder.readInt8();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka AccessControlEntryRecord');
+  if (resourceType < 2 || resourceType > 7 || resourceName.length === 0 ||
+    (patternType !== 3 && patternType !== 4) || !principal.includes(':') || host.length === 0 ||
+    operation < 2 || operation > 15 || (permissionType !== 2 && permissionType !== 3)) {
+    throw new KafkaProtocolError('Kafka AccessControlEntryRecord contains invalid ACL data');
+  }
+  return {
+    type: 'access-control-entry', id, resourceType, resourceName, patternType,
+    principal, host, operation, permissionType,
+  };
+}
+
+function decodeRemoveAccessControlEntryRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka RemoveAccessControlEntryRecord uses unsupported version ${version}`);
+  }
+  const id = readUuid(decoder);
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka RemoveAccessControlEntryRecord');
+  return { type: 'remove-access-control-entry', id };
+}
+
+function decodeClientQuotaRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka ClientQuotaRecord uses unsupported version ${version}`);
+  }
+  const entity = decoder.readCompactArray((input) => ({
+    entityType: input.readCompactString(),
+    entityName: input.readCompactNullableString(),
+  }));
+  const key = decoder.readCompactString();
+  const value = decoder.readFloat64();
+  const remove = decoder.readBoolean();
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka ClientQuotaRecord');
+  const entityTypes = new Set(entity.map(({ entityType }) => entityType));
+  if (entity.length === 0 || entity.length > 2 || entity.some(({ entityType, entityName }) =>
+    entityType.length === 0 || entityName === '' || entityTypes.size !== entity.length) ||
+    key.length === 0 || !Number.isFinite(value)) {
+    throw new KafkaProtocolError('Kafka ClientQuotaRecord contains invalid quota metadata');
+  }
+  return { type: 'client-quota', entity, key, value, remove };
+}
+
+type MetadataTaggedFields = ReadonlyMap<number, Uint8Array>;
+
+function readTaggedNullableInt32Array(fields: MetadataTaggedFields, tag: number, label: string): readonly number[] | null {
+  const value = fields.get(tag);
+  if (!value) {
+    return null;
+  }
+  const input = new KafkaDecoder(value);
+  const result = input.readCompactArray((nested) => nested.readInt32(), true);
+  input.expectEnd(`Kafka PartitionChangeRecord ${label}`);
+  return result;
+}
+
+function readTaggedInt32OrDefault(fields: MetadataTaggedFields, tag: number, label: string, fallback: number): number {
+  const value = fields.get(tag);
+  if (!value) {
+    return fallback;
+  }
+  const input = new KafkaDecoder(value);
+  const result = input.readInt32();
+  input.expectEnd(`Kafka PartitionChangeRecord ${label}`);
+  return result;
+}
+
+function readTaggedInt8OrDefault(fields: MetadataTaggedFields, tag: number, label: string, fallback: number): number {
+  const value = fields.get(tag);
+  if (!value) {
+    return fallback;
+  }
+  const input = new KafkaDecoder(value);
+  const result = input.readInt8();
+  input.expectEnd(`Kafka PartitionChangeRecord ${label}`);
+  return result;
+}
+
+function readPartitionChangeDirectories(fields: MetadataTaggedFields, version: number): readonly string[] | null | undefined {
+  if (version < 1) {
+    return undefined;
+  }
+  const value = fields.get(8);
+  if (!value) {
+    return undefined;
+  }
+  return decodeUuidArray(value, 'Kafka PartitionChangeRecord directories', true);
+}
+
+interface PartitionChangeRecordMetadata {
+  readonly partitionId: number;
+  readonly isr: readonly number[] | null;
+  readonly leader: number;
+  readonly leaderRecoveryState: number;
+  readonly replicas: readonly number[] | null;
+  readonly removingReplicas: readonly number[] | null;
+  readonly addingReplicas: readonly number[] | null;
+  readonly directories: readonly string[] | null | undefined;
+  readonly eligibleLeaderReplicas: readonly number[] | null;
+  readonly lastKnownElr: readonly number[] | null;
+}
+
+function exceedsMetadataCollectionLimit(values: readonly unknown[] | null | undefined): boolean {
+  return values !== null && values !== undefined && values.length > maximumMetadataCollectionLength;
+}
+
+function hasInvalidPartitionChangeMetadata(record: PartitionChangeRecordMetadata): boolean {
+  return record.partitionId < 0 || exceedsMetadataCollectionLimit(record.isr) ||
+    exceedsMetadataCollectionLimit(record.replicas) || exceedsMetadataCollectionLimit(record.removingReplicas) ||
+    exceedsMetadataCollectionLimit(record.addingReplicas) || exceedsMetadataCollectionLimit(record.directories) ||
+    exceedsMetadataCollectionLimit(record.eligibleLeaderReplicas) || exceedsMetadataCollectionLimit(record.lastKnownElr) ||
+    record.leader < -2 || (record.leaderRecoveryState !== -1 && record.leaderRecoveryState !== 0 &&
+      record.leaderRecoveryState !== 1);
+}
+
+function decodePartitionChangeRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version > latestPartitionRecordVersion) {
+    throw new KafkaProtocolError(`Kafka PartitionChangeRecord uses unsupported version ${version}`);
+  }
+  const partitionId = decoder.readInt32();
+  const topicId = readUuid(decoder);
+  const fields = decoder.readTaggedFields();
+  const isr = readTaggedNullableInt32Array(fields, 0, 'ISR');
+  const leader = readTaggedInt32OrDefault(fields, 1, 'leader', -2);
+  const replicas = readTaggedNullableInt32Array(fields, 2, 'replicas');
+  const removingReplicas = readTaggedNullableInt32Array(fields, 3, 'removing replicas');
+  const addingReplicas = readTaggedNullableInt32Array(fields, 4, 'adding replicas');
+  const leaderRecoveryState = readTaggedInt8OrDefault(fields, 5, 'leader recovery state', -1);
+  const eligibleLeaderReplicas = readTaggedNullableInt32Array(fields, 6, 'eligible leader replicas');
+  const lastKnownElr = readTaggedNullableInt32Array(fields, 7, 'last known ELR');
+  const directories = readPartitionChangeDirectories(fields, version);
+  decoder.expectEnd('Kafka PartitionChangeRecord');
+  const record = {
+    partitionId,
+    isr,
+    leader,
+    leaderRecoveryState,
+    replicas,
+    removingReplicas,
+    addingReplicas,
+    directories,
+    eligibleLeaderReplicas,
+    lastKnownElr,
+  };
+  if (hasInvalidPartitionChangeMetadata(record)) {
+    throw new KafkaProtocolError('Kafka PartitionChangeRecord contains invalid partition metadata');
+  }
+  return {
+    type: 'partition-change',
+    partitionId,
+    topicId,
+    isr,
+    leader,
+    replicas,
+    removingReplicas,
+    addingReplicas,
+    leaderRecoveryState,
+    ...(directories === undefined ? {} : { directories }),
+    eligibleLeaderReplicas,
+    lastKnownElr,
+  };
+}
+
+function decodePartitionRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
   if (version > latestPartitionRecordVersion) {
     throw new KafkaProtocolError(`Kafka PartitionRecord uses unsupported version ${version}`);
   }
@@ -1091,4 +1190,41 @@ export function decodeKafkaMetadataRecord(bytes: Uint8Array): KafkaMetadataRecor
     eligibleLeaderReplicas,
     lastKnownElr,
   };
+}
+
+const metadataRecordDecoders: ReadonlyMap<number, MetadataRecordDecoder> = new Map([
+  [topicRecordType, decodeTopicRecord],
+  [removeTopicRecordType, decodeRemoveTopicRecord],
+  [unregisterBrokerRecordType, decodeUnregisterBrokerRecord],
+  [producerIdsRecordType, decodeProducerIdsRecord],
+  [brokerRegistrationRecordType, decodeBrokerRegistrationRecord],
+  [brokerRegistrationChangeRecordType, decodeBrokerRegistrationChangeRecord],
+  [controllerRegistrationRecordType, decodeControllerRegistrationRecord],
+  [unregisterControllerRecordType, decodeUnregisterControllerRecord],
+  [configRecordType, decodeConfigRecord],
+  [featureLevelRecordType, decodeFeatureLevelRecord],
+  [userScramCredentialRecordType, decodeUserScramCredentialRecord],
+  [removeUserScramCredentialRecordType, decodeRemoveUserScramCredentialRecord],
+  [delegationTokenRecordType, decodeDelegationTokenRecord],
+  [removeDelegationTokenRecordType, decodeRemoveDelegationTokenRecord],
+  [accessControlEntryRecordType, decodeAccessControlEntryRecord],
+  [removeAccessControlEntryRecordType, decodeRemoveAccessControlEntryRecord],
+  [clientQuotaRecordType, decodeClientQuotaRecord],
+  [partitionChangeRecordType, decodePartitionChangeRecord],
+  [partitionRecordType, decodePartitionRecord],
+]);
+
+export function decodeKafkaMetadataRecord(bytes: Uint8Array): KafkaMetadataRecord {
+  const decoder = new KafkaDecoder(bytes);
+  const frameVersion = decoder.readUnsignedVarInt();
+  if (frameVersion !== metadataFrameVersion) {
+    throw new KafkaProtocolError(`Kafka metadata record uses unsupported frame version ${frameVersion}`);
+  }
+  const apiKey = decoder.readUnsignedVarInt();
+  const version = decoder.readUnsignedVarInt();
+  const decode = metadataRecordDecoders.get(apiKey);
+  if (!decode) {
+    throw new KafkaProtocolError(`Kafka metadata record uses unsupported type ${apiKey}`);
+  }
+  return decode(decoder, version);
 }

@@ -131,6 +131,20 @@ export interface KafkaGroupSubscription {
   readonly topics: readonly string[];
 }
 
+export interface KafkaConsumerSubscriptionDetails extends KafkaGroupSubscription {
+  readonly version: number;
+  readonly userData: Uint8Array | null;
+  readonly ownedPartitions: readonly KafkaTopicPartitions[];
+  readonly generationId: number | null;
+  readonly rackId: string | null;
+}
+
+export interface KafkaConsumerAssignmentDetails {
+  readonly version: number;
+  readonly topics: readonly KafkaTopicPartitions[];
+  readonly userData: Uint8Array | null;
+}
+
 export interface KafkaLeaveGroupMember {
   readonly memberId: string;
   readonly groupInstanceId?: string | null;
@@ -468,35 +482,62 @@ export function encodeConsumerSubscriptionV0(topics: readonly string[]): Uint8Ar
 }
 
 export function decodeConsumerSubscription(bytes: Uint8Array): KafkaGroupSubscription {
+  const { topics } = decodeConsumerSubscriptionDetails(bytes);
+  return { topics };
+}
+
+export function decodeConsumerSubscriptionDetails(bytes: Uint8Array): KafkaConsumerSubscriptionDetails {
   const decoder = new KafkaDecoder(bytes);
   const version = decoder.readInt16();
   if (version < 0 || version > 3) {
     throw new KafkaProtocolError(`Unsupported consumer subscription version ${version}`);
   }
   const topics = decoder.readArray((input) => input.readString());
-  decoder.readNullableBytes();
+  const userData = decoder.readNullableBytes();
+  let ownedPartitions: KafkaTopicPartitions[] = [];
   if (version >= 1) {
-    decoder.readArray((input) => {
-      input.readString();
-      return input.readArray((partition) => partition.readInt32());
+    const decodedOwnedPartitions = decoder.readArray((input) => {
+      const topic = input.readString();
+      const partitions = input.readArray((partition) => partition.readInt32());
+      if (!partitions) {
+        throw new KafkaProtocolError('Consumer subscription has a null owned partition list');
+      }
+      return { topic, partitions };
     });
+    if (!decodedOwnedPartitions) {
+      throw new KafkaProtocolError('Consumer subscription has a null owned partition collection');
+    }
+    ownedPartitions = decodedOwnedPartitions;
   }
+  let generationId: number | null = null;
   if (version >= 2) {
-    decoder.readInt32();
+    generationId = decoder.readInt32();
   }
+  let rackId: string | null = null;
   if (version >= 3) {
-    decoder.readNullableString();
+    rackId = decoder.readNullableString();
   }
   decoder.expectEnd('consumer subscription');
   if (!topics) {
     throw new KafkaProtocolError('Consumer subscription has a null topic list');
   }
-  return { topics };
+  return { version, topics, userData, ownedPartitions, generationId, rackId };
 }
 
 export function encodeConsumerAssignmentV0(topics: readonly KafkaTopicPartitions[]): Uint8Array {
+  return encodeConsumerAssignment(0, topics);
+}
+
+export function encodeConsumerAssignment(
+  version: number,
+  topics: readonly KafkaTopicPartitions[],
+  userData: Uint8Array | null = null,
+): Uint8Array {
+  if (!Number.isInteger(version) || version < 0 || version > 3) {
+    throw new KafkaProtocolError(`Unsupported consumer assignment version ${version}`);
+  }
   return new KafkaEncoder()
-    .writeInt16(0)
+    .writeInt16(version)
     .writeArray(topics, (topic, output) => {
       output.writeString(topic.topic)
         .writeArray(topic.partitions, (partition, partitionOutput) => {
@@ -506,11 +547,15 @@ export function encodeConsumerAssignmentV0(topics: readonly KafkaTopicPartitions
           partitionOutput.writeInt32(partition);
         });
     })
-    .writeNullableBytes(null)
+    .writeNullableBytes(userData)
     .toUint8Array();
 }
 
 export function decodeConsumerAssignment(bytes: Uint8Array): readonly KafkaTopicPartitions[] {
+  return decodeConsumerAssignmentDetails(bytes).topics;
+}
+
+export function decodeConsumerAssignmentDetails(bytes: Uint8Array): KafkaConsumerAssignmentDetails {
   const decoder = new KafkaDecoder(bytes);
   const version = decoder.readInt16();
   if (version < 0 || version > 3) {
@@ -520,7 +565,7 @@ export function decodeConsumerAssignment(bytes: Uint8Array): readonly KafkaTopic
     topic: input.readString(),
     partitions: input.readArray((partition) => partition.readInt32()),
   }));
-  decoder.readNullableBytes();
+  const userData = decoder.readNullableBytes();
   decoder.expectEnd('consumer assignment');
   if (!topics) {
     throw new KafkaProtocolError('Consumer assignment has a null topic list');
@@ -530,7 +575,7 @@ export function decodeConsumerAssignment(bytes: Uint8Array): readonly KafkaTopic
       throw new KafkaProtocolError('Consumer assignment contains a negative partition');
     }
   }
-  return topics;
+  return { version, topics, userData };
 }
 
 export const joinGroupApiMinVersion = 0;
@@ -1030,9 +1075,12 @@ export function encodeLeaveGroupRequest(apiVersion: number, options: {
     }
   };
   if (apiVersion < 3) {
-    const member = options.memberId !== undefined
-      ? { memberId: options.memberId }
-      : members?.length === 1 ? members[0] : undefined;
+    let member: KafkaLeaveGroupMember | undefined;
+    if (options.memberId !== undefined) {
+      member = { memberId: options.memberId };
+    } else if (members?.length === 1) {
+      member = members[0];
+    }
     if (!member || (members && members.length !== 1)) {
       throw new KafkaProtocolError(`LeaveGroup v${apiVersion} requires exactly one member`);
     }
@@ -1108,9 +1156,10 @@ export function encodeLeaveGroupResponse(apiVersion: number, response: {
     encoder.writeInt32(throttleTimeMs);
   }
   if (apiVersion < 3) {
-    const errorCode = response.errorCode !== 0
-      ? response.errorCode
-      : members.length === 1 ? members[0]!.errorCode : 0;
+    let errorCode = response.errorCode;
+    if (errorCode === 0 && members.length === 1) {
+      errorCode = members[0]!.errorCode;
+    }
     return encoder.writeInt16(errorCode).toUint8Array();
   }
   const flexible = apiVersion >= 4;

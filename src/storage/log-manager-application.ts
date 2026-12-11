@@ -1,0 +1,943 @@
+import { type KafkaBootstrapVoter, type KafkaBrokerRegistrationRecord, type KafkaCommittedTopicMetadata, type KafkaControllerRegistrationRecord, KafkaMetadataCommitTimeoutError, type KafkaMetadataRecord, type KafkaPartitionChangeRecord, type KafkaPartitionLog, type KafkaPartitionLogRuntimeConfig, type KafkaPartitionRecord, KafkaProtocolError, type PersistedMetadata, type PersistedMetadataV1, access, clientQuotaRecordKey, compactCommittedHistory, defaultLogDeleteRetentionMs, defaultLogRetentionBytes, defaultLogRetentionMs, defaultLogSegmentBytes, defaultLogSegmentMs, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, defaultRetentionCheckIntervalMs, emitKafkaLog, encodeKafkaMetadataRecord, encodeRecordBatch, generateKafkaUuid, internalTopicsWithDefaultCompaction, internalTopicsWithoutDeleteRetention, join, kafka44SnapshotFeatureLevels, legacyMetadataFile, maxProducerId, open, parsePersistedMetadata, readFile, rename, scramCredentialKey, topicCleanupPolicies, topicConfigDouble, topicConfigInt32, topicConfigInt64, unassignedDirectoryId, validateKafkaBootstrapVoters, validateTopicName } from './log-manager-internal.js';
+import { KafkaLogManagerRecovery } from './log-manager-recovery.js';
+
+function isNoPartitionChange(record: KafkaPartitionChangeRecord): boolean {
+  return record.isr === null && record.leader === -2 &&
+    (record.replicas === undefined || record.replicas === null) &&
+    (record.directories === undefined || record.directories === null) &&
+    (record.removingReplicas === undefined || record.removingReplicas === null) &&
+    (record.addingReplicas === undefined || record.addingReplicas === null) &&
+    (record.leaderRecoveryState === undefined || record.leaderRecoveryState === -1) &&
+    (record.eligibleLeaderReplicas === undefined || record.eligibleLeaderReplicas === null) &&
+    (record.lastKnownElr === undefined || record.lastKnownElr === null);
+}
+
+function isValidReplicaList(values: readonly number[] | null): boolean {
+  return values === null || (new Set(values).size === values.length &&
+    values.every((replica) => Number.isSafeInteger(replica) && replica >= 0));
+}
+
+function hasValidReplicaSets(
+  replicas: readonly number[],
+  directories: readonly (string | null)[],
+  isr: readonly number[],
+  addingReplicas: readonly number[],
+  removingReplicas: readonly number[],
+): boolean {
+  return new Set(replicas).size === replicas.length && replicas.length > 0 &&
+    replicas.every((replica) => Number.isSafeInteger(replica) && replica >= 0) &&
+    (directories.length === 0 || directories.length === replicas.length) &&
+    new Set(isr).size === isr.length && isr.length <= replicas.length &&
+    isr.every((replica) => replicas.includes(replica)) &&
+    new Set(addingReplicas).size === addingReplicas.length &&
+    addingReplicas.every((replica) => replicas.includes(replica)) &&
+    new Set(removingReplicas).size === removingReplicas.length &&
+    removingReplicas.every((replica) => replicas.includes(replica)) &&
+    addingReplicas.every((replica) => !removingReplicas.includes(replica));
+}
+
+function hasValidLeaderAndEpoch(
+  leader: number,
+  isr: readonly number[],
+  record: KafkaPartitionChangeRecord,
+  current: KafkaPartitionRecord,
+): boolean {
+  return (leader === -1 || isr.includes(leader)) && leader >= -1 &&
+    current.partitionEpoch !== 0x7fff_ffff &&
+    (record.leader === -2 || current.leaderEpoch !== 0x7fff_ffff) &&
+    (record.leaderRecoveryState === undefined || record.leaderRecoveryState === -1 ||
+      record.leaderRecoveryState === 0 || record.leaderRecoveryState === 1);
+}
+
+function createUpdatedPartitionRecord(
+  record: KafkaPartitionChangeRecord,
+  current: KafkaPartitionRecord,
+  topicName: string,
+): KafkaPartitionRecord {
+  const isr = record.isr ?? current.isr;
+  const leader = record.leader === -2 ? current.leader : record.leader;
+  const replicas = record.replicas ?? current.replicas;
+  const directories = record.directories ?? current.directories;
+  const removingReplicas = record.removingReplicas ?? current.removingReplicas;
+  const addingReplicas = record.addingReplicas ?? current.addingReplicas;
+  const eligibleLeaderReplicas = record.eligibleLeaderReplicas ?? current.eligibleLeaderReplicas;
+  const lastKnownElr = record.lastKnownElr ?? current.lastKnownElr;
+  if (isNoPartitionChange(record) ||
+    !hasValidReplicaSets(replicas, directories, isr, addingReplicas, removingReplicas) ||
+    !isValidReplicaList(eligibleLeaderReplicas) || !isValidReplicaList(lastKnownElr) ||
+    !hasValidLeaderAndEpoch(leader, isr, record, current)) {
+    throw new KafkaProtocolError(`Kafka metadata log contains an invalid partition change for ${topicName}-${record.partitionId}`);
+  }
+  return {
+    ...current,
+    replicas,
+    directories,
+    isr,
+    addingReplicas,
+    removingReplicas,
+    leader,
+    eligibleLeaderReplicas,
+    lastKnownElr,
+    leaderRecoveryState: record.leaderRecoveryState === undefined || record.leaderRecoveryState === -1
+      ? current.leaderRecoveryState
+      : record.leaderRecoveryState,
+    leaderEpoch: current.leaderEpoch + (record.leader === -2 ? 0 : 1),
+    partitionEpoch: current.partitionEpoch + 1,
+  };
+}
+
+function isValidNewPartition(record: KafkaPartitionRecord): boolean {
+  return record.replicas.length <= 1_000_000 && record.isr.length <= record.replicas.length &&
+    (record.directories.length === 0 || record.directories.length === record.replicas.length) &&
+    (record.leader === -1 || record.replicas.includes(record.leader)) &&
+    record.replicas.every((replica) => Number.isSafeInteger(replica) && replica >= 0) &&
+    record.isr.every((replica) => record.replicas.includes(replica));
+}
+
+export abstract class KafkaLogManagerApplication extends KafkaLogManagerRecovery {
+    /** @internal */
+  protected override async rebuildMetadataState(): Promise<void> {
+    const currentLogs = [...this.topics.values()].flat()
+      .filter((log): log is KafkaPartitionLog => log !== undefined);
+    await Promise.all(currentLogs.map((log) => log.close()));
+    this.topics.clear();
+    this.topicLogIds.clear();
+    this.topicIds.clear();
+    this.topicNamesById.clear();
+    this.partitionCounts.clear();
+    this.partitionMetadata.clear();
+    this.topicMetadataEndOffsets.clear();
+    this.topicConfigs.clear();
+    this.clientMetricsConfigHistory.clear();
+    this.scramCredentialHistory.clear();
+    this.aclHistory.clear();
+    this.clientQuotaHistory.clear();
+    this.clientQuotaRecordsCache = undefined;
+    this.delegationTokenHistory.clear();
+    this.brokerRegistrationState.clear();
+    this.brokerRegistrationHistory.clear();
+    this.controllerRegistrationHistory.clear();
+    this.featureLevelsBaseValue.clear();
+    for (const [name, featureLevel] of kafka44SnapshotFeatureLevels) {
+      this.featureLevelsBaseValue.set(name, featureLevel);
+    }
+    this.featureLevelHistory.clear();
+    this.featureLevelsEpochBaseValue = 0n;
+    this.pendingTopicDeletes.clear();
+    this.nextProducerIdValue = 0n;
+    this.committedMetadataViewOffset = 0n;
+    this.metadataSnapshotValue = undefined;
+    await this.replayMetadataLog(this.metadataLog as KafkaPartitionLog);
+    const snapshotOffset = this.currentMetadataSnapshotEndOffset();
+    this.committedMetadataViewOffset = this.metadataLogHighWatermarkValue > snapshotOffset
+      ? this.metadataLogHighWatermarkValue
+      : snapshotOffset;
+    this.compactCommittedMetadataHistories();
+    await this.openLocalTopicPartitions();
+  }
+
+    /** @internal */
+  protected override currentMetadataSnapshotEndOffset(): bigint {
+    return this.metadataSnapshotValue?.endOffset ?? 0n;
+  }
+
+    /** @internal */
+  protected override async readLegacyMetadata(): Promise<PersistedMetadataV1 | PersistedMetadata | undefined> {
+    const metadataPath = join(this.options.logDirectory, legacyMetadataFile);
+    let contents: string;
+    try {
+      contents = await readFile(metadataPath, 'utf8');
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+        return undefined;
+      }
+      throw new KafkaProtocolError(`Kafka metadata at ${metadataPath} could not be read`, { cause });
+    }
+    let rawMetadata: unknown;
+    try {
+      rawMetadata = JSON.parse(contents) as unknown;
+    } catch (cause) {
+      throw new KafkaProtocolError(`Kafka metadata at ${metadataPath} has invalid JSON`, { cause });
+    }
+    const metadata = parsePersistedMetadata(rawMetadata, metadataPath);
+    if (metadata.version === 2 && metadata.clusterId !== this.identity.clusterId) {
+      throw new KafkaProtocolError(`Kafka metadata at ${metadataPath} has a different cluster ID than meta.properties`);
+    }
+    return metadata;
+  }
+
+    /** @internal */
+  protected override async archiveLegacyMetadata(): Promise<void> {
+    const metadataPath = join(this.options.logDirectory, legacyMetadataFile);
+    const archivePath = `${metadataPath}.migrated`;
+    let archiveExists = false;
+    try {
+      await access(archivePath);
+      archiveExists = true;
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw cause;
+      }
+    }
+    if (archiveExists) {
+      throw new KafkaProtocolError(`Kafka metadata archive already exists at ${archivePath}`);
+    }
+    await rename(metadataPath, archivePath);
+    const directory = await open(this.options.logDirectory, 'r');
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
+  }
+
+    /** @internal */
+  protected override buildTopicRecords(
+    name: string,
+    partitionCount: number,
+    replicationFactor = this.options.defaultReplicationFactor ?? 1,
+    assignments?: readonly (readonly number[])[],
+    topicConfigs?: ReadonlyMap<string, string>,
+  ): KafkaMetadataRecord[] {
+    const topicId = generateKafkaUuid();
+    return [
+      { type: 'topic', name, topicId },
+      ...this.buildPartitionRecords(topicId, 0, partitionCount, replicationFactor, assignments),
+      ...[...(topicConfigs ?? new Map())].map(([configName, value]) => ({
+        type: 'topic-config' as const,
+        topicName: name,
+        name: configName,
+        value,
+      })),
+    ];
+  }
+
+    /** @internal */
+  protected override buildPartitionRecords(
+    topicId: string,
+    startPartitionId: number,
+    partitionCount: number,
+    replicationFactor: number,
+    assignments?: readonly (readonly number[])[],
+  ): KafkaPartitionRecord[] {
+    const records: KafkaPartitionRecord[] = [];
+    const brokerIds = this.options.brokerIds ?? [this.options.nodeId];
+    for (let index = 0; index < partitionCount; index += 1) {
+      const partitionId = startPartitionId + index;
+      const startIndex = partitionId % brokerIds.length;
+      const replicas = assignments?.[index] ?? Array.from({ length: replicationFactor }, (_, replicaIndex) =>
+        brokerIds[(startIndex + replicaIndex) % brokerIds.length] as number);
+      const directories = replicas.map((brokerId) => {
+        if (brokerId === this.identity.nodeId) {
+          const localDirectory = this.storageDirectories[partitionId % this.storageDirectories.length];
+          if (!localDirectory) {
+            throw new KafkaProtocolError('Kafka broker has no configured log directories');
+          }
+          return localDirectory.directoryId;
+        }
+        return unassignedDirectoryId;
+      });
+      records.push({
+        type: 'partition',
+        partitionId,
+        topicId,
+        replicas,
+        isr: replicas,
+        removingReplicas: [],
+        addingReplicas: [],
+        leader: replicas[0] as number,
+        leaderRecoveryState: 0,
+        leaderEpoch: this.leaderEpochValue,
+        partitionEpoch: 0,
+        directories,
+        eligibleLeaderReplicas: null,
+        lastKnownElr: null,
+      });
+    }
+    return records;
+  }
+
+    /** @internal */
+  protected override async appendMetadataRecords(records: readonly KafkaMetadataRecord[]): Promise<void> {
+    const metadataLog = this.metadataLog;
+    if (!metadataLog) {
+      throw new KafkaProtocolError('Kafka metadata log is not open');
+    }
+    const batch = encodeRecordBatch(
+      records.map((record) => ({ value: encodeKafkaMetadataRecord(record) })),
+      this.options.maxBatchBytes,
+      { partitionLeaderEpoch: this.leaderEpochValue },
+    );
+    await metadataLog.append(batch);
+    if (this.isLocalSingleVoter(this.controllerVotersValue)) {
+      this.setMetadataLogHighWatermark(metadataLog.logEndOffset);
+    }
+  }
+
+    /** @internal */
+  protected override applyControllerVoterSet(voters: readonly KafkaBootstrapVoter[], recordOffset: bigint): void {
+    validateKafkaBootstrapVoters(voters);
+    this.validateControllerVoterDirectories(voters);
+    this.controllerVotersValue = voters.map((voter) => ({
+      ...voter,
+      endpoints: voter.endpoints.map((endpoint) => ({ ...endpoint })),
+    }));
+    this.voterSetRecordOffsetValue = recordOffset;
+  }
+
+    /** @internal */
+  protected override isLocalSingleVoter(voters: readonly KafkaBootstrapVoter[]): boolean {
+    return voters.length === 1 && voters[0]?.nodeId === this.identity.nodeId &&
+      voters[0].directoryId === this.identity.directoryId;
+  }
+
+    /** @internal */
+  protected override validateControllerVoterDirectories(voters: readonly KafkaBootstrapVoter[]): void {
+    const dataDirectoryIds = new Set(this.storageDirectories.slice(1).map(({ directoryId }) => directoryId));
+    if (voters.some((voter) => voter.nodeId !== this.identity.nodeId &&
+      (voter.directoryId === this.identity.directoryId || dataDirectoryIds.has(voter.directoryId)))) {
+      throw new KafkaProtocolError('Kafka controller voter directory IDs conflict with local data directories');
+    }
+  }
+
+    /** @internal */
+  protected override storeBrokerRegistration(
+    record: KafkaBrokerRegistrationRecord,
+    endOffset: bigint,
+    isRegistrationRecord: boolean,
+  ): void {
+    let history = this.brokerRegistrationHistory.get(record.brokerId);
+    if (!history) {
+      history = [];
+      this.brokerRegistrationHistory.set(record.brokerId, history);
+    }
+    history.push({ record, endOffset, isRegistrationRecord });
+    this.brokerRegistrationState.set(record.brokerId, record);
+  }
+
+    /** @internal */
+  protected override storeBrokerUnregistration(brokerId: number, endOffset: bigint): void {
+    let history = this.brokerRegistrationHistory.get(brokerId);
+    if (!history) {
+      history = [];
+      this.brokerRegistrationHistory.set(brokerId, history);
+    }
+    history.push({ record: null, endOffset, isRegistrationRecord: false });
+    this.brokerRegistrationState.delete(brokerId);
+  }
+
+    /** @internal */
+  protected override storeControllerRegistration(record: KafkaControllerRegistrationRecord, endOffset: bigint): void {
+    let history = this.controllerRegistrationHistory.get(record.controllerId);
+    if (!history) {
+      history = [];
+      this.controllerRegistrationHistory.set(record.controllerId, history);
+    }
+    history.push({ record, endOffset });
+  }
+
+    /** @internal */
+  protected override storeControllerUnregistration(controllerId: number, endOffset: bigint): void {
+    let history = this.controllerRegistrationHistory.get(controllerId);
+    if (!history) {
+      history = [];
+      this.controllerRegistrationHistory.set(controllerId, history);
+    }
+    history.push({ record: null, endOffset });
+  }
+
+    /** @internal */
+  protected override applyMetadataRecord(record: KafkaMetadataRecord, endOffset = this.metadataLogEndOffset): void {
+    this.topicMetadataRevisionValue += 1n;
+        if (record.type === 'feature-level') {
+      this.applyFeatureLevelMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'broker-registration') {
+      this.applyBrokerRegistrationMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'unregister-broker') {
+      this.applyBrokerUnregistrationMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'broker-registration-change') {
+      this.applyBrokerRegistrationChangeMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'controller-registration') {
+      this.applyControllerRegistrationMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'unregister-controller') {
+      this.applyControllerUnregistrationMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'producer-ids') {
+      this.applyProducerIdsMetadataRecord(record);
+      return;
+    }
+    if (record.type === 'user-scram-credential' || record.type === 'remove-user-scram-credential') {
+      this.applyScramCredentialMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'access-control-entry' || record.type === 'remove-access-control-entry') {
+      this.applyAccessControlEntryMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'client-quota') {
+      this.applyClientQuotaMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'delegation-token' || record.type === 'remove-delegation-token') {
+      this.applyDelegationTokenMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'topic') {
+      this.applyTopicMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'topic-config') {
+      this.applyTopicConfigMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'client-metrics-config') {
+      this.applyClientMetricsConfigMetadataRecord(record, endOffset);
+      return;
+    }
+    if (record.type === 'remove-topic') {
+      this.applyTopicRemovalMetadataRecord(record, endOffset);
+      return;
+    }
+    this.applyPartitionMetadataRecord(record, endOffset);
+  }
+
+    /** @internal */
+
+
+  /** @internal */
+  private applyFeatureLevelMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'feature-level' }>, endOffset: bigint): void {
+      if (record.name.length === 0 || record.featureLevel < 0 || record.featureLevel > 0x7fff) {
+        throw new KafkaProtocolError('Kafka metadata log contains an invalid FeatureLevelRecord');
+      }
+      if (record.name === 'kraft.version') {
+        return;
+      }
+      let history = this.featureLevelHistory.get(record.name);
+      if (!history) {
+        history = [];
+        this.featureLevelHistory.set(record.name, history);
+      }
+      history.push({ record, endOffset });
+      this.featureLevelHistory.set(record.name, compactCommittedHistory(history, this.committedMetadataViewOffset));
+      return;
+
+  }
+
+  /** @internal */
+  private applyBrokerRegistrationMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'broker-registration' }>, endOffset: bigint): void {
+      if (record.brokerId < 0 || record.brokerEpoch < 0n || record.endpoints.length === 0 ||
+        new Set(record.endpoints.map(({ name }) => name)).size !== record.endpoints.length ||
+        new Set(record.features.map(({ name }) => name)).size !== record.features.length ||
+        new Set(record.logDirs).size !== record.logDirs.length) {
+        throw new KafkaProtocolError('Kafka metadata log contains invalid broker registration data');
+      }
+      this.storeBrokerRegistration(record, endOffset, true);
+      return;
+
+  }
+
+  /** @internal */
+  private applyBrokerUnregistrationMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'unregister-broker' }>, endOffset: bigint): void {
+      const current = this.brokerRegistrationState.get(record.brokerId);
+      if (!current || current.brokerEpoch !== record.brokerEpoch) {
+        throw new KafkaProtocolError('Kafka metadata log unregisters a missing or stale broker registration');
+      }
+      this.storeBrokerUnregistration(record.brokerId, endOffset);
+      return;
+
+  }
+
+  /** @internal */
+  private applyBrokerRegistrationChangeMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'broker-registration-change' }>, endOffset: bigint): void {
+      const current = this.brokerRegistrationState.get(record.brokerId);
+      if (!current || current.brokerEpoch !== record.brokerEpoch) {
+        throw new KafkaProtocolError('Kafka metadata log changes a missing or stale broker registration');
+      }
+      const next: KafkaBrokerRegistrationRecord = {
+        ...current,
+        ...(record.fenced === undefined || record.fenced === 0 ? {} : { fenced: record.fenced === 1 }),
+        ...(record.inControlledShutdown === undefined || record.inControlledShutdown === 0
+          ? {}
+          : { inControlledShutdown: record.inControlledShutdown === 1 }),
+        ...(record.logDirs === undefined ? {} : { logDirs: record.logDirs }),
+        ...(record.cordonedLogDirs === undefined || record.cordonedLogDirs === null
+          ? {}
+          : { cordonedLogDirs: record.cordonedLogDirs }),
+      };
+      this.storeBrokerRegistration(next, endOffset, false);
+      return;
+
+  }
+
+  /** @internal */
+  private applyControllerRegistrationMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'controller-registration' }>, endOffset: bigint): void {
+      if (record.controllerId < 0 || record.endpoints.length === 0 ||
+        new Set(record.endpoints.map(({ name }) => name)).size !== record.endpoints.length ||
+        new Set(record.features.map(({ name }) => name)).size !== record.features.length ||
+        record.endpoints.some(({ name, host, port, securityProtocol }) => name.length === 0 || host.length === 0 ||
+          port < 1 || port > 0xffff || securityProtocol < 0 || securityProtocol > 3) ||
+        record.features.some(({ name, minSupportedVersion, maxSupportedVersion }) => name.length === 0 ||
+          minSupportedVersion < 0 || maxSupportedVersion < minSupportedVersion)) {
+        throw new KafkaProtocolError('Kafka metadata log contains invalid controller registration data');
+      }
+      this.storeControllerRegistration(record, endOffset);
+      return;
+
+  }
+
+  /** @internal */
+  private applyControllerUnregistrationMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'unregister-controller' }>, endOffset: bigint): void {
+      if (record.controllerId < 0) {
+        throw new KafkaProtocolError('Kafka metadata log contains an invalid controller unregistration');
+      }
+      this.storeControllerUnregistration(record.controllerId, endOffset);
+      return;
+
+  }
+
+  /** @internal */
+  private applyProducerIdsMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'producer-ids' }>): void {
+      const snapshotProducerId = record.brokerId === -1 && record.brokerEpoch === -1n;
+      if (record.nextProducerId < this.nextProducerIdValue || record.nextProducerId > maxProducerId ||
+        (record.nextProducerId === this.nextProducerIdValue && !snapshotProducerId)) {
+        throw new KafkaProtocolError('Kafka metadata log contains a non-monotonic ProducerIdsRecord');
+      }
+      this.nextProducerIdValue = record.nextProducerId;
+      return;
+
+  }
+
+  /** @internal */
+  private applyScramCredentialMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'user-scram-credential' | 'remove-user-scram-credential' }>, endOffset: bigint): void {
+      const key = scramCredentialKey(record.name, record.mechanism);
+      let history = this.scramCredentialHistory.get(key);
+      if (!history) {
+        history = [];
+        this.scramCredentialHistory.set(key, history);
+      }
+      if (record.type === 'remove-user-scram-credential' && history.at(-1)?.record == null) {
+        throw new KafkaProtocolError(`Kafka metadata log removes missing SCRAM credentials for ${record.name}`);
+      }
+      history.push({ record: record.type === 'user-scram-credential' ? record : null, endOffset });
+      return;
+
+  }
+
+  /** @internal */
+  private applyAccessControlEntryMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'access-control-entry' | 'remove-access-control-entry' }>, endOffset: bigint): void {
+      let history = this.aclHistory.get(record.id);
+      if (!history) {
+        history = [];
+        this.aclHistory.set(record.id, history);
+      }
+      if (record.type === 'remove-access-control-entry' && history.at(-1)?.record == null) {
+        throw new KafkaProtocolError(`Kafka metadata log removes missing ACL ${record.id}`);
+      }
+      history.push({ record: record.type === 'access-control-entry' ? record : null, endOffset });
+      return;
+
+  }
+
+  /** @internal */
+  private applyClientQuotaMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'client-quota' }>, endOffset: bigint): void {
+      const key = clientQuotaRecordKey(record.entity, record.key);
+      let history = this.clientQuotaHistory.get(key);
+      if (!history) {
+        history = [];
+        this.clientQuotaHistory.set(key, history);
+      }
+      history.push({ record, endOffset });
+      return;
+
+  }
+
+  /** @internal */
+  private applyDelegationTokenMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'delegation-token' | 'remove-delegation-token' }>, endOffset: bigint): void {
+      let history = this.delegationTokenHistory.get(record.tokenId);
+      if (!history) {
+        history = [];
+        this.delegationTokenHistory.set(record.tokenId, history);
+      }
+      if (record.type === 'remove-delegation-token' && history.at(-1)?.record == null) {
+        throw new KafkaProtocolError(`Kafka metadata log removes missing delegation token ${record.tokenId}`);
+      }
+      history.push({ record: record.type === 'delegation-token' ? record : null, endOffset });
+      return;
+
+  }
+
+  /** @internal */
+  private applyTopicMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'topic' }>, endOffset: bigint): void {
+      validateTopicName(record.name);
+      if (this.topicIds.has(record.name) || this.topicNamesById.has(record.topicId)) {
+        throw new KafkaProtocolError(`Kafka metadata log repeats topic ${record.name} or topic ID ${record.topicId}`);
+      }
+      this.topicIds.set(record.name, record.topicId);
+      this.topicNamesById.set(record.topicId, record.name);
+      this.partitionCounts.set(record.name, 0);
+      this.recordTopicMetadata(record.name, endOffset);
+      return;
+
+  }
+
+  /** @internal */
+  private applyTopicConfigMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'topic-config' }>, endOffset: bigint): void {
+      if (!this.partitionCounts.has(record.topicName)) {
+        throw new KafkaProtocolError(`Kafka metadata log configures unknown topic ${record.topicName}`);
+      }
+      let configs = this.topicConfigs.get(record.topicName);
+      if (!configs) {
+        configs = new Map();
+        this.topicConfigs.set(record.topicName, configs);
+      }
+      if (record.value === null) {
+        configs.delete(record.name);
+        if (configs.size === 0) {
+          this.topicConfigs.delete(record.topicName);
+        }
+      } else {
+        configs.set(record.name, record.value);
+      }
+      this.recordTopicMetadata(record.topicName, endOffset);
+      return;
+
+  }
+
+  /** @internal */
+  private applyClientMetricsConfigMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'client-metrics-config' }>, endOffset: bigint): void {
+      let resourceHistory = this.clientMetricsConfigHistory.get(record.resourceName);
+      if (!resourceHistory) {
+        resourceHistory = new Map();
+        this.clientMetricsConfigHistory.set(record.resourceName, resourceHistory);
+      }
+      let history = resourceHistory.get(record.name);
+      if (!history) {
+        history = [];
+        resourceHistory.set(record.name, history);
+      }
+      history.push({ record: record.value === null ? null : record, endOffset });
+      return;
+
+  }
+
+  /** @internal */
+  private applyTopicRemovalMetadataRecord(record: Extract<KafkaMetadataRecord, { type: 'remove-topic' }>, endOffset: bigint): void {
+      const name = this.topicNamesById.get(record.topicId);
+      if (name === undefined) {
+        throw new KafkaProtocolError(`Kafka metadata log removes unknown topic ID ${record.topicId}`);
+      }
+      this.topicIds.delete(name);
+      this.topicNamesById.delete(record.topicId);
+      this.partitionCounts.delete(name);
+      this.partitionMetadata.delete(name);
+      this.topicMetadataEndOffsets.delete(name);
+      this.topicConfigs.delete(name);
+      this.recordTopicMetadata(name, endOffset, null);
+      return;
+
+  }
+
+  /** @internal */
+  private applyPartitionMetadataRecord(
+    record: Extract<KafkaMetadataRecord, { type: 'partition' | 'partition-change' }>,
+    endOffset: bigint,
+  ): void {
+    const name = this.topicNamesById.get(record.topicId);
+    if (name === undefined) {
+      throw new KafkaProtocolError(`Kafka metadata log references unknown topic ID ${record.topicId}`);
+    }
+    const partitions = this.getOrCreatePartitionMetadata(name);
+    if (record.type === 'partition-change') {
+      this.applyPartitionChangeMetadataRecord(record, name, partitions, endOffset);
+      return;
+    }
+    this.applyNewPartitionMetadataRecord(record, name, partitions, endOffset);
+  }
+
+  /** @internal */
+  private getOrCreatePartitionMetadata(name: string): Map<number, KafkaPartitionRecord> {
+    let partitions = this.partitionMetadata.get(name);
+    if (!partitions) {
+      partitions = new Map();
+      this.partitionMetadata.set(name, partitions);
+    }
+    return partitions;
+  }
+
+  /** @internal */
+  private applyPartitionChangeMetadataRecord(
+    record: KafkaPartitionChangeRecord,
+    name: string,
+    partitions: Map<number, KafkaPartitionRecord>,
+    endOffset: bigint,
+  ): void {
+    const current = partitions.get(record.partitionId);
+    if (!current) {
+      throw new KafkaProtocolError(`Kafka metadata log changes unknown partition ${name}-${record.partitionId}`);
+    }
+    const updated = createUpdatedPartitionRecord(record, current, name);
+    partitions.set(record.partitionId, updated);
+    this.recordPartitionMetadata(updated, endOffset);
+  }
+
+  /** @internal */
+  private applyNewPartitionMetadataRecord(
+    record: KafkaPartitionRecord,
+    name: string,
+    partitions: Map<number, KafkaPartitionRecord>,
+    endOffset: bigint,
+  ): void {
+    const expectedPartition = this.partitionCounts.get(name);
+    if (expectedPartition !== record.partitionId) {
+      throw new KafkaProtocolError(
+        `Kafka metadata log has partition ${record.partitionId} for ${name}; expected ${expectedPartition}`,
+      );
+    }
+    if (!isValidNewPartition(record)) {
+      throw new KafkaProtocolError(`Kafka metadata log contains invalid replica metadata for ${name}-${record.partitionId}`);
+    }
+    validateTopicName(name);
+    if (partitions.has(record.partitionId)) {
+      throw new KafkaProtocolError(`Kafka metadata log repeats partition ${name}-${record.partitionId}`);
+    }
+    partitions.set(record.partitionId, record);
+    this.partitionCounts.set(name, expectedPartition + 1);
+    this.recordPartitionMetadata(record, endOffset);
+  }
+
+protected override metadataLogPath(): string {
+    return join(this.options.logDirectory, '__cluster_metadata-0', '00000000000000000000.log');
+  }
+
+    /** @internal */
+  protected override partitionPath(topic: string, partition: number, directoryId: string, pathSuffix = ''): string {
+    return join(this.topicDirectoryPath(topic, directoryId), `${partition}.log${pathSuffix}`);
+  }
+
+    /** @internal */
+  protected override topicDirectoryPath(topic: string, directoryId: string): string {
+    const encodedTopic = Buffer.from(topic, 'utf8').toString('hex');
+    const directory = this.storageDirectories.find((candidate) => candidate.directoryId === directoryId);
+    if (!directory) {
+      throw new KafkaProtocolError(`Kafka log directory ID ${directoryId} is not configured`);
+    }
+    return join(directory.path, 'topics', encodedTopic);
+  }
+
+    /** @internal */
+  protected override async waitForPendingTopicDelete(name: string, timeoutMs: number): Promise<void> {
+    for (const deletion of this.pendingTopicDeletes.values()) {
+      if (deletion.name !== name) {
+        continue;
+      }
+      if (!await this.waitForMetadataHighWatermark(deletion.offset, timeoutMs)) {
+        throw new KafkaMetadataCommitTimeoutError(name);
+      }
+      await this.cleanupCommittedTopicDeletes();
+    }
+  }
+
+    /** @internal */
+  protected override topicLogRuntimeConfig(
+    topicName: string,
+    configs: ReadonlyMap<string, string> | undefined,
+  ): KafkaPartitionLogRuntimeConfig {
+    const cleanupPolicy = configs?.get('cleanup.policy') ??
+      (internalTopicsWithDefaultCompaction.has(topicName) ? 'compact' : 'delete');
+    return {
+      logSegmentBytes: topicConfigInt32(configs, 'segment.bytes', this.options.logSegmentBytes ?? defaultLogSegmentBytes) ??
+        defaultLogSegmentBytes,
+      logSegmentMs: topicConfigInt64(configs, 'segment.ms', this.options.logSegmentMs ?? defaultLogSegmentMs),
+      retentionMs: topicConfigInt64(configs, 'retention.ms', this.options.logRetentionMs ?? defaultLogRetentionMs),
+      retentionBytes: topicConfigInt64(configs, 'retention.bytes', this.options.logRetentionBytes ?? defaultLogRetentionBytes),
+      compactionEnabled: topicCleanupPolicies(cleanupPolicy).has('compact'),
+      minCleanableDirtyRatio: topicConfigDouble(configs, 'min.cleanable.dirty.ratio', defaultMinCleanableDirtyRatio),
+      minCompactionLagMs: topicConfigInt64(configs, 'min.compaction.lag.ms', defaultMinCompactionLagMs),
+      maxCompactionLagMs: topicConfigInt64(configs, 'max.compaction.lag.ms', defaultMaxCompactionLagMs),
+    };
+  }
+
+    /** @internal */
+  protected override async updateLocalTopicRuntimeConfig(name: string): Promise<void> {
+    const runtimeConfig = this.topicLogRuntimeConfig(name, this.topicConfigs.get(name));
+    await Promise.all((this.topics.get(name) ?? []).map((partition) =>
+      partition?.updateRuntimeConfig(runtimeConfig)));
+  }
+
+    /** @internal */
+  protected override assertOpen(): void {
+    if (this.closed) {
+      throw new KafkaProtocolError('Kafka log manager is closed');
+    }
+  }
+
+    /** @internal */
+  protected override isTopicMetadataCommitted(name: string): boolean {
+    return this.committedTopicMetadata(name) !== undefined;
+  }
+
+    /** @internal */
+  protected override committedTopicMetadata(name: string): KafkaCommittedTopicMetadata | undefined {
+    if ([...this.pendingTopicDeletes.values()].some((deletion) =>
+      deletion.name === name && deletion.offset > this.metadataLogHighWatermarkValue)) {
+      return undefined;
+    }
+    return this.topicPartitionMetadataHistory.getCommittedTopic(name, this.committedMetadataViewOffset);
+  }
+
+    /** @internal */
+  protected override committedPartitionRecord(
+    name: string,
+    partitionId: number,
+    topicId: string,
+  ): KafkaPartitionRecord | undefined {
+    return this.topicPartitionMetadataHistory.getCommittedPartition(
+      name,
+      partitionId,
+      topicId,
+      this.committedMetadataViewOffset,
+    );
+  }
+
+    /** @internal */
+  protected override committedPartitionRecordsForTopic(name: string, topicId: string): KafkaPartitionRecord[] {
+    return this.topicPartitionMetadataHistory.getCommittedPartitions(
+      name,
+      topicId,
+      this.committedMetadataViewOffset,
+    );
+  }
+
+    /** @internal */
+  protected override *committedPartitionRecordsForTopicInOrder(name: string, topicId: string): Generator<KafkaPartitionRecord> {
+    yield* this.committedPartitionRecordsForTopic(name, topicId);
+  }
+
+    /** @internal */
+  protected override recordTopicMetadata(name: string, endOffset: bigint, topicId = this.topicIds.get(name) ?? null): void {
+    this.topicPartitionMetadataHistory.recordTopic(
+      name,
+      topicId,
+      this.topicConfigs.get(name),
+      endOffset,
+      this.committedMetadataViewOffset,
+    );
+  }
+
+    /** @internal */
+  protected override recordPartitionMetadata(record: KafkaPartitionRecord, endOffset: bigint): void {
+    const name = this.topicNamesById.get(record.topicId);
+    if (name === undefined) {
+      throw new KafkaProtocolError(`Kafka partition metadata references unknown topic ID ${record.topicId}`);
+    }
+    this.topicPartitionMetadataHistory.recordPartition(
+      name,
+      record,
+      endOffset,
+      this.committedMetadataViewOffset,
+    );
+  }
+
+    /** @internal */
+  protected override compactCommittedMetadataHistories(): void {
+    this.topicPartitionMetadataHistory.compact(this.committedMetadataViewOffset);
+    for (const [name, history] of this.featureLevelHistory) {
+      this.featureLevelHistory.set(name, compactCommittedHistory(history, this.committedMetadataViewOffset));
+    }
+    for (const [resourceName, resourceHistory] of this.clientMetricsConfigHistory) {
+      for (const [name, history] of resourceHistory) {
+        resourceHistory.set(name, compactCommittedHistory(history, this.committedMetadataViewOffset));
+      }
+      if ([...resourceHistory.values()].every((history) => history.length === 0)) {
+        this.clientMetricsConfigHistory.delete(resourceName);
+      }
+    }
+    for (const [controllerId, history] of this.controllerRegistrationHistory) {
+      this.controllerRegistrationHistory.set(
+        controllerId,
+        compactCommittedHistory(history, this.committedMetadataViewOffset),
+      );
+    }
+  }
+
+    /** @internal */
+  protected override startRetentionCleanup(): void {
+    const intervalMs = this.options.logRetentionCheckIntervalMs ?? defaultRetentionCheckIntervalMs;
+    this.retentionTimer = setInterval(() => this.scheduleRetentionCleanup(), intervalMs);
+    this.retentionTimer.unref();
+  }
+
+    /** @internal */
+  protected override scheduleRetentionCleanup(): void {
+    if (this.closed || this.retentionTask) {
+      return;
+    }
+    this.retentionTask = this.cleanupRetentionOnce()
+      .catch((cause: unknown) => {
+        const now = Date.now();
+        if (now - this.retentionWarningAt >= 10_000) {
+          emitKafkaLog(this.options.onLog, {
+            level: 'warn',
+            component: 'storage',
+            message: 'Kafka log retention cleanup failed; it will retry on the next interval',
+            cause,
+          });
+          this.retentionWarningAt = now;
+        }
+      })
+      .finally(() => {
+        this.retentionTask = undefined;
+      });
+  }
+
+    /** @internal */
+  protected override async cleanupRetentionOnce(): Promise<void> {
+    await this.topicCreationTail;
+    await this.topicDeletionCleanupTail;
+    if (this.closed) {
+      return;
+    }
+    let partitionsVisited = 0;
+    for (const [name, partitions] of this.topics) {
+      if (!this.isTopicMetadataCommitted(name)) {
+        continue;
+      }
+      const configValues = this.getTopicConfigValues(name);
+      const cleanupPolicies = topicCleanupPolicies(configValues.get('cleanup.policy') ?? 'delete');
+      const deleteRetentionMs = topicConfigInt64(
+        this.topicConfigs.get(name),
+        'delete.retention.ms',
+        defaultLogDeleteRetentionMs,
+      );
+      const partitionRecords = this.partitionMetadata.get(name);
+      for (let partition = 0; partition < partitions.length; partition += 1) {
+        if (partitionsVisited > 0 && partitionsVisited % 64 === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        partitionsVisited += 1;
+        const log = partitions[partition];
+        if (!log) {
+          continue;
+        }
+        const isLeader = partitionRecords?.get(partition)?.leader === this.options.nodeId;
+        if (isLeader && !internalTopicsWithoutDeleteRetention.has(name) && cleanupPolicies.has('delete')) {
+          await log.cleanupExpiredSegments();
+        }
+        if (cleanupPolicies.has('compact')) {
+          await log.compactSegments(deleteRetentionMs);
+        }
+      }
+    }
+  }
+}

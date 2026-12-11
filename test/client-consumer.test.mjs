@@ -10,7 +10,7 @@ import {
   encodeSyncGroupResponse,
   encodeConsumerSubscriptionV0,
   encodeHeartbeatResponse,
-  encodeJoinGroupResponse,
+  encodeJoinGroupResponse,encodeLeaveGroupResponse
 } from '../dist/protocol/consumer.js';
 import {
   encodeFindCoordinatorResponseV0,
@@ -26,7 +26,6 @@ import {
 } from '../dist/protocol/offset.js';
 import { decodeFetchRequest, encodeFetchResponse } from '../dist/protocol/fetch.js';
 import { decodeListOffsetsRequest, encodeListOffsetsResponse } from '../dist/protocol/list-offsets.js';
-import { encodeLeaveGroupResponse } from '../dist/protocol/consumer.js';
 import {
   decodeConsumerGroupHeartbeatRequest,
   encodeConsumerGroupHeartbeatResponse,
@@ -86,9 +85,16 @@ function makeConsumer({
       throw new Error(`Unexpected broker API key ${apiKey}`);
     },
     async requestBrokerWithVersion(coordinator, apiKey, versions, bodyForVersion) {
-      const apiVersion = apiKey === 11 || apiKey === 12 || apiKey === 14 ? versions.maximum :
-        apiKey === 9 ? 1 : apiKey === 2 ? 1 : apiKey === 8 ? (groupInstanceId ? versions.maximum : 2) :
-          apiKey === 13 ? 0 : 4;
+      let apiVersion = 4;
+      if ([11, 12, 14].includes(apiKey)) {
+        apiVersion = versions.maximum;
+      } else if (apiKey === 9 || apiKey === 2) {
+        apiVersion = 1;
+      } else if (apiKey === 8) {
+        apiVersion = groupInstanceId ? versions.maximum : 2;
+      } else if (apiKey === 13) {
+        apiVersion = 0;
+      }
       const body = bodyForVersion(apiVersion);
       requests.push({ apiKey, apiVersion, versions, body, kind: 'versioned' });
       if (apiKey === 11) {
@@ -192,7 +198,7 @@ function makeConsumer({
           errorCode: 0,
         }) } };
       }
-      if (apiKey === 13) return { apiVersion, response: { body: encodeLeaveGroupResponse(0, { errorCode: 0 }) } };
+      if (apiKey === 13) {return { apiVersion, response: { body: encodeLeaveGroupResponse(0, { errorCode: 0 }) } };}
       throw new Error(`Unexpected versioned broker API key ${apiKey}`);
     },
   };
@@ -418,9 +424,8 @@ test('consumer auto-commit is opt-in and commits on a later poll after its inter
 test('classic rebalance listener can commit the previous assignment before it is revoked', async () => {
   const { requests, client } = makeConsumer();
   const events = [];
-  let consumer;
   let initialRevocation = true;
-  consumer = new KafkaConsumer(client, {
+  const consumer = new KafkaConsumer(client, {
     groupId: 'group-a',
     autoOffsetReset: 'earliest',
     rebalanceListener: {
@@ -459,8 +464,7 @@ test('classic rebalance listener can commit the previous assignment before it is
 
 test('consumer protocol listener reports incremental assignment changes and lost partitions', async () => {
   const events = [];
-  let consumer;
-  consumer = new KafkaConsumer({ async fetchMetadata() { return metadata(3); } }, {
+  const consumer = new KafkaConsumer({ async fetchMetadata() { return metadata(3); } }, {
     groupId: 'group-a',
     groupProtocol: 'consumer',
     rebalanceListener: {
@@ -501,13 +505,12 @@ test('consumer protocol heartbeat timer defers rebalance callbacks until poll', 
   const events = [];
   let polling = false;
   let heartbeatCount = 0;
-  let consumer;
   const client = {
     metadataSnapshot: metadata(1),
     async connect() { polling = true; },
     async fetchMetadata() { return metadata(1); },
   };
-  consumer = new KafkaConsumer(client, {
+  const consumer = new KafkaConsumer(client, {
     groupId: 'poll-owned-rebalance',
     groupProtocol: 'consumer',
     rebalanceListener: {
@@ -742,7 +745,16 @@ test('consumer protocol stub covers assignment, poll, commit, and leave', async 
       return { body: encodeFindCoordinatorResponseV0(broker, 0) };
     },
     async requestBrokerWithVersion(coordinator, apiKey, versions, bodyForVersion) {
-      const apiVersion = apiKey === 68 ? versions.maximum : apiKey === 9 ? 9 : apiKey === 2 ? 1 : apiKey === 1 ? 4 : 9;
+      let apiVersion = 9;
+      if (apiKey === 68) {
+        apiVersion = versions.maximum;
+      } else if (apiKey === 9) {
+        apiVersion = 9;
+      } else if (apiKey === 2) {
+        apiVersion = 1;
+      } else if (apiKey === 1) {
+        apiVersion = 4;
+      }
       const body = bodyForVersion(apiVersion);
       requests.push({ apiKey, apiVersion, versions, body, kind: 'versioned' });
       if (apiKey === 68) {
@@ -834,14 +846,13 @@ test('consumer resolves topic ID assignments as metadata becomes available', asy
       assert.equal(apiKey, 68);
       const apiVersion = versions.maximum;
       const request = decodeConsumerGroupHeartbeatRequest(apiVersion, bodyForVersion(apiVersion));
-      const assignment = request.memberEpoch < 0
-        ? null
-        : heartbeatCount === 0
-          ? { topicPartitions: [
-            { topicId: assignedTopicId, partitions: [0, 1] },
-            { topicId: laterTopicId, partitions: [2] },
-          ] }
-          : null;
+      let assignment = null;
+      if (request.memberEpoch >= 0 && heartbeatCount === 0) {
+        assignment = { topicPartitions: [
+          { topicId: assignedTopicId, partitions: [0, 1] },
+          { topicId: laterTopicId, partitions: [2] },
+        ] };
+      }
       heartbeatCount += 1;
       return {
         apiVersion,
@@ -1700,7 +1711,7 @@ test('consumer skips missing partition positions and ignores reset results after
   const requestBrokerWithVersion = positionLoader.client.requestBrokerWithVersion.bind(positionLoader.client);
   positionLoader.client.requestBrokerWithVersion = async (...args) => {
     const result = await requestBrokerWithVersion(...args);
-    if (args[1] === 2) positionLoader.consumer.assignmentRevision += 1;
+    if (args[1] === 2) {positionLoader.consumer.assignmentRevision += 1;}
     return result;
   };
   await positionLoader.consumer.loadPositions();
@@ -1715,7 +1726,7 @@ test('consumer skips missing partition positions and ignores reset results after
   const fetchBrokerWithVersion = resetDuringFetch.client.requestBrokerWithVersion.bind(resetDuringFetch.client);
   resetDuringFetch.client.requestBrokerWithVersion = async (...args) => {
     const result = await fetchBrokerWithVersion(...args);
-    if (args[1] === 2) resetDuringFetch.consumer.assignmentRevision += 1;
+    if (args[1] === 2) {resetDuringFetch.consumer.assignmentRevision += 1;}
     return result;
   };
   assert.deepEqual(await resetDuringFetch.consumer.fetchAssignedPartitionsWithCurrentMetadata(), []);
