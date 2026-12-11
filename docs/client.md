@@ -1,8 +1,8 @@
 # TypeScript client
 
-Use `KafkaClient` to send records, create consumers, and administer a Kafka
-cluster. The [quickstart](../README.md#quickstart) runs the client and broker
-from this checkout.
+Use `KafkaClient` to send and read records, manage consumers, and administer a
+Kafka cluster. The [quickstart](../README.md#quickstart) runs the client and
+broker from this checkout.
 
 On this page
 
@@ -14,15 +14,18 @@ On this page
 
 ## Connect to a broker
 
-Install the v0.2.0 release in your application with:
+Use Node.js 22.15 or later. Install the v0.2.0 release archive:
 
 ```sh
 npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.2.0/kafka-typescript-0.2.0.tgz
 ```
 
-To install from this checkout, run `npm ci` and `npm pack` here. In your
-application, run `npm install /path/to/kafka-typescript-0.2.0.tgz` with the
-path to the archive printed by `npm pack`.
+To install from this checkout, run `npm ci` and `npm pack` here. Then install
+the archive created by `npm pack` in your application:
+
+```sh
+npm install /path/to/kafka-typescript-0.2.0.tgz
+```
 
 Give the client one or more broker addresses to bootstrap. The client
 discovers partition leaders and group coordinators from the cluster.
@@ -39,13 +42,12 @@ const kafka = new KafkaClient({
   clientId: 'orders-app',
 });
 
-await kafka.connect();
-// Use the client here.
-kafka.disconnect();
+await kafka.connect(); // Optional: send() and poll() connect as needed.
 ```
 
-Sending and polling also open the connection as needed. The client supports
-TLS and SASL PLAIN, SCRAM-SHA-256, and SCRAM-SHA-512.
+Use this client for the examples below. Call `kafka.disconnect()` when the
+application shuts down. Close each consumer before disconnecting the client.
+The client supports TLS and SASL PLAIN, SCRAM-SHA-256, and SCRAM-SHA-512.
 [Set up TLS and SCRAM](security.md)
 
 ## Produce records
@@ -56,7 +58,7 @@ the topic before sending.
 [Create a topic](#manage-topics-and-groups)
 
 ```js
-const batches = await kafka.send({
+const results = await kafka.send({
   topic: 'orders',
   messages: [{
     key: 'order-42',
@@ -64,13 +66,13 @@ const batches = await kafka.send({
   }],
 });
 
-for (const { partition, baseOffset } of batches) {
+for (const { partition, baseOffset } of results) {
   console.log(partition, baseOffset?.toString() ?? 'offset unavailable');
 }
 ```
 
-An acknowledged idempotent retry can return `baseOffset: null` when the broker
-confirms the sequence without the original batch offset metadata.
+An idempotent retry can be acknowledged without the original batch offset
+metadata. In that case, `baseOffset` is `null`.
 
 Keys and values can be strings, bytes, or `null`. Use the same key to route
 records to the same partition while the partition count stays fixed. Pass
@@ -129,10 +131,10 @@ try {
 
 The consumer reads uncompressed, gzip, Snappy, LZ4, and Zstandard batches.
 Call `poll()` repeatedly in a long-running worker. It can return an empty
-array. Process the entire batch before calling `commit()`, which saves the
-next position for each assigned partition. A restart can replay work from
-the last committed position. Close the consumer before disconnecting its
-client to complete its group lifecycle cleanly.
+array. Save the batch's work before calling `commit()`. The commit saves the
+next position for each assigned partition. If the process restarts before the
+commit, Kafka can deliver those records again. Close the consumer before
+disconnecting its client to complete its group lifecycle cleanly.
 Use `consumer.records({ signal })` to iterate records one at a time. Aborting
 the signal cancels a pending broker request and stops the next poll. If a Fetch
 response has already arrived, the current records are still delivered. The
@@ -198,9 +200,9 @@ receive the partitions affected by each event. Assignment changes and their
 callbacks are delivered during `poll()`, so rebalance work runs on the same
 consumer flow as record processing.
 
-Use `shareGroupHeartbeat()` and `describeShareGroups()` for share group
-membership and inspection. For Streams group topology and task assignments,
-use `streamsGroupHeartbeat()` and `describeStreamsGroups()`.
+Use `shareGroupHeartbeat()` and `describeShareGroups()` to manage share group
+membership and inspect its state. Use `streamsGroupHeartbeat()` and
+`describeStreamsGroups()` to manage Streams group metadata and task assignments.
 [Group protocol details](protocol.md#modern-consumer-groups)
 
 ## Write a transaction
@@ -266,6 +268,7 @@ for (const topic of result.topics) {
 | Task | Methods |
 | --- | --- |
 | Inspect topics or paginate partition metadata | `fetchMetadata()`, `admin.topics.describeTopicPartitions()` |
+| Fetch each partition's low and high offsets | `admin.topics.fetchOffsetBounds(topic)` |
 | Add partitions or delete topics | `admin.topics.createPartitions()`, `admin.topics.deleteTopics()` |
 | Inspect or update topic settings | `admin.configs.describeConfigs()`, `admin.configs.incrementalAlterConfigs()`, `admin.configs.alterConfigs()` |
 | Find and inspect groups | `admin.groups.listGroups()`, `admin.groups.describeGroups()`, `admin.groups.describeConsumerGroups()` |
@@ -279,3 +282,6 @@ request before applying it.
 `deleteRecords()` advances the first readable offset on a partition. Pass
 `-1n` to advance it to the current high watermark. Each result includes the
 partition's low watermark. [Offset behavior](protocol.md#offsets-and-deletion)
+
+After the final client operation, call `kafka.disconnect()`. Close consumers
+first so they can finish their group lifecycle.

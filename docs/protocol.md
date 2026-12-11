@@ -387,7 +387,8 @@ the metadata log before returning success. Requests can add up to 10,000
 partitions, and versions 2–3 use flexible encoding.
 The TypeScript client exposes CreatePartitions and uses Metadata v1 controller
 metadata to route topic administration requests to the active broker controller.
-When the controller is not exposed as a broker, requests go through the bootstrap broker.
+If the controller has a dedicated listener, the client sends these requests
+through its bootstrap broker.
 
 DeleteTopics v1–v6 accepts topic names and, in version 6, topic IDs. Versions
 4–6 use flexible encoding, with error messages in version 5 and topic IDs in

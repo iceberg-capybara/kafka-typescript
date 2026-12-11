@@ -1,8 +1,10 @@
 # Run a broker
 
 The [local quickstart](../README.md#quickstart) starts one broker and one
-KRaft controller in the same process. The broker serves records and client
-requests. The controller manages topics, replicas, and cluster metadata.
+KRaft controller in the same process. The broker serves client requests and
+stores records. The controller manages topics, replicas, and cluster metadata.
+Use this setup for local development, then follow the multi-node guide to run
+brokers and controllers across a cluster.
 
 On this page
 
@@ -28,15 +30,17 @@ On restart, reuse those directories to recover metadata and records.
 | Broker hostname returned in metadata | `--advertised-host` | `KAFKA_ADVERTISED_HOST` |
 | Controller bind address | `--controller-bind-host` | `KAFKA_CONTROLLER_BIND_HOST` |
 
-The broker and controller bind to `127.0.0.1` by default. A non-loopback broker
-bind requires SASL or verified client certificate identity. The client port
-defaults to 9092. The controller listener always uses mutual TLS, including on
-loopback. The formatter records the controller's
-reachable endpoint with `--controller-host`, `--controller-port`, and
-`--controller-listener`.
-Those default to `127.0.0.1`, `9093`, and `CONTROLLER`. Set the broker's
-advertised hostname and the controller's formatted hostname to addresses
-their peers can reach. [Configure TLS](security.md#encrypt-connections-with-tls)
+The broker and controller bind to `127.0.0.1` by default. Broker clients use
+port 9092. To accept connections from other hosts, bind the broker to an
+address clients can reach, then enable SASL or mutual TLS. For mutual TLS,
+provide a `tlsClientPrincipalMapper` to map each certificate to an ACL
+principal. The controller always uses mutual TLS, including on loopback.
+
+Storage formatting saves the controller endpoint. By default it is
+`127.0.0.1:9093` with listener name `CONTROLLER`. Set `--controller-host`,
+`--controller-port`, and `--controller-listener` to save the endpoint that
+cluster peers can reach. Set the broker's advertised hostname to an address
+that clients can reach. [Configure TLS](security.md#encrypt-connections-with-tls)
 
 For a multi-node cluster, bind the controller listener to a peer-reachable
 address with `--controller-bind-host` and configure controller mutual TLS with
@@ -168,6 +172,16 @@ Use `--group-consumer-heartbeat-interval-ms`,
 `--group-consumer-max-size` to tune the consumer protocol. Use
 `--group-share-heartbeat-interval-ms`, `--group-share-session-timeout-ms`, and
 `--group-share-max-size` for share groups.
+
+Set consumer group migration behavior with
+`--group-consumer-migration-policy` or
+`KAFKA_GROUP_CONSUMER_MIGRATION_POLICY`. The default, `bidirectional`, enables
+classic-to-consumer upgrades and consumer-to-classic downgrades. Choose
+`upgrade`, `downgrade`, or `disabled` to select the migration behavior for the
+cluster.
+
+Classic consumer groups default to 2,147,483,647 members. Tune that limit with
+`--group-classic-max-size` or `KAFKA_GROUP_CLASSIC_MAX_SIZE`.
 
 The classic consumer group initial rebalance delay lets more members join before
 the first assignment. It defaults to 3 seconds; set

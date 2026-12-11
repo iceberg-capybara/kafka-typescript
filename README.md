@@ -2,25 +2,58 @@
 
 [![CI](https://github.com/iceberg-capybara/kafka-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/iceberg-capybara/kafka-typescript/actions/workflows/ci.yml)
 
-Run a Kafka broker in Node.js, or use the TypeScript client to produce and
-consume records on an existing Kafka cluster. The broker stores records on
-disk and manages cluster metadata with Kafka's KRaft protocol.
+Run a Kafka broker in Node.js, or use the TypeScript client with an existing
+Kafka cluster. The broker stores records on disk and manages cluster metadata
+with KRaft, Kafka's metadata quorum protocol. The broker, client, storage, and
+protocol code are building blocks for a broader Kafka platform in TypeScript.
 
-## Install
+## What you can do
 
-Install the v0.2.0 release in a Node.js project:
+- Run a single-node or multi-node Kafka broker.
+- Produce and consume records with the TypeScript client.
+- Use producer transactions, consumer groups, and Kafka administration APIs.
+- Manage Kafka Connect workers and connectors through the Connect REST API.
+- Run Apache Kafka Connect source and sink connectors against the broker.
+- Configure TLS, SASL, ACLs, quotas, replication, and storage.
+- Work with Kafka protocol codecs and storage APIs directly.
+
+The [protocol guide](docs/protocol.md) lists the API versions supported by each
+listener. CI checks interoperability with Apache Kafka 4.0.2 and 4.4.0,
+including multi-broker replication and crash recovery.
+
+## Schema Registry
+
+The Kafka platform also includes a standalone Schema Registry package at
+`packages/schema-registry`. Build and typecheck it from the repository root:
+
+```sh
+npm run typecheck:schema-registry
+npm run build:schema-registry
+```
+
+Start it with in-memory storage for local development:
+
+```sh
+SCHEMA_REGISTRY_STORAGE=memory npm run start:schema-registry
+```
+
+## Install the release archive
+
+Use Node.js 22.15 or later. Install the v0.2.0 release archive:
 
 ```sh
 npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.2.0/kafka-typescript-0.2.0.tgz
 ```
 
-The package includes the broker and storage commands, client APIs, and protocol
-codecs. The quickstart below starts a broker from this checkout.
-
 ## Quickstart
 
-Use Node.js 22.15 or later. From this repository, install the dependencies,
-build the package, and format an empty data directory.
+This quickstart runs a broker and controller on your computer, then sends and
+reads a record with the TypeScript client. Run the commands from this
+repository checkout.
+
+### Prepare storage
+
+Install the dependencies, build the package, and format a new data directory.
 
 ```sh
 npm ci
@@ -29,9 +62,11 @@ CLUSTER_ID=$(node dist/bin/kafka-storage.js random-uuid)
 node dist/bin/kafka-storage.js format --cluster-id "$CLUSTER_ID" --log-dir ./data/kafka
 ```
 
-Create a localhost controller certificate for this single-node setup. For
-deployed clusters, issue a certificate for each controller from your cluster
-CA and provide that CA on every node.
+### Create a local controller certificate
+
+The controller listener uses mutual TLS. This self-signed certificate is for
+the single-node quickstart. For a multi-node cluster, use a shared cluster CA
+and issue a certificate for each controller.
 
 ```sh
 openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 365 \
@@ -43,8 +78,10 @@ openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 365 \
   -addext 'extendedKeyUsage=serverAuth,clientAuth'
 ```
 
-Start the broker in the same terminal. The broker and controller listen on
-loopback ports 9092 and 9093; the controller uses mutual TLS.
+### Start the broker
+
+In the first terminal, start the broker. It listens on `127.0.0.1:9092`; the
+controller listens on `127.0.0.1:9093`.
 
 ```sh
 npm start -- --log-dir ./data/kafka \
@@ -54,9 +91,10 @@ npm start -- --log-dir ./data/kafka \
   --controller-tls-ca-file ./data/kafka/controller.crt
 ```
 
-In a second terminal, save this as `example.mjs` at the repository root. It
-sends one record to the `orders` topic and reads it back. The local broker
-creates the topic on first use.
+### Produce and consume a record
+
+In a second terminal, save this as `example.mjs` at the repository root and
+run `node example.mjs`. The broker creates the `orders` topic on first use.
 
 ```js
 import { KafkaClient } from 'kafka-typescript/client';
@@ -83,14 +121,14 @@ try {
 }
 ```
 
-Run `node example.mjs` to see the record.
+The program prints:
 
 ```text
 Order created
 ```
 
-Stop the broker with Ctrl+C. To restart with the same records and consumer
-offsets, run the start command again with the same data directory.
+Stop the broker with Ctrl+C. Start it again with the same data directory to
+recover the records and consumer offsets.
 
 ## Guides
 
@@ -101,6 +139,7 @@ offsets, run the start command again with the same data directory.
 | Review package capabilities by release | [Changelog](CHANGELOG.md) |
 | Report a potential security issue | [Security policy](SECURITY.md) |
 | Connect an app, send records, or join a consumer group | [TypeScript client](docs/client.md) |
+| Create, inspect, pause, or restart Kafka Connect connectors | [Kafka Connect client](docs/connect.md) |
 | Configure storage, start a cluster, or embed a broker | [Run a broker](docs/broker.md) |
 | Set up TLS, SCRAM, ACLs, or delegation tokens | [Secure a broker](docs/security.md) |
 | Check API versions or look up wire behavior | [Kafka protocol](docs/protocol.md) |

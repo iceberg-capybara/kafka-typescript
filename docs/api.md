@@ -19,6 +19,11 @@ The `client` entry point groups client classes, their option and result types,
 SASL options, and client-facing error classes. Use the storage entry point for
 direct log-manager and partition-log access.
 
+Manage Kafka Connect workers from `kafka-typescript/connect` with
+`KafkaConnectRestClient`. It exposes typed connector, task, plugin validation,
+topic, and source offset operations over the worker's HTTP REST API. See the
+[Kafka Connect guide](connect.md) for examples.
+
 ## Client
 
 ### `KafkaClient`
@@ -98,12 +103,14 @@ Administrative operations are grouped by area. For example, create a topic
 with `kafka.admin.topics.createTopics(options)` and inspect a group with
 `kafka.admin.groups.describeGroups(options)`. `KafkaAdminClient` is available
 as a type when an application accepts the admin surface separately. The
-signatures below describe its read-only namespaces; option and response types
-come from the client and protocol entry points.
+following signatures show its topic, group, security, and cluster namespaces.
+They include operations that inspect and change cluster resources. Option and
+response types come from the client and protocol entry points.
 
 ```ts
 type KafkaAdminClient = Readonly<{
   topics: Readonly<{
+    fetchOffsetBounds(topic: string): Promise<readonly KafkaOffsetBounds[]>;
     describeTopicPartitions(request?: KafkaDescribeTopicPartitionsRequest): Promise<KafkaDescribeTopicPartitionsResponse>;
     describeProducers(request: KafkaDescribeProducersRequest): Promise<KafkaDescribeProducersResponse>;
     describeLogDirs(request?: KafkaDescribeLogDirsOptions): Promise<readonly KafkaDescribeLogDirsBrokerResponse[]>;

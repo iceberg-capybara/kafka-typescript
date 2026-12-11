@@ -1,8 +1,9 @@
 # Secure a broker
 
-Use TLS to encrypt connections, SCRAM, PLAIN, or OAUTHBEARER to authenticate
-clients, and ACLs to control what each principal can do. These settings apply
-to the broker started in the [local quickstart](../README.md#quickstart).
+TLS encrypts network traffic. SCRAM, PLAIN, and OAUTHBEARER authenticate
+clients, and ACLs control which actions each principal can take. This guide
+covers broker client connections and controller peer connections. The
+[local quickstart](../README.md#quickstart) configures TLS for its controller.
 
 On this page
 
@@ -230,7 +231,7 @@ their own expiry.
 SASL listeners limit unauthenticated request frames to 1 MiB by default. Set
 `maxUnauthenticatedRequestBytes` or `--max-unauthenticated-request-bytes` to
 choose another limit; `KAFKA_MAX_UNAUTHENTICATED_REQUEST_BYTES` sets it from
-the environment. The configured limit must not exceed `maxRequestBytes`.
+the environment. Set this value at or below `maxRequestBytes`.
 
 | CLI option | Environment variable |
 | --- | --- |
