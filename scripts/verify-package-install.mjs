@@ -19,8 +19,8 @@ function runNpm(arguments_, cwd) {
       maxBuffer: 10 * 1024 * 1024,
     });
   } catch (cause) {
-    if (cause.stdout) process.stderr.write(cause.stdout);
-    if (cause.stderr) process.stderr.write(cause.stderr);
+    if (cause.stdout) {process.stderr.write(cause.stdout);}
+    if (cause.stderr) {process.stderr.write(cause.stderr);}
     throw cause;
   }
 }
