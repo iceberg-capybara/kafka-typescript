@@ -5,11 +5,11 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { KafkaBrokerServer } from '../../dist/broker/server.js';
 import { KafkaClient } from '../../dist/client/kafka-client.js';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
 import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
 import { controllerTestTls } from '../fixtures/controller-tls.mjs';
+import { createTestBrokerServer } from '../fixtures/broker-test-harness.mjs';
 
 async function reservePorts(count) {
   const listeners = Array.from({ length: count }, () => createServer());
@@ -105,7 +105,7 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
       controllerEndpoint: { name: 'CONTROLLER', host: '127.0.0.1', port: node.controllerPort },
       controllerVoters: voters,
     });
-    servers.push(new KafkaBrokerServer({
+    servers.push(createTestBrokerServer({
       nodeId: node.nodeId,
       host: '127.0.0.1',
       controllerBindHost: '127.0.0.1',
@@ -426,7 +426,7 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
 
   const recoveredNode = nodes[stoppedServerIndex];
   assert.ok(recoveredNode);
-  const recoveredServer = new KafkaBrokerServer({
+  const recoveredServer = createTestBrokerServer({
     nodeId: recoveredNode.nodeId,
     host: '127.0.0.1',
     controllerBindHost: '127.0.0.1',
