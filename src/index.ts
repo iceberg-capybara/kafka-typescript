@@ -29,6 +29,7 @@ export {
   type KafkaDeleteTopicsOptions,
   type KafkaDeleteRecordsOptions,
   type KafkaDeleteRecordsResult,
+  type KafkaOffsetBounds,
   type KafkaDescribeLogDirsBrokerResponse,
   type KafkaDescribeLogDirsOptions,
   type KafkaAlterReplicaLogDirsBrokerResponse,
@@ -68,6 +69,7 @@ export type { KafkaClientTelemetryExporter } from './broker/client-telemetry-man
 export {
   KafkaStreamsTopologyDescriptionPermanentFailure,
   KafkaStreamsTopologyDescriptionTransientFailure,
+  type KafkaConsumerGroupMigrationPolicy,
   type KafkaStreamsGroupTopologyDescriptionPlugin,
 } from './broker/group-coordinator.js';
 export {
@@ -98,3 +100,25 @@ export {
   type KafkaConsumerRebalanceListener,
   type KafkaConsumerRecord,
 } from './client/kafka-consumer.js';
+export {
+  KafkaConnectRestClient,
+  KafkaConnectRestError,
+  type KafkaConnectConfigPatch,
+  type KafkaConnectConfigValidationItem,
+  type KafkaConnectConfigValidationError,
+  type KafkaConnectConfigValidationField,
+  type KafkaConnectConfigValidationResponse,
+  type KafkaConnectConnectorConfig,
+  type KafkaConnectConnectorInfo,
+  type KafkaConnectConnectorState,
+  type KafkaConnectConnectorStatus,
+  type KafkaConnectCreateConnectorRequest,
+  type KafkaConnectPluginInfo,
+  type KafkaConnectRequestOptions,
+  type KafkaConnectRestartOptions,
+  type KafkaConnectRestClientOptions,
+  type KafkaConnectSourceOffsetEntry,
+  type KafkaConnectTaskInfo,
+  type KafkaConnectTaskStatus,
+  type KafkaConnectWorkerInfo,
+} from './connect/rest-client.js';
