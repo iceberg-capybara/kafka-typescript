@@ -128,17 +128,11 @@ export function validateConsumerGroupHeartbeatRequest(
   apiVersion: number,
   request: KafkaConsumerGroupHeartbeatRequest,
 ): number {
-  if (!Number.isInteger(apiVersion) || apiVersion < 0 || apiVersion > 1 ||
-    request.groupId.length === 0 || request.memberId.length === 0 && apiVersion >= 1 ||
-    request.memberEpoch < -2 || request.instanceId === '' || request.rackId === '' ||
-    request.rebalanceTimeoutMs < -1 || request.subscribedTopicNames?.some((topic) => topic.length === 0) ||
-    apiVersion === 0 && request.subscribedTopicRegex !== null) {
+  if (hasInvalidConsumerHeartbeatBaseFields(apiVersion, request)) {
     return invalidRequest;
   }
   if (request.memberEpoch === 0) {
-    if (request.rebalanceTimeoutMs < 0 ||
-      request.subscribedTopicNames === null && request.subscribedTopicRegex === null ||
-      request.topicPartitions !== null && request.topicPartitions.length > 0) {
+    if (hasInvalidInitialConsumerHeartbeatFields(request)) {
       return invalidRequest;
     }
     if (request.subscribedTopicRegex !== null &&
@@ -154,6 +148,26 @@ export function validateConsumerGroupHeartbeatRequest(
     return invalidRegularExpression;
   }
   return 0;
+}
+
+function hasInvalidConsumerHeartbeatBaseFields(
+  apiVersion: number,
+  request: KafkaConsumerGroupHeartbeatRequest,
+): boolean {
+  const invalidApiVersion = !Number.isInteger(apiVersion) || apiVersion < 0 || apiVersion > 1;
+  const invalidMember = request.memberId.length === 0 && apiVersion >= 1;
+  const invalidIdentity = request.groupId.length === 0 || request.memberEpoch < -2 ||
+    request.instanceId === '' || request.rackId === '';
+  const invalidSubscription = request.rebalanceTimeoutMs < -1 ||
+    request.subscribedTopicNames?.some((topic) => topic.length === 0) === true ||
+    apiVersion === 0 && request.subscribedTopicRegex !== null;
+  return invalidApiVersion || invalidMember || invalidIdentity || invalidSubscription;
+}
+
+function hasInvalidInitialConsumerHeartbeatFields(request: KafkaConsumerGroupHeartbeatRequest): boolean {
+  return request.rebalanceTimeoutMs < 0 ||
+    request.subscribedTopicNames === null && request.subscribedTopicRegex === null ||
+    request.topicPartitions === null || request.topicPartitions.length > 0;
 }
 
 export function cloneConsumerGroupState(group: ConsumerGroupState | undefined, groupId: string): ConsumerGroupState {
@@ -233,16 +247,35 @@ export function selectConsumerGroupAssignor(
   group: ConsumerGroupState,
   requested: string | null,
   supported: readonly ('uniform' | 'range')[],
+  memberId?: string,
 ): 'uniform' | 'range' | null {
-  const current = [...group.members.values()]
-    .map((member) => member.metadata.serverAssignor)
-    .find((assignor): assignor is string => assignor !== null);
-  const selected = requested ?? current ?? supported[0];
-  if (selected !== 'uniform' && selected !== 'range' || !supported.includes(selected)) {
+  if (requested !== null && requested !== 'uniform' && requested !== 'range') {
     return null;
   }
-  if ([...group.members.values()].some((member) =>
-    member.metadata.serverAssignor !== null && member.metadata.serverAssignor !== selected)) {
+  const counts = new Map<string, number>();
+  let replacedMember = false;
+  for (const [candidateMemberId, member] of group.members) {
+    const assignor = candidateMemberId === memberId ? requested : member.metadata.serverAssignor;
+    if (candidateMemberId === memberId) {
+      replacedMember = true;
+    }
+    if (assignor !== null && assignor !== undefined) {
+      counts.set(assignor, (counts.get(assignor) ?? 0) + 1);
+    }
+  }
+  if (memberId !== undefined && !replacedMember && requested !== null) {
+    counts.set(requested, (counts.get(requested) ?? 0) + 1);
+  }
+  let selected: string | undefined;
+  let selectedCount = -1;
+  for (const [assignor, count] of counts) {
+    if (count > selectedCount) {
+      selected = assignor;
+      selectedCount = count;
+    }
+  }
+  selected ??= supported[0];
+  if (selected !== 'uniform' && selected !== 'range' || !supported.includes(selected)) {
     return null;
   }
   return selected;
@@ -262,14 +295,23 @@ export function updateConsumerGroupMemberMetadata(
     clientId,
     clientHost,
     subscribedTopicNames: request.subscribedTopicNames ?? previous.subscribedTopicNames,
-    subscribedTopicRegex: apiVersion >= 1 && request.subscribedTopicRegex !== null
-      ? request.subscribedTopicRegex.length === 0 ? null : request.subscribedTopicRegex
-      : previous.subscribedTopicRegex,
+    subscribedTopicRegex: resolveSubscribedTopicRegex(previous, request, apiVersion),
     rebalanceTimeoutMs: request.rebalanceTimeoutMs >= 0
       ? request.rebalanceTimeoutMs
       : previous.rebalanceTimeoutMs,
     serverAssignor: request.serverAssignor ?? previous.serverAssignor,
   };
+}
+
+function resolveSubscribedTopicRegex(
+  previous: KafkaConsumerGroupMemberMetadataRecord,
+  request: KafkaConsumerGroupHeartbeatRequest,
+  apiVersion: number,
+): string | null {
+  if (apiVersion < 1 || request.subscribedTopicRegex === null) {
+    return previous.subscribedTopicRegex;
+  }
+  return request.subscribedTopicRegex.length === 0 ? null : request.subscribedTopicRegex;
 }
 
 export function consumerGroupMemberMetadataEqual(
@@ -383,64 +425,6 @@ export function consumerGroupRecordTopicPartitionsEqual(
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-export function validateConsumerGroupOwnedPartitions(
-  requested: readonly KafkaConsumerGroupTopicPartitions[],
-  member: ConsumerGroupMemberState,
-  group: ConsumerGroupState,
-  logManager: KafkaLogManager,
-): KafkaConsumerGroupRecordTopicPartitions[] | number {
-  const owned = new Set([
-    ...flattenConsumerGroupPartitions(member.currentAssignment.assignedPartitions)
-      .map(({ topicId, partition }) => consumerGroupPartitionKey(topicId, partition)),
-    ...flattenConsumerGroupPartitions(member.currentAssignment.partitionsPendingRevocation)
-      .map(({ topicId, partition }) => consumerGroupPartitionKey(topicId, partition)),
-    ...flattenConsumerGroupPartitions(group.targetAssignments.get(member.metadata.memberId) ?? [])
-      .map(({ topicId, partition }) => consumerGroupPartitionKey(topicId, partition)),
-  ]);
-  const seen = new Set<string>();
-  const entries: Array<{ readonly topicId: string; readonly partition: number; readonly assignmentEpoch: number }> = [];
-  for (const topic of requested) {
-    const topicName = logManager.getTopicName(topic.topicId);
-    if (!topicName) {
-      return unknownTopicId;
-    }
-    const partitions = logManager.getTopicPartitionMetadata(topicName);
-    const seenInTopic = new Set<number>();
-    for (const partition of topic.partitions) {
-      const key = consumerGroupPartitionKey(topic.topicId, partition);
-      if (seenInTopic.has(partition)) {
-        return invalidRequest;
-      }
-      seenInTopic.add(partition);
-      if (!partitions[partition] || partition < 0) {
-        return unknownTopicOrPartition;
-      }
-      if (!owned.has(key)) {
-        return fencedMemberEpoch;
-      }
-      if (seen.has(key)) {
-        return invalidRequest;
-      }
-      seen.add(key);
-      entries.push({ topicId: topic.topicId, partition, assignmentEpoch: member.currentAssignment.memberEpoch });
-    }
-  }
-  return groupConsumerGroupPartitions(entries);
-}
-
-export function preserveConsumerGroupAssignmentEpochs(
-  requested: readonly KafkaConsumerGroupRecordTopicPartitions[],
-  previous: readonly KafkaConsumerGroupRecordTopicPartitions[],
-  defaultEpoch: number,
-): KafkaConsumerGroupRecordTopicPartitions[] {
-  const epochs = new Map(flattenConsumerGroupPartitions(previous)
-    .map((partition) => [consumerGroupPartitionKey(partition.topicId, partition.partition), partition.assignmentEpoch]));
-  return groupConsumerGroupPartitions(flattenConsumerGroupPartitions(requested, defaultEpoch).map((partition) => ({
-    ...partition,
-    assignmentEpoch: epochs.get(consumerGroupPartitionKey(partition.topicId, partition.partition)) ?? defaultEpoch,
-  })));
-}
-
 export function resetConsumerGroupAssignmentEpochsToZero(
   topics: readonly KafkaConsumerGroupRecordTopicPartitions[],
 ): KafkaConsumerGroupRecordTopicPartitions[] {
@@ -465,6 +449,7 @@ export function reconcileConsumerGroupMember(
   memberId: string,
   newlyJoined: boolean,
   forceResponse = false,
+  reportedOwnedPartitions: ReadonlySet<string> | null = null,
 ): KafkaConsumerGroupAssignment | null {
   const member = group.members.get(memberId);
   if (!member) {
@@ -479,14 +464,19 @@ export function reconcileConsumerGroupMember(
   const currentAndPending = uniqueConsumerGroupPartitions([...current, ...pending]);
   const revoked = currentAndPending.filter(({ topicId, partition }) =>
     !targetKeys.has(consumerGroupPartitionKey(topicId, partition)));
-  if (revoked.length > 0) {
-    const retained = current.filter(({ topicId, partition }) =>
-      targetKeys.has(consumerGroupPartitionKey(topicId, partition)));
+  const stillOwnsRevokedPartitions = reportedOwnedPartitions === null
+    ? revoked.length > 0
+    : revoked.some(({ topicId, partition }) =>
+      reportedOwnedPartitions.has(consumerGroupPartitionKey(topicId, partition)));
+  const pendingRevocation = stillOwnsRevokedPartitions ? revoked : [];
+  const retained = current.filter(({ topicId, partition }) =>
+    targetKeys.has(consumerGroupPartitionKey(topicId, partition)));
+  if (pendingRevocation.length > 0) {
     member.currentAssignment = {
       ...previousAssignment,
       state: 1,
       assignedPartitions: groupConsumerGroupPartitions(retained),
-      partitionsPendingRevocation: groupConsumerGroupPartitions(revoked),
+      partitionsPendingRevocation: groupConsumerGroupPartitions(pendingRevocation),
     };
     return { topicPartitions: protocolConsumerGroupPartitions(member.currentAssignment.assignedPartitions) };
   }
@@ -504,7 +494,7 @@ export function reconcileConsumerGroupMember(
       ownerKeys.add(consumerGroupPartitionKey(partition.topicId, partition.partition));
     }
   }
-  const currentByKey = new Map(current.map((partition) => [
+  const currentByKey = new Map(retained.map((partition) => [
     consumerGroupPartitionKey(partition.topicId, partition.partition), partition,
   ]));
   for (const partition of flattenConsumerGroupPartitions(target, nextEpoch)) {
@@ -592,4 +582,46 @@ export function protocolConsumerGroupPartitions(
 
 export function consumerGroupPartitionKey(topicId: string, partition: number): string {
   return `${topicId}:${partition}`;
+}
+
+export function validateConsumerGroupOwnedPartitions(
+  requested: readonly KafkaConsumerGroupTopicPartitions[],
+  member: ConsumerGroupMemberState,
+  group: ConsumerGroupState,
+  logManager: KafkaLogManager,
+): KafkaConsumerGroupRecordTopicPartitions[] | number {
+  const owned = new Set([
+    ...flattenConsumerGroupPartitions(member.currentAssignment.assignedPartitions),
+    ...flattenConsumerGroupPartitions(member.currentAssignment.partitionsPendingRevocation),
+    ...flattenConsumerGroupPartitions(group.targetAssignments.get(member.metadata.memberId) ?? []),
+  ].map(({ topicId, partition }) => consumerGroupPartitionKey(topicId, partition)));
+  const seen = new Set<string>();
+  const entries: Array<{ readonly topicId: string; readonly partition: number; readonly assignmentEpoch: number }> = [];
+  for (const topic of requested) {
+    const topicName = logManager.getTopicName(topic.topicId);
+    if (!topicName) {
+      return unknownTopicId;
+    }
+    const partitions = logManager.getTopicPartitionMetadata(topicName);
+    const seenInTopic = new Set<number>();
+    for (const partition of topic.partitions) {
+      const key = consumerGroupPartitionKey(topic.topicId, partition);
+      if (seenInTopic.has(partition)) {
+        return invalidRequest;
+      }
+      seenInTopic.add(partition);
+      if (!partitions[partition] || partition < 0) {
+        return unknownTopicOrPartition;
+      }
+      if (!owned.has(key)) {
+        return fencedMemberEpoch;
+      }
+      if (seen.has(key)) {
+        return invalidRequest;
+      }
+      seen.add(key);
+      entries.push({ topicId: topic.topicId, partition, assignmentEpoch: member.currentAssignment.memberEpoch });
+    }
+  }
+  return groupConsumerGroupPartitions(entries);
 }

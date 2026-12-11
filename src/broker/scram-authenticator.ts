@@ -322,11 +322,12 @@ async function finishOAuthBearerExchange(
     } catch {
       return authenticationFailure(session, 'OAUTHBEARER authentication failed.');
     }
-    const principal = typeof authentication === 'string'
-      ? authentication
-      : typeof authentication === 'object' && authentication !== null
-        ? authentication.principal
-        : undefined;
+    let principal: string | undefined;
+    if (typeof authentication === 'string') {
+      principal = authentication;
+    } else if (typeof authentication === 'object' && authentication !== null) {
+      principal = authentication.principal;
+    }
     if (typeof principal !== 'string' || principal.length === 0) {
       const challenge = '{"status":"invalid_token"}';
       session.oauthBearerError = challenge;

@@ -10,7 +10,7 @@ import {
   unsupportedEndpointType,
 } from '../protocol/error-codes.js';
 import {
-  KafkaAclAuthorizer,
+  type KafkaAclAuthorizer,
   kafkaAclOperations,
   kafkaAclResourceTypes,
 } from './acl-authorizer.js';
@@ -398,14 +398,18 @@ export class KafkaDescribeApiHandler {
               return [];
             }
             const currentLogEndOffset = currentLogEndOffsets.get(partitionKey);
+            let offsetLag = 0n;
+            if (partitionEntry.isFuture) {
+              offsetLag = currentLogEndOffset === undefined
+                ? -1n
+                : currentLogEndOffset - partitionLog.logEndOffset;
+            } else if (partitionLog.highWatermark > partitionLog.logEndOffset) {
+              offsetLag = partitionLog.highWatermark - partitionLog.logEndOffset;
+            }
             return [{
               partitionIndex,
               partitionSize: partitionLog.sizeBytes,
-              offsetLag: partitionEntry.isFuture
-                ? currentLogEndOffset === undefined ? -1n : currentLogEndOffset - partitionLog.logEndOffset
-                : partitionLog.highWatermark > partitionLog.logEndOffset
-                  ? partitionLog.highWatermark - partitionLog.logEndOffset
-                  : 0n,
+              offsetLag,
               isFuture: partitionEntry.isFuture,
             }];
           });

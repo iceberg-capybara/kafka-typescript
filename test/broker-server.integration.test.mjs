@@ -7,7 +7,7 @@ import { connect as createTlsConnection } from 'node:tls';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { KafkaBrokerServer } from '../dist/broker/server.js';
+import { createTestBrokerServer } from './fixtures/broker-test-harness.mjs';
 import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaConnection } from '../dist/network/kafka-connection.js';
 import { authenticateKafkaConnection } from '../dist/client/sasl.js';
@@ -20,7 +20,7 @@ import {
   KafkaProtocolError,
 } from '../dist/errors.js';
 import { createKafkaSaslSession } from '../dist/broker/scram-authenticator.js';
-import { kafkaAclOperations, kafkaAclResourceTypes } from '../dist/broker/acl-authorizer.js';
+import { KafkaAclAuthorizer, kafkaAclOperations, kafkaAclResourceTypes } from '../dist/broker/acl-authorizer.js';
 import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
 import {
   decodeDeleteRecordsResponseV1,
@@ -306,7 +306,7 @@ async function startBroker(t, options = {}) {
           port: await reservePort(),
         },
       });
-      broker = new KafkaBrokerServer({
+      broker = createTestBrokerServer({
         host: '127.0.0.1',
         controllerBindHost: '127.0.0.1',
         port: 0,
@@ -335,7 +335,6 @@ async function startBroker(t, options = {}) {
     throw error;
   }
   assert.ok(broker && address);
-  let client;
   let consumer;
   const clients = [];
   t.after(async () => {
@@ -349,7 +348,7 @@ async function startBroker(t, options = {}) {
       await rm(root, { recursive: true, force: true });
     }
   });
-  client = new KafkaClient({ brokers: [`${address.host}:${address.port}`], clientId: 'coverage-test' });
+  const client = new KafkaClient({ brokers: [`${address.host}:${address.port}`], clientId: 'coverage-test' });
   clients.push(client);
   return {
     address,
@@ -471,7 +470,7 @@ test('broker startup failure closes partially initialized services and permits s
     nodeId: 1,
     controllerEndpoint: { name: 'CONTROLLER', host: '127.0.0.1', port: await reservePort() },
   });
-  const broker = new KafkaBrokerServer({
+  const broker = createTestBrokerServer({
     host: '127.0.0.1',
     controllerBindHost: '127.0.0.1',
     port: 0,
@@ -561,10 +560,10 @@ test('broker validates listener, storage, membership, security, and size options
   ];
 
   for (const [options, message] of invalidOptions) {
-    assert.throws(() => new KafkaBrokerServer({ logDirectory, ...options }), message);
+    assert.throws(() => createTestBrokerServer({ logDirectory, ...options }), message);
   }
 
-  const broker = new KafkaBrokerServer({
+  const broker = createTestBrokerServer({
     logDirectory,
     host: '0.0.0.0',
     brokers: [{ nodeId: 1, host: 'broker.example', port: 9092, rack: null }],
@@ -582,7 +581,7 @@ test('broker validates listener, storage, membership, security, and size options
 });
 
 test('broker reports unavailable internal services before startup', () => {
-  const broker = new KafkaBrokerServer({
+  const broker = createTestBrokerServer({
     host: '127.0.0.1',
     port: 0,
     logDirectory: '/tmp/kafka-broker-not-started',
@@ -598,7 +597,7 @@ test('broker reports unavailable internal services before startup', () => {
 });
 
 test('broker dispatch enforces listener, authentication, and API version gates', async () => {
-  const broker = new KafkaBrokerServer({ logDirectory: '/tmp/kafka-dispatch-gates' });
+  const broker = createTestBrokerServer({ logDirectory: '/tmp/kafka-dispatch-gates' });
   const dispatch = (apiKey, apiVersion, listener = 'broker', saslSession = createKafkaSaslSession()) =>
     broker.dispatch({ apiKey, apiVersion, correlationId: 1, clientId: 'dispatch-test', body: new Uint8Array() },
       new AbortController().signal, listener, '127.0.0.1', 'dispatch-test', saslSession,
@@ -1146,7 +1145,7 @@ test('SASL listener rejects an oversized unauthenticated frame from its length p
     await new Promise((resolve, reject) => {
       let settled = false;
       const finish = (callback, value) => {
-        if (settled) return;
+        if (settled) {return;}
         settled = true;
         clearTimeout(timeout);
         callback(value);
@@ -1156,7 +1155,7 @@ test('SASL listener rejects an oversized unauthenticated frame from its length p
         finish(reject, new Error('SASL listener kept an oversized unauthenticated frame open'));
       }, 3_000);
       socket.once('error', (error) => {
-        if (error.code !== 'ECONNRESET') finish(reject, error);
+        if (error.code !== 'ECONNRESET') {finish(reject, error);}
       });
       socket.once('close', () => finish(resolve));
       socket.once('connect', () => {
@@ -1231,7 +1230,7 @@ test('broker quota throttle wait handles an abort during listener registration',
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     assert.equal(socket.writes, 1);
-    await Promise.all([...broker.requestTasks]);
+    await Promise.all(broker.requestTasks);
     assert.ok(abortReads >= 6);
   } finally {
     socket.emit('close');
@@ -1790,7 +1789,7 @@ test('broker lets an out-of-sync follower rejoin ISR while writes continue', asy
 });
 
 test('broker offset wait helpers honor replica progress, aborts, and deadlines', async () => {
-  const broker = new KafkaBrokerServer({
+  const broker = createTestBrokerServer({
     logDirectory: '/tmp/kafka-server-offset-waits',
     brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092 }],
   });
@@ -1928,7 +1927,7 @@ test('broker submits ISR changes to the controller and skips missing voter or pa
 });
 
 test('broker routes transaction markers across coordinator, local, and remote outcomes', async () => {
-  const broker = new KafkaBrokerServer({
+  const broker = createTestBrokerServer({
     logDirectory: '/tmp/kafka-transaction-marker-routing',
     brokers: [
       { nodeId: 1, host: '127.0.0.1', port: 9092 },
@@ -2059,7 +2058,7 @@ test('broker routes transaction markers across coordinator, local, and remote ou
 });
 
 test('WriteTxnMarkers dispatch authorizes and encodes each marker result', async () => {
-  const broker = new KafkaBrokerServer({ logDirectory: '/tmp/kafka-write-markers-dispatch' });
+  const broker = createTestBrokerServer({ logDirectory: '/tmp/kafka-write-markers-dispatch' });
   const originalAuthorization = broker.isAuthorized;
   const originalLogManager = broker.requireLogManager;
   const originalAppend = broker.appendTransactionMarkerPartitions;
@@ -2345,12 +2344,21 @@ test('OffsetForLeaderEpoch reports authorization, replica, storage, and epoch er
       return metadata;
     }
     return [
-      ...metadata.map((partition, index) => index === 1
-        ? { ...partition, replicas: [2] }
-        : index === 2 ? { ...partition, leaderEpoch: leaderEpoch + 1 }
-          : index === 3 ? { ...partition, leaderId: 2, replicas: [broker.nodeId, 2] }
-            : index === 4 ? { ...partition, leaderId: -1 }
-              : partition),
+      ...metadata.map((partition, index) => {
+        if (index === 1) {
+          return { ...partition, replicas: [2] };
+        }
+        if (index === 2) {
+          return { ...partition, leaderEpoch: leaderEpoch + 1 };
+        }
+        if (index === 3) {
+          return { ...partition, leaderId: 2, replicas: [broker.nodeId, 2] };
+        }
+        if (index === 4) {
+          return { ...partition, leaderId: -1 };
+        }
+        return partition;
+      }),
       { ...metadata[0], partition: 5 },
     ];
   };
@@ -2717,7 +2725,7 @@ test('Produce handler reports authorization, topic, leader, and storage outcomes
   let metadataReads = 0;
   broker.refreshInSyncReplicas = async () => {};
   logManager.getTopicPartitionMetadata = (topicName) => {
-    if (topicName !== 'produce-coverage') return originalMetadata.call(logManager, topicName);
+    if (topicName !== 'produce-coverage') {return originalMetadata.call(logManager, topicName);}
     const current = originalMetadata.call(logManager, topicName)[0];
     assert.ok(current);
     metadataReads += 1;
@@ -2813,7 +2821,7 @@ test('Produce appends independent partitions concurrently and preserves response
       startedCount += 1;
       activeCount += 1;
       maximumActiveCount = Math.max(maximumActiveCount, activeCount);
-      if (startedCount === 16) resolveFirstBatchStarted();
+      if (startedCount === 16) {resolveFirstBatchStarted();}
       try {
         await appendGate;
         return await originalAppend.apply(partitionLog, args);
@@ -2866,7 +2874,7 @@ test('Produce appends independent partitions concurrently and preserves response
     releaseAppends();
     partitionLogs.forEach((partitionLog, index) => {
       const originalAppend = originalAppends[index];
-      if (originalAppend) partitionLog.append = originalAppend;
+      if (originalAppend) {partitionLog.append = originalAppend;}
     });
   }
 
@@ -3660,8 +3668,14 @@ test('broker dispatch maps transaction coordinator authorization and legacy erro
   const originalAddPartitions = transactionManager.addPartitions;
   transactionManager.addPartitions = async () => 90;
   try {
-    assert.deepEqual(decodeAddPartitionsToTxnResponse(0, await dispatch(24, 0, partitionRequest))
-      .topics.map(({ partitions }) => partitions[0]?.errorCode), [47, 3]);
+    const validPartitionRequest = encodeAddPartitionsToTxnRequest(0, {
+      transactionalId,
+      producerId: 9n,
+      producerEpoch: 0,
+      topics: [{ name: topicName, partitions: [0] }],
+    });
+    assert.deepEqual(decodeAddPartitionsToTxnResponse(0, await dispatch(24, 0, validPartitionRequest))
+      .topics.map(({ partitions }) => partitions[0]?.errorCode), [47]);
   } finally {
     transactionManager.addPartitions = originalAddPartitions;
   }
@@ -3674,8 +3688,14 @@ test('broker dispatch maps transaction coordinator authorization and legacy erro
   };
   transactionManager.addPartitions = async () => 0;
   try {
-    assert.deepEqual(decodeAddPartitionsToTxnResponse(0, await dispatch(24, 0, partitionRequest))
-      .topics.map(({ partitions }) => partitions[0]?.errorCode), [0, 3]);
+    const remotePartitionRequest = encodeAddPartitionsToTxnRequest(0, {
+      transactionalId,
+      producerId: 9n,
+      producerEpoch: 0,
+      topics: [{ name: topicName, partitions: [0] }],
+    });
+    assert.deepEqual(decodeAddPartitionsToTxnResponse(0, await dispatch(24, 0, remotePartitionRequest))
+      .topics.map(({ partitions }) => partitions[0]?.errorCode), [0]);
   } finally {
     logManager.getTopicPartitionMetadata = originalGetTopicPartitionMetadata;
     transactionManager.addPartitions = originalAddPartitionsForRemoteLeader;
@@ -3706,13 +3726,11 @@ test('broker dispatch maps transaction coordinator authorization and legacy erro
     logManager.getTopicPartitionMetadata = originalGroupPartitionMetadata;
     transactionManager.addOffsetsToTransaction = originalAddOffsets;
   }
-  logManager.getTopicPartitionMetadata = function hideOffsetPartitionMetadata(topic) {
-    return topic === '__consumer_offsets' ? [] : originalGroupPartitionMetadata.call(this, topic);
-  };
+  transactionManager.addOffsetsToTransaction = async () => 15;
   try {
     assert.equal(decodeAddOffsetsToTxnResponse(0, await dispatch(25, 0, offsetsRequest)).errorCode, 15);
   } finally {
-    logManager.getTopicPartitionMetadata = originalGroupPartitionMetadata;
+    transactionManager.addOffsetsToTransaction = originalAddOffsets;
   }
   transactionManager.addOffsetsToTransaction = async () => 90;
   try {
@@ -4460,11 +4478,11 @@ test('broker validates raw topic creation and partition expansion requests', asy
 
   const originalCreateTopic = logManager.createTopicIfAbsent;
   logManager.createTopicIfAbsent = async (name) => {
-    if (name === 'create-metadata-timeout') return { committed: false, created: false, partitions: [] };
-    if (name === 'create-existing-topic') return { committed: true, created: false, partitions: [] };
-    if (name === 'create-commit-timeout') throw new KafkaMetadataCommitTimeoutError(name);
-    if (name === 'create-invalid-name') throw new KafkaProtocolError('topic name is invalid');
-    if (name === 'create-storage-failure') throw new Error('storage unavailable');
+    if (name === 'create-metadata-timeout') {return { committed: false, created: false, partitions: [] };}
+    if (name === 'create-existing-topic') {return { committed: true, created: false, partitions: [] };}
+    if (name === 'create-commit-timeout') {throw new KafkaMetadataCommitTimeoutError(name);}
+    if (name === 'create-invalid-name') {throw new KafkaProtocolError('topic name is invalid');}
+    if (name === 'create-storage-failure') {throw new Error('storage unavailable');}
     return { committed: true, created: true, partitions: [] };
   };
   try {
@@ -4930,7 +4948,7 @@ test('broker lists, describes, filters, and deletes modern consumer groups', asy
     subscribedTopicNames: ['unmatched-group-admin-topic'],
     subscribedTopicRegex: null,
     serverAssignor: null,
-    topicPartitions: null,
+    topicPartitions: [],
   });
   assert.equal(joined.errorCode, 0);
   assert.ok(joined.memberId);
@@ -5481,7 +5499,7 @@ test('broker applies request quota throttle time at the OffsetDelete response fi
       responseHeaderVersion: responseHeaderVersionForApi(47, 0),
     });
     const decoded = decodeOffsetDeleteResponseV0(response.body);
-    assert.equal(decoded.errorCode, 0);
+    assert.equal(decoded.errorCode, 69);
     assert.equal(decoded.throttleTimeMs, 17);
     assert.deepEqual(decoded.topics, []);
   } finally {
@@ -5537,31 +5555,21 @@ test('broker applies ACL denials to produce, metadata, and configuration request
 });
 
 test('InitProducerId falls back to topic write authorization when cluster access is denied', async (t) => {
-  const { broker, client } = await startBroker(t, {
-    aclAuthorizer: { allowEveryoneIfNoAclFound: true },
-  });
+  const { broker, client } = await startBroker(t);
   await client.connect();
+  broker.aclAuthorizer = new KafkaAclAuthorizer({ superUsers: ['User:ANONYMOUS'] });
   const createdAcls = await client.createAcls({ creations: [
-    {
-      resourceType: 4,
-      resourceName: 'kafka-cluster',
-      patternType: 3,
-      principal: 'User:*',
-      host: '*',
-      operation: 12,
-      permissionType: 2,
-    },
     {
       resourceType: 2,
       resourceName: 'producer-id-access',
       patternType: 3,
-      principal: 'User:ANONYMOUS',
+      principal: 'User:BOB',
       host: '*',
       operation: 4,
-      permissionType: 3,
+      permissionType: 2,
     },
   ] });
-  assert.deepEqual(createdAcls.results.map(({ errorCode }) => errorCode), [0, 0]);
+  assert.deepEqual(createdAcls.results.map(({ errorCode }) => errorCode), [0]);
 
   const session = createKafkaSaslSession();
   const originalAllocateProducerIdRange = broker.allocateProducerIdRange;
@@ -5698,7 +5706,7 @@ test('broker dispatch authenticates SCRAM clients through handshake and proof re
     defaultPartitions: 1,
     logRetentionCheckIntervalMs: 60_000,
   });
-  const server = new KafkaBrokerServer({
+  const server = createTestBrokerServer({
     logDirectory,
     saslMechanisms: ['SCRAM-SHA-256'],
     connectionsMaxReauthMs: 1_000,
@@ -6610,6 +6618,21 @@ test('broker group and share dispatch maps group and topic authorization failure
   const groupCoordinator = broker.groupCoordinator;
   assert.ok(groupCoordinator);
   const originalDeleteGroups = groupCoordinator.deleteGroups;
+  const groupJoinRequest = {
+    groupId: 'auth-group',
+    apiVersion: 4,
+    memberId: '',
+    sessionTimeoutMs: 10_000,
+    rebalanceTimeoutMs: 10_000,
+    protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['auth-topic']) }],
+  };
+  const groupReservation = await groupCoordinator.joinGroup(groupJoinRequest);
+  const joinedGroup = groupReservation.errorCode === 79
+    ? await groupCoordinator.joinGroup({ ...groupJoinRequest, memberId: groupReservation.memberId })
+    : groupReservation;
+  assert.equal(joinedGroup.errorCode, 0);
+  await groupCoordinator.leaveGroup({ groupId: 'auth-group', members: [{ memberId: joinedGroup.memberId }] });
   const session = createKafkaSaslSession();
   const dispatch = async (apiKey, apiVersion, body, authorization) => {
     broker.isAuthorized = authorization;

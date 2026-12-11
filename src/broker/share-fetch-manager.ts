@@ -13,9 +13,9 @@ import {
   unknownTopicOrPartition,
 } from '../protocol/error-codes.js';
 import { KafkaProtocolError } from '../errors.js';
+import { compareOrderedScalars } from '../utils/comparison.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
 import type {
-  KafkaShareAcknowledgePartitionResponse,
   KafkaShareAcknowledgeRequest,
   KafkaShareAcknowledgeResponse,
   KafkaShareAcknowledgeType,
@@ -26,9 +26,58 @@ import type {
 } from '../protocol/share.js';
 import type { KafkaShareStateRpcBatch } from '../protocol/share-state.js';
 import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
-import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaShareCoordinatorAddress, KafkaSharePartitionIdentity } from './share-state-manager.js';
-import { KafkaShareStateClient } from './share-state-client.js';
+import { type KafkaShareStateClient } from './share-state-client.js';
+import {
+  acknowledgementRanges,
+  advanceShareStartOffset,
+  archiveUnavailableOffsets,
+  coalesceStateBatches,
+  completedOffsetCount,
+  concatByteArrays,
+  emptyPartition,
+  findLockedRanges,
+  finalSessionEpoch,
+  groupAcknowledgeResponses,
+  groupAcquiredRanges,
+  groupFetchResponses,
+  mergeFetchPartitionResponses,
+  mergeLocalStateBatches,
+  nextShareRangeBoundary,
+  nextShareSessionEpoch,
+  noLeader,
+  responseBytes,
+  rewriteLockRange,
+  runtimeKey,
+  sharePartitionKey,
+  shareSessionKey,
+  splitRecordBatches,
+  stateBatchesFromOffset,
+  type AckOutcome,
+  type LockedRange,
+  type ShareSessionPartition,
+} from './share-fetch-utils.js';
+import {
+  addAcknowledgementResponses,
+  addAcknowledgementToFetchResponse,
+  collectFetchResponseUpdates,
+  remainingFetchRecords,
+  shouldWaitForFetchBytes,
+} from './share-fetch-round.js';
+import type {
+  AcknowledgementChanges,
+  FetchPartitionLocation,
+  FetchPartitionRecords,
+  FetchPartitionRuntime,
+  FetchRangeState,
+  KafkaShareFetchResponseBudget,
+  PartitionOutcome,
+  PendingShareFetchAcquisition,
+  ShareFetchRoundContext,
+  SharePartitionLookup,
+  SharePartitionRuntime,
+  ShareSession,
+} from './share-fetch-models.js';
 
 
 
@@ -39,78 +88,12 @@ import { KafkaShareStateClient } from './share-state-client.js';
 
 
 const initialSessionEpoch = 0;
-const finalSessionEpoch = -1;
 const defaultAcquisitionLockTimeoutMs = 30_000;
 const defaultDeliveryCountLimit = 5;
 const defaultMaximumInFlightRecords = 2_000;
 const maximumShareSessions = 2_000;
 
-interface ShareSessionPartition {
-  readonly topicId: string;
-  readonly partitionIndex: number;
-}
 
-interface ShareSession {
-  readonly groupId: string;
-  readonly memberId: string;
-  readonly connectionId: string;
-  readonly partitions: Map<string, ShareSessionPartition>;
-  epoch: number;
-}
-
-interface ShareRecordLock {
-  readonly firstOffset: bigint;
-  readonly lastOffset: bigint;
-  readonly deliveryCount: number;
-  readonly memberId: string;
-  expiresAt: number;
-}
-
-interface SharePartitionRuntime {
-  readonly identity: KafkaSharePartitionIdentity;
-  readonly locks: ShareRecordLock[];
-  leaderEpoch: number;
-  stateEpoch: number;
-  startOffset: bigint;
-  deliveryCompleteCount: number;
-  stateBatches: KafkaShareStateRpcBatch[];
-  nextOffset: bigint;
-}
-
-interface SharePartitionLookup {
-  readonly topicName: string;
-  readonly metadata: KafkaTopicPartitionMetadata;
-  readonly log: KafkaPartitionLog;
-}
-
-interface PartitionOutcome {
-  readonly response: KafkaShareFetchPartitionResponse;
-  readonly acquiredCount: number;
-}
-
-interface KafkaShareFetchResponseBudget {
-  readonly maxFirstBatchBytes: number;
-  readonly reserve: () => Promise<void>;
-  readonly release: () => void;
-}
-
-interface AckOutcome {
-  readonly partitionIndex: number;
-  readonly errorCode: number;
-  readonly errorMessage: string | null;
-  readonly currentLeader: { readonly leaderId: number; readonly leaderEpoch: number };
-}
-
-interface AcknowledgementRange {
-  readonly firstOffset: bigint;
-  readonly lastOffset: bigint;
-  readonly acknowledgeType: KafkaShareAcknowledgeType;
-}
-
-interface LockedRange extends ShareRecordLock {
-  readonly firstOffset: bigint;
-  readonly lastOffset: bigint;
-}
 
 export class KafkaShareFetchManager {
   private readonly sessions = new Map<string, ShareSession>();
@@ -140,12 +123,12 @@ export class KafkaShareFetchManager {
   ): Promise<KafkaShareFetchResponse | null> {
     const requestError = this.validateFetchRequest(apiVersion, request);
     if (requestError !== 0) {
-      return this.emptyFetchResponse(apiVersion, requestError, this.errorMessage(requestError));
+      return this.emptyFetchResponse(apiVersion, requestError);
     }
     const groupId = request.groupId;
     const memberId = request.memberId;
     if (groupId === null || memberId === null) {
-      return this.emptyFetchResponse(apiVersion, invalidRequest, 'A group ID and member ID are required.');
+      return this.emptyFetchResponse(apiVersion, invalidRequest);
     }
     const hasAcknowledgements = request.topics.some((topic) =>
       topic.partitions.some((partition) => partition.acknowledgementBatches.length > 0));
@@ -154,126 +137,211 @@ export class KafkaShareFetchManager {
       return this.emptyFetchResponse(
         apiVersion,
         sessionResult.errorCode,
-        this.errorMessage(sessionResult.errorCode),
       );
     }
     const session = sessionResult.session;
     if (!session) {
-      return this.emptyFetchResponse(apiVersion, 0, null);
+      return this.emptyFetchResponse(apiVersion, 0);
     }
 
-    const acknowledgeResults = new Map<string, AckOutcome>();
+    const acknowledgeResults = await this.acknowledgeFetchPartitions(
+      apiVersion,
+      request,
+      groupId,
+      memberId,
+      isTopicAuthorized,
+    );
+
+    if (sessionResult.isFinal) {
+      return this.buildFinalAcknowledgementResponse(request, session, acknowledgeResults);
+    }
+
+    const context: ShareFetchRoundContext = {
+      request,
+      groupId,
+      memberId,
+      signal,
+      session,
+      isTopicAuthorized,
+      acknowledgeResults,
+      responseBudget,
+      state: { responses: new Map(), responseReservationHeld: false },
+    };
+    await this.fetchOneRound(context);
+    this.releaseEmptyFetchReservation(context);
+    await this.waitForMinimumFetchBytes(context);
+    if (signal.aborted) {
+      return null;
+    }
+    if (session.epoch !== nextShareSessionEpoch(request.shareSessionEpoch)) {
+      return this.emptyFetchResponse(apiVersion, invalidShareSessionEpoch);
+    }
+    return this.buildFetchResponse(request, session, acknowledgeResults, context.state.responses);
+  }
+
+  private async acknowledgeFetchPartitions(
+    apiVersion: number,
+    request: KafkaShareFetchRequest,
+    groupId: string,
+    memberId: string,
+    isTopicAuthorized: (topicId: string) => boolean,
+  ): Promise<Map<string, AckOutcome>> {
+    const results = new Map<string, AckOutcome>();
     for (const topic of request.topics) {
       for (const partition of topic.partitions) {
         if (partition.acknowledgementBatches.length === 0) {
           continue;
         }
         const key = sharePartitionKey(topic.topicId, partition.partitionIndex);
-        if (!isTopicAuthorized(topic.topicId)) {
-          acknowledgeResults.set(key, {
+        const result = isTopicAuthorized(topic.topicId)
+          ? await this.acknowledgePartition(
+            { groupId, topicId: topic.topicId, partition: partition.partitionIndex },
+            memberId,
+            partition.acknowledgementBatches,
+            apiVersion,
+            false,
+          )
+          : {
             partitionIndex: partition.partitionIndex,
             errorCode: topicAuthorizationFailed,
-            errorMessage: 'The authenticated principal is not authorized to read this topic.',
+            errorMessage: null,
             currentLeader: noLeader(),
-          });
+          };
+        results.set(key, result);
+      }
+    }
+    return results;
+  }
+
+  private async buildFinalAcknowledgementResponse(
+    request: KafkaShareFetchRequest,
+    session: ShareSession,
+    acknowledgeResults: ReadonlyMap<string, AckOutcome>,
+  ): Promise<KafkaShareFetchResponse> {
+    await this.releaseSession(session);
+    const finalPartitions = new Map<string, ShareSessionPartition>();
+    const finalResponses = new Map<string, KafkaShareFetchPartitionResponse>();
+    for (const topic of request.topics) {
+      for (const partition of topic.partitions) {
+        const key = sharePartitionKey(topic.topicId, partition.partitionIndex);
+        const acknowledgement = acknowledgeResults.get(key);
+        if (partition.acknowledgementBatches.length === 0 || !acknowledgement) {
           continue;
         }
-        acknowledgeResults.set(key, await this.acknowledgePartition(
-          { groupId, topicId: topic.topicId, partition: partition.partitionIndex },
-          memberId,
-          partition.acknowledgementBatches,
-          apiVersion,
-          false,
+        finalPartitions.set(key, {
+          topicId: topic.topicId,
+          partitionIndex: partition.partitionIndex,
+          requiresUpdateInResponse: true,
+        });
+        finalResponses.set(key, emptyPartition(
+          partition.partitionIndex,
+          acknowledgement.currentLeader,
+          acknowledgement,
         ));
       }
     }
-
-    if (sessionResult.isFinal) {
-      await this.releaseSession(session);
-      return this.emptyFetchResponse(apiVersion, 0, null);
-    }
-
-    const responses = new Map<string, KafkaShareFetchPartitionResponse>();
-    let responseReservationHeld = false;
-    const fetchOneRound = async (): Promise<void> => {
-      for (const partition of session.partitions.values()) {
-        if (signal.aborted) {
-          return;
-        }
-        const key = sharePartitionKey(partition.topicId, partition.partitionIndex);
-        const prior = responses.get(key);
-        if (!isTopicAuthorized(partition.topicId)) {
-          responses.set(key, emptyPartition(
-            partition.partitionIndex,
-            noLeader(),
-            acknowledgeResults.get(key),
-            topicAuthorizationFailed,
-          ));
-          continue;
-        }
-        const remainingBytes = Math.max(0, request.maxBytes - responseBytes(responses));
-        if (prior && prior.errorCode !== 0) {
-          continue;
-        }
-        const ack = acknowledgeResults.get(key);
-        if (request.isRenewAck === true || request.maxRecords === 0 || remainingBytes === 0) {
-          const metadata = this.partitionMetadata(partition.topicId, partition.partitionIndex);
-          const currentLeader = metadata ? this.currentLeader(metadata) : noLeader();
-          responses.set(key, prior
-            ? mergeFetchPartitionResponses(prior, emptyPartition(partition.partitionIndex, currentLeader, ack))
-            : emptyPartition(partition.partitionIndex, currentLeader, ack));
-          continue;
-        }
-        const remainingRecords = request.maxRecords === 0x7fff_ffff
-          ? request.maxRecords
-          : Math.max(0, request.maxRecords - (prior?.acquiredRecords.reduce(
-            (total, record) => total + Number(record.lastOffset - record.firstOffset + 1n),
-            0,
-          ) ?? 0));
-        if (remainingRecords === 0) {
-          if (!prior) {
-            const metadata = this.partitionMetadata(partition.topicId, partition.partitionIndex);
-            responses.set(key, emptyPartition(
-              partition.partitionIndex,
-              metadata ? this.currentLeader(metadata) : noLeader(),
-              ack,
-            ));
-          }
-          continue;
-        }
-        if (responseBudget && !responseReservationHeld) {
-          await responseBudget.reserve();
-          responseReservationHeld = true;
-        }
-        const outcome = await this.fetchPartition(
-          { groupId, topicId: partition.topicId, partition: partition.partitionIndex },
-          memberId,
-          remainingBytes,
-          remainingRecords,
-          request.batchSize,
-          request.shareAcquireMode ?? 0,
-          responseBudget?.maxFirstBatchBytes,
-        );
-        const response = {
-          ...outcome.response,
-          acknowledgeErrorCode: ack?.errorCode ?? prior?.acknowledgeErrorCode ?? 0,
-          acknowledgeErrorMessage: ack?.errorMessage ?? prior?.acknowledgeErrorMessage ?? null,
-        };
-        responses.set(key, prior ? mergeFetchPartitionResponses(prior, response) : response);
-      }
+    return {
+      throttleTimeMs: 0,
+      errorCode: 0,
+      errorMessage: null,
+      acquisitionLockTimeoutMs: this.recordLockDurationMs,
+      responses: groupFetchResponses(finalPartitions, finalResponses),
+      nodeEndpoints: this.nodeEndpoints(finalResponses.values()),
     };
+  }
 
+  private async fetchOneRound(context: ShareFetchRoundContext): Promise<void> {
+    for (const partition of context.session.partitions.values()) {
+      if (context.signal.aborted) {
+        return;
+      }
+      await this.fetchSessionPartition(context, partition);
+    }
+  }
+
+  private async fetchSessionPartition(
+    context: ShareFetchRoundContext,
+    partition: ShareSessionPartition,
+  ): Promise<void> {
+    const key = sharePartitionKey(partition.topicId, partition.partitionIndex);
+    const { responses } = context.state;
+    const prior = responses.get(key);
+    if (!context.isTopicAuthorized(partition.topicId)) {
+      responses.set(key, emptyPartition(
+        partition.partitionIndex,
+        noLeader(),
+        context.acknowledgeResults.get(key),
+        topicAuthorizationFailed,
+      ));
+      return;
+    }
+    if (prior && prior.errorCode !== 0) {
+      return;
+    }
+    const ack = context.acknowledgeResults.get(key);
+    const remainingBytes = Math.max(0, context.request.maxBytes - responseBytes(responses));
+    if (context.request.isRenewAck === true || context.request.maxRecords === 0 || remainingBytes === 0) {
+      this.setEmptySessionPartitionResponse(context, partition, prior, ack);
+      return;
+    }
+    const remainingRecords = remainingFetchRecords(context.request.maxRecords, prior);
+    if (remainingRecords === 0) {
+      if (!prior) {
+        this.setEmptySessionPartitionResponse(context, partition, prior, ack);
+      }
+      return;
+    }
+    await this.reserveFetchResponse(context);
+    const outcome = await this.fetchPartition(
+      { groupId: context.groupId, topicId: partition.topicId, partition: partition.partitionIndex },
+      context.memberId,
+      remainingBytes,
+      remainingRecords,
+      context.request.batchSize,
+      context.request.shareAcquireMode ?? 0,
+      context.responseBudget?.maxFirstBatchBytes,
+    );
+    const response = addAcknowledgementToFetchResponse(outcome.response, ack, prior);
+    responses.set(key, prior ? mergeFetchPartitionResponses(prior, response) : response);
+  }
+
+  private setEmptySessionPartitionResponse(
+    context: ShareFetchRoundContext,
+    partition: ShareSessionPartition,
+    prior: KafkaShareFetchPartitionResponse | undefined,
+    acknowledgement: AckOutcome | undefined,
+  ): void {
+    const metadata = this.partitionMetadata(partition.topicId, partition.partitionIndex);
+    const currentLeader = metadata ? this.currentLeader(metadata) : noLeader();
+    const response = emptyPartition(partition.partitionIndex, currentLeader, acknowledgement);
+    context.state.responses.set(
+      sharePartitionKey(partition.topicId, partition.partitionIndex),
+      prior ? mergeFetchPartitionResponses(prior, response) : response,
+    );
+  }
+
+  private async reserveFetchResponse(context: ShareFetchRoundContext): Promise<void> {
+    if (!context.responseBudget || context.state.responseReservationHeld) {
+      return;
+    }
+    await context.responseBudget.reserve();
+    context.state.responseReservationHeld = true;
+  }
+
+  private releaseEmptyFetchReservation(context: ShareFetchRoundContext): void {
+    if (responseBytes(context.state.responses) !== 0 || !context.state.responseReservationHeld) {
+      return;
+    }
+    context.responseBudget?.release();
+    context.state.responseReservationHeld = false;
+  }
+
+  private async waitForMinimumFetchBytes(context: ShareFetchRoundContext): Promise<void> {
+    const { request, session, signal, state } = context;
+    const deadline = Date.now() + request.maxWaitMs;
     let logGeneration = this.logManager.dataGeneration;
     let shareStateGeneration = this.shareStateGeneration;
-    await fetchOneRound();
-    if (responseBytes(responses) === 0 && responseReservationHeld) {
-      responseBudget?.release();
-      responseReservationHeld = false;
-    }
-    const deadline = Date.now() + request.maxWaitMs;
-    while (!signal.aborted && request.minBytes > 0 && Date.now() < deadline &&
-      responseBytes(responses) < request.minBytes &&
-      ![...responses.values()].every((response) => response.errorCode !== 0)) {
+    while (shouldWaitForFetchBytes(request, signal, deadline, state.responses)) {
       const remainingWaitMs = deadline - Date.now();
       const nextLockExpiry = this.nextLockExpiry(session);
       const lockWaitMs = nextLockExpiry === undefined
@@ -290,22 +358,27 @@ export class KafkaShareFetchManager {
       }
       logGeneration = this.logManager.dataGeneration;
       shareStateGeneration = this.shareStateGeneration;
-      await fetchOneRound();
-      if (responseBytes(responses) === 0 && responseReservationHeld) {
-        responseBudget?.release();
-        responseReservationHeld = false;
-      }
+      await this.fetchOneRound(context);
+      this.releaseEmptyFetchReservation(context);
     }
-    if (signal.aborted) {
-      return null;
-    }
+  }
+
+  private buildFetchResponse(
+    request: KafkaShareFetchRequest,
+    session: ShareSession,
+    acknowledgeResults: ReadonlyMap<string, AckOutcome>,
+    responses: ReadonlyMap<string, KafkaShareFetchPartitionResponse>,
+  ): KafkaShareFetchResponse {
+    const responsePartitions = new Map(session.partitions);
+    const responseUpdates = collectFetchResponseUpdates(session.partitions, responses);
+    addAcknowledgementResponses(request, acknowledgeResults, responses, responsePartitions, responseUpdates);
     return {
       throttleTimeMs: 0,
       errorCode: 0,
       errorMessage: null,
       acquisitionLockTimeoutMs: this.recordLockDurationMs,
-      responses: groupFetchResponses(session.partitions, responses),
-      nodeEndpoints: this.nodeEndpoints(responses.values()),
+      responses: groupFetchResponses(responsePartitions, responseUpdates),
+      nodeEndpoints: this.nodeEndpoints(responseUpdates.values()),
     };
   }
 
@@ -315,16 +388,12 @@ export class KafkaShareFetchManager {
     isTopicAuthorized: (topicId: string) => boolean = () => true,
   ): Promise<KafkaShareAcknowledgeResponse> {
     if (request.groupId === null || request.groupId.length === 0 ||
-      request.memberId === null || request.memberId.length === 0) {
-      return this.emptyAcknowledgeResponse(apiVersion, invalidRequest, 'A group ID and member ID are required.');
+      request.memberId === null || request.memberId.length === 0 || request.memberId.length > 36) {
+      return this.emptyAcknowledgeResponse(invalidRequest);
     }
     const sessionResult = this.updateAcknowledgeSession(request.groupId, request.memberId, request.shareSessionEpoch);
     if (sessionResult.errorCode !== 0 || !sessionResult.session) {
-      return this.emptyAcknowledgeResponse(
-        apiVersion,
-        sessionResult.errorCode,
-        this.errorMessage(sessionResult.errorCode),
-      );
+      return this.emptyAcknowledgeResponse(sessionResult.errorCode);
     }
     const results: Array<{ readonly topicId: string; readonly outcome: AckOutcome }> = [];
     for (const topic of request.topics) {
@@ -342,7 +411,7 @@ export class KafkaShareFetchManager {
             : {
               partitionIndex: partition.partitionIndex,
               errorCode: topicAuthorizationFailed,
-              errorMessage: 'The authenticated principal is not authorized to read this topic.',
+              errorMessage: null,
               currentLeader: noLeader(),
             },
         });
@@ -373,7 +442,7 @@ export class KafkaShareFetchManager {
 
   private validateFetchRequest(apiVersion: number, request: KafkaShareFetchRequest): number {
     if (apiVersion < 1 || apiVersion > 2 || request.groupId === null || request.groupId.length === 0 ||
-      request.memberId === null || request.memberId.length === 0 || request.maxWaitMs < 0 ||
+      request.memberId === null || request.memberId.length === 0 || request.memberId.length > 36 || request.maxWaitMs < 0 ||
       request.minBytes < 0 || request.maxBytes < 0 || request.maxRecords < 0 || request.batchSize < 0) {
       return invalidRequest;
     }
@@ -406,13 +475,6 @@ export class KafkaShareFetchManager {
       if (hasAcknowledgements) {
         return { errorCode: invalidRequest };
       }
-      const previous = this.sessions.get(key);
-      if (previous) {
-        await this.releaseSession(previous);
-      }
-      if (this.sessions.size >= maximumShareSessions) {
-        return { errorCode: shareSessionLimitReached };
-      }
       const session: ShareSession = {
         groupId,
         memberId,
@@ -422,6 +484,16 @@ export class KafkaShareFetchManager {
       };
       if (!this.updateSessionPartitions(session, request.topics, request.forgottenTopicsData)) {
         return { errorCode: invalidRequest };
+      }
+      const previous = this.sessions.get(key);
+      if (!previous && this.sessions.size >= maximumShareSessions) {
+        return { errorCode: shareSessionLimitReached };
+      }
+      if (previous) {
+        const releaseError = await this.releaseSessionPartitions(previous, [...previous.partitions.values()]);
+        if (releaseError !== 0) {
+          return { errorCode: releaseError };
+        }
       }
       this.sessions.set(key, session);
       return { errorCode: 0, session };
@@ -436,18 +508,22 @@ export class KafkaShareFetchManager {
     if (session.epoch !== request.shareSessionEpoch) {
       return { errorCode: invalidShareSessionEpoch };
     }
-    const forgottenKeys = new Set(request.forgottenTopicsData.flatMap((topic) =>
-      topic.partitions.map((partitionIndex) => sharePartitionKey(topic.topicId, partitionIndex))));
-    const forgottenPartitions = [...session.partitions.values()].filter((partition) =>
-      forgottenKeys.has(sharePartitionKey(partition.topicId, partition.partitionIndex)));
+    const previousPartitions = new Map(session.partitions);
     if (!this.updateSessionPartitions(session, request.topics, request.forgottenTopicsData)) {
       return { errorCode: invalidRequest };
     }
-    session.epoch += 1;
-    const forgottenError = await this.releaseSessionPartitions(session, forgottenPartitions);
-    if (forgottenError !== 0) {
-      return { errorCode: forgottenError };
+    const forgottenPartitions = [...previousPartitions]
+      .filter(([partitionKey]) => !session.partitions.has(partitionKey))
+      .map(([, partition]) => partition);
+    const releaseError = await this.releaseSessionPartitions(session, forgottenPartitions);
+    if (releaseError !== 0) {
+      session.partitions.clear();
+      for (const [partitionKey, partition] of previousPartitions) {
+        session.partitions.set(partitionKey, partition);
+      }
+      return { errorCode: releaseError };
     }
+    session.epoch = nextShareSessionEpoch(session.epoch);
     return { errorCode: 0, session };
   }
 
@@ -467,7 +543,7 @@ export class KafkaShareFetchManager {
       if (session.epoch !== epoch) {
         return { errorCode: invalidShareSessionEpoch };
       }
-      session.epoch += 1;
+      session.epoch = nextShareSessionEpoch(session.epoch);
     }
     return { errorCode: 0, session };
   }
@@ -485,11 +561,23 @@ export class KafkaShareFetchManager {
           return false;
         }
         seen.add(key);
-        session.partitions.set(key, { topicId: topic.topicId, partitionIndex: partition.partitionIndex });
+      }
+    }
+    for (const topic of topics) {
+      for (const partition of topic.partitions) {
+        const key = sharePartitionKey(topic.topicId, partition.partitionIndex);
+        session.partitions.set(key, {
+          topicId: topic.topicId,
+          partitionIndex: partition.partitionIndex,
+          requiresUpdateInResponse: true,
+        });
       }
     }
     for (const topic of forgottenTopics) {
       for (const partitionIndex of topic.partitions) {
+        if (!Number.isSafeInteger(partitionIndex) || partitionIndex < 0) {
+          return false;
+        }
         session.partitions.delete(sharePartitionKey(topic.topicId, partitionIndex));
       }
     }
@@ -505,234 +593,396 @@ export class KafkaShareFetchManager {
     shareAcquireMode: number,
     maxFirstBatchBytes = Number.MAX_SAFE_INTEGER,
   ): Promise<PartitionOutcome> {
-    const key = runtimeKey(identity);
-    return this.enqueue(key, async () => {
-      const lookup = this.lookupPartition(identity.topicId, identity.partition);
-      if (!lookup) {
-        const unknownId = this.logManager.getTopicName(identity.topicId) === undefined;
-        return {
-          response: emptyPartition(
-            identity.partition,
-            noLeader(),
-            undefined,
-            unknownId ? unknownTopicId : unknownTopicOrPartition,
-          ),
-          acquiredCount: 0,
-        };
-      }
-      const leader = this.currentLeader(lookup.metadata);
-      if (lookup.metadata.leaderId < 0) {
-        return { response: emptyPartition(identity.partition, leader, undefined, leaderNotAvailable), acquiredCount: 0 };
-      }
-      if (lookup.metadata.leaderId !== this.nodeId) {
-        return { response: emptyPartition(identity.partition, leader, undefined, notLeaderOrFollower), acquiredCount: 0 };
-      }
-      if (lookup.metadata.leaderEpoch === undefined || lookup.metadata.leaderEpoch < 0) {
-        return { response: emptyPartition(identity.partition, leader, undefined, leaderNotAvailable), acquiredCount: 0 };
-      }
-      const runtimeResult = await this.loadPartition(identity, lookup);
-      if (runtimeResult.errorCode !== 0 || !runtimeResult.runtime) {
-        return {
-          response: emptyPartition(identity.partition, leader, undefined, runtimeResult.errorCode),
-          acquiredCount: 0,
-        };
-      }
-      const runtime = runtimeResult.runtime;
-      const expirationError = await this.expireLocks(runtime);
-      if (expirationError !== 0) {
-        return { response: emptyPartition(identity.partition, leader, undefined, expirationError), acquiredCount: 0 };
-      }
-      if (maxRecords <= 0 || maxBytes <= 0) {
-        return { response: emptyPartition(identity.partition, leader), acquiredCount: 0 };
-      }
-      if (runtime.startOffset < lookup.log.logStartOffset) {
-        const staleOffsets = archiveUnavailableOffsets(
-          runtime.startOffset,
-          lookup.log.logStartOffset - 1n,
-          runtime.locks,
-          this.deliveryCountLimit,
-        );
-        if (staleOffsets.length > 0) {
-          const errorCode = await this.persistState(runtime, staleOffsets);
-          if (errorCode !== 0) {
-            return { response: emptyPartition(identity.partition, leader, undefined, errorCode), acquiredCount: 0 };
-          }
-        }
-      }
-      const inFlightRecordCount = runtime.locks.reduce((total, lock) =>
-        total + Number(lock.lastOffset - lock.firstOffset + 1n), 0);
-      const acquisitionLimit = Math.min(
-        maxRecords,
-        Math.max(0, this.maximumInFlightRecords - inFlightRecordCount),
+    return this.enqueue(runtimeKey(identity), () => this.fetchPartitionInQueue(
+      identity,
+      memberId,
+      maxBytes,
+      maxRecords,
+      batchSize,
+      shareAcquireMode,
+      maxFirstBatchBytes,
+    ));
+  }
+
+  private async fetchPartitionInQueue(
+    identity: KafkaSharePartitionIdentity,
+    memberId: string,
+    maxBytes: number,
+    maxRecords: number,
+    batchSize: number,
+    shareAcquireMode: number,
+    maxFirstBatchBytes: number,
+  ): Promise<PartitionOutcome> {
+    const location = this.resolveFetchPartitionLocation(identity);
+    if ('response' in location) {
+      return location;
+    }
+    const runtimeResult = await this.prepareFetchRuntime(identity, location, maxRecords, maxBytes);
+    if ('response' in runtimeResult) {
+      return runtimeResult;
+    }
+    const records = await this.fetchPartitionRecords(
+      identity,
+      memberId,
+      batchSize,
+      shareAcquireMode,
+      maxBytes,
+      maxFirstBatchBytes,
+      location,
+      runtimeResult,
+    );
+    if ('response' in records) {
+      return records;
+    }
+    return this.processFetchedPartition(records);
+  }
+
+  private resolveFetchPartitionLocation(
+    identity: KafkaSharePartitionIdentity,
+  ): FetchPartitionLocation | PartitionOutcome {
+    const lookup = this.lookupPartition(identity.topicId, identity.partition);
+    if (!lookup) {
+      const unknownId = this.logManager.getTopicName(identity.topicId) === undefined;
+      return this.partitionFetchError(
+        identity.partition,
+        unknownId ? unknownTopicId : unknownTopicOrPartition,
       );
-      if (acquisitionLimit === 0) {
-        return { response: emptyPartition(identity.partition, leader), acquiredCount: 0 };
-      }
-      const availableOffset = this.nextAvailableOffset(runtime);
-      const offset = availableOffset ?? runtime.nextOffset;
-      if (offset < lookup.log.logStartOffset) {
-        runtime.nextOffset = lookup.log.logStartOffset;
-      }
-      const fetchOffset = offset < lookup.log.logStartOffset ? lookup.log.logStartOffset : offset;
-      const fetched = await lookup.log.fetch(
-        fetchOffset,
-        Math.max(1, maxBytes),
-        true,
-        1,
-        lookup.log.highWatermark,
-        maxFirstBatchBytes,
-      );
-      if (fetched.oversizedBatch) {
-        return {
-          response: emptyPartition(identity.partition, leader, undefined, messageTooLarge),
-          acquiredCount: 0,
-        };
-      }
-      if (!fetched.records || fetched.records.byteLength === 0) {
-        return { response: emptyPartition(identity.partition, leader), acquiredCount: 0 };
-      }
-      const decoded = decodeRecordSetWithPosition(fetched.records, { includeControlRecords: true });
-      const recordBatchBytes = splitRecordBatches(fetched.records);
-      if (decoded.batches.length === 0) {
-        return { response: emptyPartition(identity.partition, leader), acquiredCount: 0 };
-      }
-      if (decoded.batches.length !== recordBatchBytes.length) {
-        throw new KafkaProtocolError('Kafka share fetch record batch metadata does not match its payload');
-      }
-      const recordLimitMode = shareAcquireMode === 1;
-      const pendingLocks: ShareRecordLock[] = [];
-      const pendingAcquisitionRanges: KafkaShareFetchPartitionResponse['acquiredRecords'][number][] = [];
-      const archived: KafkaShareStateRpcBatch[] = [];
-      const acquiredBatchIndices = new Set<number>();
-      let acquiredCount = 0;
-      let scanOffset = fetchOffset;
-      let expectedOffset = fetchOffset;
+    }
+    const leader = this.currentLeader(lookup.metadata);
+    if (lookup.metadata.leaderId < 0 || lookup.metadata.leaderEpoch === undefined ||
+      lookup.metadata.leaderEpoch < 0) {
+      return this.partitionFetchError(identity.partition, leaderNotAvailable, leader);
+    }
+    if (lookup.metadata.leaderId !== this.nodeId) {
+      return this.partitionFetchError(identity.partition, notLeaderOrFollower, leader);
+    }
+    return { lookup, leader };
+  }
 
-      for (let batchIndex = 0; batchIndex < decoded.batches.length; batchIndex += 1) {
-        const batch = decoded.batches[batchIndex];
-        if (!batch) {
-          continue;
-        }
-        const batchEndOffset = batch.baseOffset + BigInt(batch.lastOffsetDelta);
-        if (batch.baseOffset > expectedOffset) {
-          for (const archivedBatch of archiveUnavailableOffsets(
-            expectedOffset,
-            batch.baseOffset - 1n,
-            runtime.locks,
-            this.deliveryCountLimit,
-          )) {
-            archived.push(archivedBatch);
-          }
-        }
-        if (batchEndOffset + 1n > expectedOffset) {
-          expectedOffset = batchEndOffset + 1n;
-        }
-        const batchStartOffset = [batch.baseOffset, fetchOffset, runtime.startOffset]
-          .reduce((maximum, offset) => offset > maximum ? offset : maximum);
-        if (batchEndOffset < batchStartOffset) {
-          scanOffset = batchEndOffset + 1n > scanOffset ? batchEndOffset + 1n : scanOffset;
-          continue;
-        }
-        if (acquiredCount >= acquisitionLimit) {
-          scanOffset = batchStartOffset;
-          break;
-        }
+  private async prepareFetchRuntime(
+    identity: KafkaSharePartitionIdentity,
+    location: FetchPartitionLocation,
+    maxRecords: number,
+    maxBytes: number,
+  ): Promise<FetchPartitionRuntime | PartitionOutcome> {
+    const runtimeResult = await this.loadPartition(identity, location.lookup);
+    if (runtimeResult.errorCode !== 0 || !runtimeResult.runtime) {
+      return this.partitionFetchError(identity.partition, runtimeResult.errorCode, location.leader);
+    }
+    const runtime = runtimeResult.runtime;
+    const expirationError = await this.expireLocks(runtime);
+    if (expirationError !== 0) {
+      return this.partitionFetchError(identity.partition, expirationError, location.leader);
+    }
+    if (maxRecords <= 0 || maxBytes <= 0) {
+      return this.emptyPartitionFetch(identity.partition, location.leader);
+    }
+    const staleError = await this.archiveStaleFetchOffsets(runtime, location.lookup.log.logStartOffset);
+    if (staleError !== 0) {
+      return this.partitionFetchError(identity.partition, staleError, location.leader);
+    }
+    const inFlightRecordCount = runtime.locks.reduce((total, lock) =>
+      total + Number(lock.lastOffset - lock.firstOffset + 1n), 0);
+    const acquisitionLimit = Math.min(
+      maxRecords,
+      Math.max(0, this.maximumInFlightRecords - inFlightRecordCount),
+    );
+    if (acquisitionLimit === 0) {
+      return this.emptyPartitionFetch(identity.partition, location.leader);
+    }
+    const nextOffset = this.nextAvailableOffset(runtime) ?? runtime.nextOffset;
+    if (nextOffset < location.lookup.log.logStartOffset) {
+      runtime.nextOffset = location.lookup.log.logStartOffset;
+    }
+    return {
+      runtime,
+      acquisitionLimit,
+      fetchOffset: nextOffset > location.lookup.log.logStartOffset
+        ? nextOffset
+        : location.lookup.log.logStartOffset,
+    };
+  }
 
-        let offset = batchStartOffset;
-        const belongsToAbortedTransaction = batch.isTransactional &&
-          fetched.abortedTransactions?.some((transaction) => transaction.producerId === batch.producerId &&
-            batch.baseOffset >= transaction.firstOffset && batch.baseOffset < transaction.markerOffset) === true;
-        if (batch.isControlBatch || batch.recordCount === 0 || belongsToAbortedTransaction) {
-          archived.push({
-            firstOffset: batchStartOffset,
-            lastOffset: batchEndOffset,
-            deliveryState: 4,
-            deliveryCount: this.deliveryCountLimit,
-          });
-          scanOffset = batchEndOffset + 1n > scanOffset ? batchEndOffset + 1n : scanOffset;
-          continue;
-        }
+  private async archiveStaleFetchOffsets(
+    runtime: SharePartitionRuntime,
+    logStartOffset: bigint,
+  ): Promise<number> {
+    if (runtime.startOffset >= logStartOffset) {
+      return 0;
+    }
+    const staleOffsets = archiveUnavailableOffsets(
+      runtime.startOffset,
+      logStartOffset - 1n,
+      runtime.locks,
+      this.deliveryCountLimit,
+    );
+    if (staleOffsets.length === 0) {
+      return 0;
+    }
+    return this.persistState(runtime, staleOffsets);
+  }
 
-        while (offset <= batchEndOffset) {
-          const lock = runtime.locks.find((range) => range.firstOffset <= offset && range.lastOffset >= offset);
-          const state = runtime.stateBatches.find((range) => range.firstOffset <= offset && range.lastOffset >= offset);
-          const boundary = nextShareRangeBoundary(offset, batchEndOffset, runtime.stateBatches, runtime.locks);
-          const rangeEnd = boundary - 1n;
-          if (lock || (state && state.deliveryState !== 0)) {
-            offset = boundary;
-            continue;
-          }
-          if (recordLimitMode && acquiredCount >= acquisitionLimit) {
-            scanOffset = offset;
-            break;
-          }
+  private async fetchPartitionRecords(
+    identity: KafkaSharePartitionIdentity,
+    memberId: string,
+    batchSize: number,
+    shareAcquireMode: number,
+    maxBytes: number,
+    maxFirstBatchBytes: number,
+    location: FetchPartitionLocation,
+    runtime: FetchPartitionRuntime,
+  ): Promise<FetchPartitionRecords | PartitionOutcome> {
+    const fetched = await location.lookup.log.fetch(
+      runtime.fetchOffset,
+      Math.max(1, maxBytes),
+      true,
+      1,
+      location.lookup.log.highWatermark,
+      maxFirstBatchBytes,
+    );
+    if (fetched.oversizedBatch) {
+      return this.partitionFetchError(identity.partition, messageTooLarge, location.leader);
+    }
+    if (!fetched.records || fetched.records.byteLength === 0) {
+      return this.emptyPartitionFetch(identity.partition, location.leader);
+    }
+    const decoded = decodeRecordSetWithPosition(fetched.records, { includeControlRecords: true });
+    const recordBatchBytes = splitRecordBatches(fetched.records);
+    if (decoded.batches.length === 0) {
+      return this.emptyPartitionFetch(identity.partition, location.leader);
+    }
+    if (decoded.batches.length !== recordBatchBytes.length) {
+      throw new KafkaProtocolError('Kafka share fetch record batch metadata does not match its payload');
+    }
+    return {
+      ...location,
+      ...runtime,
+      identity,
+      memberId,
+      batchSize,
+      recordLimitMode: shareAcquireMode === 1,
+      fetched,
+      decoded,
+      recordBatchBytes,
+    };
+  }
 
-          const deliveryCount = (state?.deliveryCount ?? 0) + 1;
-          if (deliveryCount > this.deliveryCountLimit) {
-            archived.push({
-              firstOffset: offset,
-              lastOffset: rangeEnd,
-              deliveryState: 4,
-              deliveryCount: this.deliveryCountLimit,
-            });
-            offset = boundary;
-            continue;
-          }
-
-          const maxRangeCount = recordLimitMode
-            ? Math.min(acquisitionLimit - acquiredCount, Number(rangeEnd - offset + 1n))
-            : Number(rangeEnd - offset + 1n);
-          const acquiredEnd = offset + BigInt(maxRangeCount) - 1n;
-          const selectedEnd = acquiredEnd < rangeEnd ? acquiredEnd : rangeEnd;
-          pendingLocks.push({
-            firstOffset: offset,
-            lastOffset: selectedEnd,
-            deliveryCount,
-            memberId,
-            expiresAt: Date.now() + this.recordLockDurationMs,
-          });
-          pendingAcquisitionRanges.push({ firstOffset: offset, lastOffset: selectedEnd, deliveryCount });
-          acquiredBatchIndices.add(batchIndex);
-          acquiredCount += maxRangeCount;
-          offset = selectedEnd + 1n;
-        }
-
-        scanOffset = offset > scanOffset ? offset : scanOffset;
-        if (recordLimitMode && acquiredCount >= acquisitionLimit) {
-          break;
-        }
+  private processFetchedPartition(records: FetchPartitionRecords): Promise<PartitionOutcome> {
+    const pending: PendingShareFetchAcquisition = {
+      pendingLocks: [],
+      pendingAcquisitionRanges: [],
+      archived: [],
+      acquiredBatchIndices: new Set(),
+      acquiredCount: 0,
+      scanOffset: records.fetchOffset,
+      expectedOffset: records.fetchOffset,
+    };
+    for (let batchIndex = 0; batchIndex < records.decoded.batches.length; batchIndex += 1) {
+      this.scanFetchedBatch(records, pending, batchIndex);
+      if (records.recordLimitMode && this.hasReachedAcquisitionLimit(records, pending)) {
+        break;
       }
+    }
+    return this.persistFetchAcquisition(records, pending);
+  }
 
-      if (archived.length > 0) {
-        const writeResult = await this.persistState(runtime, coalesceStateBatches(archived));
-        if (writeResult !== 0) {
-          return { response: emptyPartition(identity.partition, leader, undefined, writeResult), acquiredCount: 0 };
-        }
+  private scanFetchedBatch(
+    records: FetchPartitionRecords,
+    pending: PendingShareFetchAcquisition,
+    batchIndex: number,
+  ): void {
+    const batch = records.decoded.batches[batchIndex];
+    if (!batch) {
+      return;
+    }
+    const batchEndOffset = batch.baseOffset + BigInt(batch.lastOffsetDelta);
+    this.archiveMissingFetchOffsets(records, pending, batch.baseOffset);
+    pending.expectedOffset = batchEndOffset + 1n > pending.expectedOffset
+      ? batchEndOffset + 1n
+      : pending.expectedOffset;
+    const batchStartOffset = [batch.baseOffset, records.fetchOffset, records.runtime.startOffset]
+      .reduce((maximum, offset) => offset > maximum ? offset : maximum);
+    if (batchEndOffset < batchStartOffset) {
+      pending.scanOffset = batchEndOffset + 1n > pending.scanOffset
+        ? batchEndOffset + 1n
+        : pending.scanOffset;
+      return;
+    }
+    if (this.hasReachedAcquisitionLimit(records, pending)) {
+      pending.scanOffset = batchStartOffset;
+      return;
+    }
+    if (this.shouldArchiveFetchBatch(records, batch)) {
+      pending.archived.push({
+        firstOffset: batchStartOffset,
+        lastOffset: batchEndOffset,
+        deliveryState: 4,
+        deliveryCount: this.deliveryCountLimit,
+      });
+      pending.scanOffset = batchEndOffset + 1n > pending.scanOffset
+        ? batchEndOffset + 1n
+        : pending.scanOffset;
+      return;
+    }
+    const endOffset = this.scanFetchedBatchRanges(records, pending, batchIndex, batchStartOffset, batchEndOffset);
+    pending.scanOffset = endOffset > pending.scanOffset ? endOffset : pending.scanOffset;
+  }
+
+  private archiveMissingFetchOffsets(
+    records: FetchPartitionRecords,
+    pending: PendingShareFetchAcquisition,
+    batchBaseOffset: bigint,
+  ): void {
+    if (batchBaseOffset <= pending.expectedOffset) {
+      return;
+    }
+    pending.archived.push(...archiveUnavailableOffsets(
+      pending.expectedOffset,
+      batchBaseOffset - 1n,
+      records.runtime.locks,
+      this.deliveryCountLimit,
+    ));
+  }
+
+  private shouldArchiveFetchBatch(
+    records: FetchPartitionRecords,
+    batch: FetchPartitionRecords['decoded']['batches'][number],
+  ): boolean {
+    if (batch.isControlBatch || batch.recordCount === 0) {
+      return true;
+    }
+    return batch.isTransactional && records.fetched.abortedTransactions?.some((transaction) =>
+      transaction.producerId === batch.producerId && batch.baseOffset >= transaction.firstOffset &&
+      batch.baseOffset < transaction.markerOffset) === true;
+  }
+
+  private scanFetchedBatchRanges(
+    records: FetchPartitionRecords,
+    pending: PendingShareFetchAcquisition,
+    batchIndex: number,
+    batchStartOffset: bigint,
+    batchEndOffset: bigint,
+  ): bigint {
+    let offset = batchStartOffset;
+    while (offset <= batchEndOffset) {
+      const state = this.fetchRangeState(records.runtime, offset, batchEndOffset);
+      if (state.locked || state.completed) {
+        offset = state.boundary;
+        continue;
       }
-      for (const pendingLock of pendingLocks) {
-        runtime.locks.push(pendingLock);
+      if (this.hasReachedAcquisitionLimit(records, pending)) {
+        return offset;
       }
-      if (scanOffset > runtime.nextOffset) {
-        runtime.nextOffset = scanOffset;
+      const deliveryCount = (state.deliveryCount ?? 0) + 1;
+      if (deliveryCount > this.deliveryCountLimit) {
+        pending.archived.push({
+          firstOffset: offset,
+          lastOffset: state.endOffset,
+          deliveryState: 4,
+          deliveryCount: this.deliveryCountLimit,
+        });
+        offset = state.boundary;
+        continue;
       }
-      const records = concatByteArrays([...acquiredBatchIndices]
-        .sort((left, right) => left - right)
-        .map((index) => recordBatchBytes[index] ?? new Uint8Array()));
-      const acquiredRecords = groupAcquiredRanges(
-        pendingAcquisitionRanges,
-        decoded.batches.map((batch) => batch.baseOffset),
-        recordLimitMode,
-        batchSize,
-      );
-      return {
-        response: {
-          ...emptyPartition(identity.partition, leader),
-          records,
-          acquiredRecords,
-        },
-        acquiredCount,
-      };
+      offset = this.addFetchedRecordLock(records, pending, batchIndex, offset, state, deliveryCount);
+    }
+    return offset;
+  }
+
+  private fetchRangeState(
+    runtime: SharePartitionRuntime,
+    offset: bigint,
+    batchEndOffset: bigint,
+  ): FetchRangeState {
+    const lock = runtime.locks.find((range) => range.firstOffset <= offset && range.lastOffset >= offset);
+    const state = runtime.stateBatches.find((range) => range.firstOffset <= offset && range.lastOffset >= offset);
+    const boundary = nextShareRangeBoundary(offset, batchEndOffset, runtime.stateBatches, runtime.locks);
+    return {
+      locked: lock !== undefined,
+      completed: state !== undefined && state.deliveryState !== 0,
+      boundary,
+      endOffset: boundary - 1n,
+      deliveryCount: state?.deliveryCount,
+    };
+  }
+
+  private addFetchedRecordLock(
+    records: FetchPartitionRecords,
+    pending: PendingShareFetchAcquisition,
+    batchIndex: number,
+    firstOffset: bigint,
+    state: FetchRangeState,
+    deliveryCount: number,
+  ): bigint {
+    const availableCount = Number(state.endOffset - firstOffset + 1n);
+    const maxRangeCount = records.recordLimitMode
+      ? Math.min(records.acquisitionLimit - pending.acquiredCount, availableCount)
+      : availableCount;
+    const acquiredEnd = firstOffset + BigInt(maxRangeCount) - 1n;
+    const selectedEnd = acquiredEnd < state.endOffset ? acquiredEnd : state.endOffset;
+    pending.pendingLocks.push({
+      firstOffset,
+      lastOffset: selectedEnd,
+      deliveryCount,
+      memberId: records.memberId,
+      expiresAt: Date.now() + this.recordLockDurationMs,
     });
+    pending.pendingAcquisitionRanges.push({ firstOffset, lastOffset: selectedEnd, deliveryCount });
+    pending.acquiredBatchIndices.add(batchIndex);
+    pending.acquiredCount += maxRangeCount;
+    return selectedEnd + 1n;
+  }
+
+  private hasReachedAcquisitionLimit(
+    records: FetchPartitionRecords,
+    pending: PendingShareFetchAcquisition,
+  ): boolean {
+    return pending.acquiredCount >= records.acquisitionLimit;
+  }
+
+  private async persistFetchAcquisition(
+    records: FetchPartitionRecords,
+    pending: PendingShareFetchAcquisition,
+  ): Promise<PartitionOutcome> {
+    if (pending.archived.length > 0) {
+      const writeResult = await this.persistState(records.runtime, coalesceStateBatches(pending.archived));
+      if (writeResult !== 0) {
+        return this.partitionFetchError(records.identity.partition, writeResult, records.leader);
+      }
+    }
+    records.runtime.locks.push(...pending.pendingLocks);
+    if (pending.scanOffset > records.runtime.nextOffset) {
+      records.runtime.nextOffset = pending.scanOffset;
+    }
+    const selectedBatches = [...pending.acquiredBatchIndices]
+      .sort((left, right) => left - right)
+      .map((index) => records.recordBatchBytes[index] ?? new Uint8Array());
+    const response = {
+      ...emptyPartition(records.identity.partition, records.leader),
+      records: concatByteArrays(selectedBatches),
+      acquiredRecords: groupAcquiredRanges(
+        pending.pendingAcquisitionRanges,
+        records.decoded.batches.map((batch) => batch.baseOffset),
+        records.recordLimitMode,
+        records.batchSize,
+      ),
+    };
+    return { response, acquiredCount: pending.acquiredCount };
+  }
+
+  private partitionFetchError(
+    partition: number,
+    errorCode: number,
+    leader = noLeader(),
+  ): PartitionOutcome {
+    return { response: emptyPartition(partition, leader, undefined, errorCode), acquiredCount: 0 };
+  }
+
+  private emptyPartitionFetch(
+    partition: number,
+    leader = noLeader(),
+  ): PartitionOutcome {
+    return { response: emptyPartition(partition, leader), acquiredCount: 0 };
   }
 
   private async acknowledgePartition(
@@ -776,42 +1026,12 @@ export class KafkaShareFetchManager {
       const completions: KafkaShareStateRpcBatch[] = [];
       const renewals: LockedRange[] = [];
       for (const batch of batches) {
-        const count = batch.lastOffset - batch.firstOffset + 1n;
-        if (batch.firstOffset < 0n || batch.lastOffset < batch.firstOffset ||
-          batch.acknowledgeTypes.length === 0 ||
-          (batch.acknowledgeTypes.length !== 1 && count !== BigInt(batch.acknowledgeTypes.length))) {
-          return { partitionIndex: identity.partition, errorCode: invalidRecordState, errorMessage: null, currentLeader };
+        const changes = this.collectAcknowledgementBatch(runtime, memberId, batch, apiVersion, isRenewAck);
+        if (changes.errorCode !== 0) {
+          return { partitionIndex: identity.partition, errorCode: changes.errorCode, errorMessage: null, currentLeader };
         }
-        const ranges = acknowledgementRanges(batch.firstOffset, batch.lastOffset, batch.acknowledgeTypes);
-        if (ranges.length === 0) {
-          return { partitionIndex: identity.partition, errorCode: invalidRequest, errorMessage: null, currentLeader };
-        }
-        for (const range of ranges) {
-          const type = range.acknowledgeType;
-          if (type < 0 || type > 4 || (apiVersion < 2 && type === 4) ||
-            (isRenewAck && type !== 4)) {
-            return { partitionIndex: identity.partition, errorCode: invalidRequest, errorMessage: null, currentLeader };
-          }
-          const lockedRanges = findLockedRanges(runtime.locks, memberId, range.firstOffset, range.lastOffset);
-          if (!lockedRanges) {
-            return { partitionIndex: identity.partition, errorCode: invalidRecordState, errorMessage: null, currentLeader };
-          }
-          if (type === 4) {
-            for (const lockedRange of lockedRanges) {
-              renewals.push(lockedRange);
-            }
-            continue;
-          }
-          const state: 0 | 2 | 4 = type === 1 ? 2 : type === 2 ? 0 : 4;
-          for (const lockedRange of lockedRanges) {
-            completions.push({
-              firstOffset: lockedRange.firstOffset,
-              lastOffset: lockedRange.lastOffset,
-              deliveryState: state,
-              deliveryCount: lockedRange.deliveryCount,
-            });
-          }
-        }
+        completions.push(...changes.completions);
+        renewals.push(...changes.renewals);
       }
       if (completions.length > 0) {
         const errorCode = await this.persistState(runtime, coalesceStateBatches(completions));
@@ -828,6 +1048,72 @@ export class KafkaShareFetchManager {
       }
       return { partitionIndex: identity.partition, errorCode: 0, errorMessage: null, currentLeader };
     });
+  }
+
+  private collectAcknowledgementBatch(
+    runtime: SharePartitionRuntime,
+    memberId: string,
+    batch: {
+      readonly firstOffset: bigint;
+      readonly lastOffset: bigint;
+      readonly acknowledgeTypes: readonly KafkaShareAcknowledgeType[];
+    },
+    apiVersion: number,
+    isRenewAck: boolean,
+  ): AcknowledgementChanges {
+    const count = batch.lastOffset - batch.firstOffset + 1n;
+    if (batch.firstOffset < 0n || batch.lastOffset < batch.firstOffset || batch.acknowledgeTypes.length === 0 ||
+      (batch.acknowledgeTypes.length !== 1 && count !== BigInt(batch.acknowledgeTypes.length))) {
+      return emptyAcknowledgementChanges(invalidRecordState);
+    }
+    const ranges = acknowledgementRanges(batch.firstOffset, batch.lastOffset, batch.acknowledgeTypes);
+    if (ranges.length === 0) {
+      return emptyAcknowledgementChanges(invalidRequest);
+    }
+    const completions: KafkaShareStateRpcBatch[] = [];
+    const renewals: LockedRange[] = [];
+    for (const range of ranges) {
+      const changes = this.collectAcknowledgementRange(runtime, memberId, range, apiVersion, isRenewAck);
+      if (changes.errorCode !== 0) {
+        return changes;
+      }
+      completions.push(...changes.completions);
+      renewals.push(...changes.renewals);
+    }
+    return { errorCode: 0, completions, renewals };
+  }
+
+  private collectAcknowledgementRange(
+    runtime: SharePartitionRuntime,
+    memberId: string,
+    range: ReturnType<typeof acknowledgementRanges>[number],
+    apiVersion: number,
+    isRenewAck: boolean,
+  ): AcknowledgementChanges {
+    const { acknowledgeType: type } = range;
+    if (type < 0 || type > 4 || (apiVersion < 2 && type === 4) || (isRenewAck && type !== 4)) {
+      return emptyAcknowledgementChanges(invalidRequest);
+    }
+    const lockedRanges = findLockedRanges(runtime.locks, memberId, range.firstOffset, range.lastOffset);
+    if (!lockedRanges) {
+      return emptyAcknowledgementChanges(invalidRecordState);
+    }
+    if (type === 4) {
+      return { errorCode: 0, completions: [], renewals: lockedRanges };
+    }
+    let deliveryState: 0 | 2 | 4 = 4;
+    if (type === 1) {
+      deliveryState = 2;
+    } else if (type === 2) {
+      deliveryState = 0;
+    }
+    const completions = lockedRanges.map((lockedRange) => ({
+      firstOffset: lockedRange.firstOffset,
+      lastOffset: lockedRange.lastOffset,
+      deliveryState,
+      deliveryCount: lockedRange.deliveryCount,
+    }));
+    return { errorCode: 0, completions, renewals: [] };
   }
 
   private async loadPartition(
@@ -930,7 +1216,7 @@ export class KafkaShareFetchManager {
 
   private nextAvailableOffset(runtime: SharePartitionRuntime): bigint | undefined {
     const batches = [...runtime.stateBatches].sort((left, right) =>
-      left.firstOffset < right.firstOffset ? -1 : left.firstOffset > right.firstOffset ? 1 : 0);
+      compareOrderedScalars(left.firstOffset, right.firstOffset));
     for (const batch of batches) {
       if (batch.deliveryState !== 0 || batch.lastOffset < runtime.startOffset) {
         continue;
@@ -1026,7 +1312,7 @@ export class KafkaShareFetchManager {
   private computeNextOffset(runtime: SharePartitionRuntime): bigint {
     let offset = runtime.startOffset;
     const batches = [...runtime.stateBatches].sort((left, right) =>
-      left.firstOffset < right.firstOffset ? -1 : left.firstOffset > right.firstOffset ? 1 : 0);
+      compareOrderedScalars(left.firstOffset, right.firstOffset));
     for (const batch of batches) {
       if (batch.lastOffset < offset) {
         continue;
@@ -1100,7 +1386,11 @@ export class KafkaShareFetchManager {
   }
 
   private async releaseSession(session: ShareSession): Promise<void> {
-    this.sessions.delete(shareSessionKey(session.groupId, session.memberId));
+    const key = shareSessionKey(session.groupId, session.memberId);
+    if (this.sessions.get(key) !== session) {
+      return;
+    }
+    this.sessions.delete(key);
     await this.releaseSessionPartitions(session, [...session.partitions.values()]);
     this.removeIdlePartitionsForEmptyGroup(session.groupId);
   }
@@ -1114,7 +1404,8 @@ export class KafkaShareFetchManager {
       return;
     }
     const now = Date.now();
-    for (const key of [...partitionKeys]) {
+    const partitionKeySnapshot = Array.from(partitionKeys);
+    for (const key of partitionKeySnapshot) {
       const runtime = this.partitions.get(key);
       if (!runtime || runtime.locks.some((lock) => lock.expiresAt > now)) {
         continue;
@@ -1136,17 +1427,16 @@ export class KafkaShareFetchManager {
     session: ShareSession,
     partitions: readonly ShareSessionPartition[],
   ): Promise<number> {
-    let firstError = 0;
-    for (const partition of partitions) {
+    const errors = await Promise.all(partitions.map(async (partition) => {
       const runtime = this.partitions.get(runtimeKey({
         groupId: session.groupId,
         topicId: partition.topicId,
         partition: partition.partitionIndex,
       }));
       if (!runtime) {
-        continue;
+        return 0;
       }
-      const errorCode = await this.enqueue(runtimeKey(runtime.identity), async () => {
+      return this.enqueue(runtimeKey(runtime.identity), async () => {
         const owned = runtime.locks.filter((lock) => lock.memberId === session.memberId);
         if (owned.length === 0) {
           return 0;
@@ -1166,11 +1456,8 @@ export class KafkaShareFetchManager {
         }
         return 0;
       }).catch(() => coordinatorNotAvailable);
-      if (firstError === 0 && errorCode !== 0) {
-        firstError = errorCode;
-      }
-    }
-    return firstError;
+    }));
+    return errors.find((errorCode) => errorCode !== 0) ?? 0;
   }
 
   private enqueue<Value>(key: string, action: () => Promise<Value>): Promise<Value> {
@@ -1199,488 +1486,36 @@ export class KafkaShareFetchManager {
       .map((broker) => ({ nodeId: broker.nodeId, host: broker.host, port: broker.port, rack: null }));
   }
 
-  private emptyFetchResponse(apiVersion: number, errorCode: number, errorMessage: string | null): KafkaShareFetchResponse {
-    return {
-      throttleTimeMs: 0,
-      errorCode,
-      errorMessage,
-      acquisitionLockTimeoutMs: apiVersion >= 1 ? this.recordLockDurationMs : 0,
-      responses: [],
-      nodeEndpoints: [],
-    };
-  }
-
-  private emptyAcknowledgeResponse(
-    apiVersion: number,
-    errorCode: number,
-    errorMessage: string | null,
-  ): KafkaShareAcknowledgeResponse {
-    return {
-      throttleTimeMs: 0,
-      errorCode,
-      errorMessage,
-      acquisitionLockTimeoutMs: apiVersion >= 2 ? this.recordLockDurationMs : 0,
-      responses: [],
-      nodeEndpoints: [],
-    };
-  }
-
-  private errorMessage(errorCode: number): string {
-    if (errorCode === shareSessionNotFound) {
-      return 'The share session was not found.';
-    }
-    if (errorCode === invalidShareSessionEpoch) {
-      return 'The share session epoch is invalid.';
-    }
+  private emptyFetchResponse(apiVersion: number, errorCode: number): KafkaShareFetchResponse {
+    let errorMessage: string | null = null;
     if (errorCode === shareSessionLimitReached) {
-      return 'The share session limit has been reached.';
+      errorMessage = 'Share fetch session limit reached.';
+    } else if (errorCode === coordinatorNotAvailable) {
+      errorMessage = 'Share coordinator is not available.';
     }
-    if (errorCode === coordinatorNotAvailable) {
-      return 'The share coordinator is not available.';
-    }
-    return 'The share request is invalid.';
+    return {
+      throttleTimeMs: 0,
+      errorCode,
+      errorMessage,
+      acquisitionLockTimeoutMs: errorCode === 0 && apiVersion >= 1 ? this.recordLockDurationMs : 0,
+      responses: [],
+      nodeEndpoints: [],
+    };
   }
-}
 
-function shareSessionKey(groupId: string, memberId: string): string {
-  return groupId + '\u0000' + memberId;
-}
-
-function sharePartitionKey(topicId: string, partitionIndex: number): string {
-  return topicId + '\u0000' + partitionIndex;
-}
-
-function runtimeKey(identity: KafkaSharePartitionIdentity): string {
-  return identity.groupId + '\u0000' + identity.topicId + '\u0000' + identity.partition;
-}
-
-function noLeader(): { readonly leaderId: number; readonly leaderEpoch: number } {
-  return { leaderId: -1, leaderEpoch: -1 };
-}
-
-function emptyPartition(
-  partitionIndex: number,
-  currentLeader: { readonly leaderId: number; readonly leaderEpoch: number },
-  ack?: AckOutcome,
-  errorCode = 0,
-): KafkaShareFetchPartitionResponse {
-  return {
-    partitionIndex,
-    errorCode,
-    errorMessage: errorCode === 0 ? null : 'The share partition request failed.',
-    acknowledgeErrorCode: ack?.errorCode ?? 0,
-    acknowledgeErrorMessage: ack?.errorMessage ?? null,
-    currentLeader,
-    records: new Uint8Array(),
-    acquiredRecords: [],
-  };
-}
-
-function splitRecordBatches(recordSet: Uint8Array): Uint8Array[] {
-  const batches: Uint8Array[] = [];
-  let offset = 0;
-  while (offset < recordSet.byteLength) {
-    if (recordSet.byteLength - offset < 12) {
-      throw new KafkaProtocolError('Kafka share fetch received an incomplete record batch header');
-    }
-    const header = new DataView(recordSet.buffer, recordSet.byteOffset + offset, 12);
-    const batchLength = header.getInt32(8, false);
-    const totalLength = batchLength + 12;
-    if (batchLength < 49 || totalLength > recordSet.byteLength - offset) {
-      throw new KafkaProtocolError('Kafka share fetch received an incomplete record batch');
-    }
-    batches.push(recordSet.subarray(offset, offset + totalLength));
-    offset += totalLength;
+  private emptyAcknowledgeResponse(errorCode: number): KafkaShareAcknowledgeResponse {
+    return {
+      throttleTimeMs: 0,
+      errorCode,
+      errorMessage: null,
+      acquisitionLockTimeoutMs: 0,
+      responses: [],
+      nodeEndpoints: [],
+    };
   }
-  return batches;
+
 }
 
-function nextShareRangeBoundary(
-  offset: bigint,
-  lastOffset: bigint,
-  stateBatches: readonly KafkaShareStateRpcBatch[],
-  locks: readonly ShareRecordLock[],
-): bigint {
-  let boundary = lastOffset + 1n;
-  for (const range of [...stateBatches, ...locks]) {
-    if (range.firstOffset <= offset && range.lastOffset >= offset) {
-      const afterRange = range.lastOffset + 1n;
-      if (afterRange < boundary) {
-        boundary = afterRange;
-      }
-    } else if (range.firstOffset > offset && range.firstOffset < boundary) {
-      boundary = range.firstOffset;
-    }
-  }
-  return boundary;
-}
-
-function archiveUnavailableOffsets(
-  firstOffset: bigint,
-  lastOffset: bigint,
-  locks: readonly ShareRecordLock[],
-  deliveryCount: number,
-): KafkaShareStateRpcBatch[] {
-  if (firstOffset > lastOffset) {
-    return [];
-  }
-  const archived: KafkaShareStateRpcBatch[] = [];
-  let offset = firstOffset;
-  const overlappingLocks = [...locks]
-    .filter((lock) => lock.lastOffset >= firstOffset && lock.firstOffset <= lastOffset)
-    .sort((left, right) => left.firstOffset < right.firstOffset ? -1 : left.firstOffset > right.firstOffset ? 1 : 0);
-  for (const lock of overlappingLocks) {
-    if (lock.lastOffset < offset) {
-      continue;
-    }
-    if (lock.firstOffset > offset) {
-      archived.push({
-        firstOffset: offset,
-        lastOffset: lock.firstOffset - 1n,
-        deliveryState: 4,
-        deliveryCount,
-      });
-    }
-    offset = lock.lastOffset + 1n;
-    if (offset > lastOffset) {
-      return archived;
-    }
-  }
-  if (offset <= lastOffset) {
-    archived.push({ firstOffset: offset, lastOffset, deliveryState: 4, deliveryCount });
-  }
-  return archived;
-}
-
-function groupAcquiredRanges(
-  ranges: readonly KafkaShareFetchPartitionResponse['acquiredRecords'][number][],
-  batchBaseOffsets: readonly bigint[],
-  recordLimitMode: boolean,
-  batchSize: number,
-): KafkaShareFetchPartitionResponse['acquiredRecords'] {
-  const merged: KafkaShareFetchPartitionResponse['acquiredRecords'][number][] = [];
-  for (const range of ranges) {
-    const previous = merged.at(-1);
-    if (previous && previous.lastOffset + 1n === range.firstOffset &&
-      previous.deliveryCount === range.deliveryCount) {
-      merged[merged.length - 1] = { ...previous, lastOffset: range.lastOffset };
-    } else {
-      merged.push({ ...range });
-    }
-  }
-  const result: KafkaShareFetchPartitionResponse['acquiredRecords'][number][] = [];
-  for (const range of merged) {
-    const rangeCount = range.lastOffset - range.firstOffset + 1n;
-    if (recordLimitMode || batchSize <= 0 || rangeCount <= BigInt(batchSize)) {
-      result.push(range);
-      continue;
-    }
-    let firstOffset = range.firstOffset;
-    for (const batchBaseOffset of batchBaseOffsets) {
-      if (batchBaseOffset <= firstOffset || batchBaseOffset > range.lastOffset) {
-        continue;
-      }
-      if (batchBaseOffset - firstOffset >= BigInt(batchSize)) {
-        result.push({ ...range, firstOffset, lastOffset: batchBaseOffset - 1n });
-        firstOffset = batchBaseOffset;
-      }
-    }
-    result.push({ ...range, firstOffset });
-  }
-  return result;
-}
-
-function acknowledgementRanges(
-  firstOffset: bigint,
-  lastOffset: bigint,
-  acknowledgeTypes: readonly KafkaShareAcknowledgeType[],
-): AcknowledgementRange[] {
-  if (acknowledgeTypes.length === 1) {
-    const acknowledgeType = acknowledgeTypes[0];
-    return acknowledgeType === undefined
-      ? []
-      : [{ firstOffset, lastOffset, acknowledgeType }];
-  }
-  const ranges: AcknowledgementRange[] = [];
-  let rangeFirstOffset = firstOffset;
-  let rangeType = acknowledgeTypes[0];
-  for (let index = 1; index <= acknowledgeTypes.length; index += 1) {
-    const nextType = acknowledgeTypes[index];
-    if (nextType === rangeType) {
-      continue;
-    }
-    if (rangeType === undefined) {
-      return [];
-    }
-    ranges.push({
-      firstOffset: rangeFirstOffset,
-      lastOffset: firstOffset + BigInt(index) - 1n,
-      acknowledgeType: rangeType,
-    });
-    rangeFirstOffset = firstOffset + BigInt(index);
-    rangeType = nextType;
-  }
-  return ranges;
-}
-
-function findLockedRanges(
-  locks: readonly ShareRecordLock[],
-  memberId: string,
-  firstOffset: bigint,
-  lastOffset: bigint,
-): LockedRange[] | undefined {
-  const overlapping = locks
-    .filter((lock) => lock.lastOffset >= firstOffset && lock.firstOffset <= lastOffset)
-    .sort((left, right) => left.firstOffset < right.firstOffset ? -1 : left.firstOffset > right.firstOffset ? 1 : 0);
-  const ranges: LockedRange[] = [];
-  let nextOffset = firstOffset;
-  for (const lock of overlapping) {
-    if (lock.lastOffset < nextOffset) {
-      continue;
-    }
-    if (lock.firstOffset > nextOffset || lock.memberId !== memberId) {
-      return undefined;
-    }
-    const rangeLastOffset = lock.lastOffset < lastOffset ? lock.lastOffset : lastOffset;
-    ranges.push({ ...lock, firstOffset: nextOffset, lastOffset: rangeLastOffset });
-    nextOffset = rangeLastOffset + 1n;
-    if (nextOffset > lastOffset) {
-      return ranges;
-    }
-  }
-  return undefined;
-}
-
-function rewriteLockRange(
-  locks: readonly ShareRecordLock[],
-  memberId: string,
-  firstOffset: bigint,
-  lastOffset: bigint,
-  expiresAt: number | undefined,
-): ShareRecordLock[] {
-  const result: ShareRecordLock[] = [];
-  for (const lock of locks) {
-    if (lock.memberId !== memberId || lock.lastOffset < firstOffset || lock.firstOffset > lastOffset) {
-      result.push(lock);
-      continue;
-    }
-    const changedFirstOffset = lock.firstOffset < firstOffset ? firstOffset : lock.firstOffset;
-    const changedLastOffset = lock.lastOffset > lastOffset ? lastOffset : lock.lastOffset;
-    if (lock.firstOffset < changedFirstOffset) {
-      result.push({ ...lock, lastOffset: changedFirstOffset - 1n });
-    }
-    if (expiresAt !== undefined) {
-      result.push({ ...lock, firstOffset: changedFirstOffset, lastOffset: changedLastOffset, expiresAt });
-    }
-    if (changedLastOffset < lock.lastOffset) {
-      result.push({ ...lock, firstOffset: changedLastOffset + 1n });
-    }
-  }
-  return result;
-}
-
-function replaceStateRange(
-  batches: readonly KafkaShareStateRpcBatch[],
-  firstOffset: bigint,
-  lastOffset: bigint,
-  deliveryState: 0 | 2 | 4,
-  deliveryCount: number,
-): KafkaShareStateRpcBatch[] {
-  const result: KafkaShareStateRpcBatch[] = [];
-  let inserted = false;
-  for (const batch of batches) {
-    if (batch.lastOffset < firstOffset) {
-      result.push(batch);
-      continue;
-    }
-    if (batch.firstOffset > lastOffset) {
-      if (!inserted) {
-        result.push({ firstOffset, lastOffset, deliveryState, deliveryCount });
-        inserted = true;
-      }
-      result.push(batch);
-      continue;
-    }
-    if (batch.firstOffset < firstOffset) {
-      result.push({ ...batch, lastOffset: firstOffset - 1n });
-    }
-    if (!inserted) {
-      result.push({ firstOffset, lastOffset, deliveryState, deliveryCount });
-      inserted = true;
-    }
-    if (batch.lastOffset > lastOffset) {
-      result.push({ ...batch, firstOffset: lastOffset + 1n });
-    }
-  }
-  if (!inserted) {
-    result.push({ firstOffset, lastOffset, deliveryState, deliveryCount });
-  }
-  return coalesceStateBatches(result);
-}
-
-function coalesceStateBatches(
-  batches: readonly KafkaShareStateRpcBatch[],
-): KafkaShareStateRpcBatch[] {
-  const sorted = [...batches].sort((left, right) =>
-    left.firstOffset < right.firstOffset ? -1 : left.firstOffset > right.firstOffset ? 1 : 0);
-  const result: KafkaShareStateRpcBatch[] = [];
-  for (const batch of sorted) {
-    const previous = result.at(-1);
-    if (previous && previous.lastOffset + 1n === batch.firstOffset &&
-      previous.deliveryState === batch.deliveryState && previous.deliveryCount === batch.deliveryCount) {
-      result[result.length - 1] = { ...previous, lastOffset: batch.lastOffset };
-    } else {
-      result.push({ ...batch });
-    }
-  }
-  return result;
-}
-
-function mergeLocalStateBatches(
-  existing: readonly KafkaShareStateRpcBatch[],
-  updates: readonly KafkaShareStateRpcBatch[],
-  startOffset: bigint,
-): KafkaShareStateRpcBatch[] {
-  let result = [...existing];
-  for (const update of updates) {
-    result = replaceStateRange(
-      result,
-      update.firstOffset,
-      update.lastOffset,
-      update.deliveryState,
-      update.deliveryCount,
-    );
-  }
-  return result.filter((batch) => startOffset < 0n || batch.lastOffset >= startOffset);
-}
-
-function advanceShareStartOffset(
-  currentStartOffset: bigint,
-  batches: readonly KafkaShareStateRpcBatch[],
-): bigint {
-  let startOffset = currentStartOffset;
-  const sorted = [...batches].sort((left, right) =>
-    left.firstOffset < right.firstOffset ? -1 : left.firstOffset > right.firstOffset ? 1 : 0);
-  for (const batch of sorted) {
-    if (batch.lastOffset < startOffset) {
-      continue;
-    }
-    if (batch.firstOffset > startOffset || (batch.deliveryState !== 2 && batch.deliveryState !== 4)) {
-      return startOffset;
-    }
-    startOffset = batch.lastOffset + 1n;
-  }
-  return startOffset;
-}
-
-function stateBatchesFromOffset(
-  batches: readonly KafkaShareStateRpcBatch[],
-  startOffset: bigint,
-): KafkaShareStateRpcBatch[] {
-  return batches.flatMap((batch) => {
-    if (batch.lastOffset < startOffset) {
-      return [];
-    }
-    return [batch.firstOffset < startOffset ? { ...batch, firstOffset: startOffset } : batch];
-  });
-}
-
-function completedOffsetCount(
-  batches: readonly KafkaShareStateRpcBatch[],
-  startOffset: bigint,
-): number {
-  const total = batches.reduce((count, batch) => {
-    if (batch.deliveryState !== 2 && batch.deliveryState !== 4) {
-      return count;
-    }
-    const first = startOffset > batch.firstOffset ? startOffset : batch.firstOffset;
-    return first > batch.lastOffset
-      ? count
-      : Math.min(0x7fff_ffff, count + Number(batch.lastOffset - first + 1n));
-  }, 0);
-  return total;
-}
-
-function groupFetchResponses(
-  sessionPartitions: ReadonlyMap<string, ShareSessionPartition>,
-  responses: ReadonlyMap<string, KafkaShareFetchPartitionResponse>,
-): KafkaShareFetchResponse['responses'] {
-  const topics = new Map<string, Map<number, KafkaShareFetchPartitionResponse>>();
-  for (const [key, partition] of responses) {
-    const sessionPartition = sessionPartitions.get(key);
-    if (!sessionPartition) {
-      continue;
-    }
-    const entries = topics.get(sessionPartition.topicId) ?? new Map();
-    entries.set(partition.partitionIndex, partition);
-    topics.set(sessionPartition.topicId, entries);
-  }
-  return [...topics].map(([topicId, entries]) => ({
-    topicId,
-    partitions: [...entries.values()],
-  }));
-}
-
-function mergeFetchPartitionResponses(
-  prior: KafkaShareFetchPartitionResponse,
-  next: KafkaShareFetchPartitionResponse,
-): KafkaShareFetchPartitionResponse {
-  return {
-    ...next,
-    errorCode: prior.errorCode || next.errorCode,
-    errorMessage: prior.errorCode !== 0 ? prior.errorMessage : next.errorMessage,
-    acknowledgeErrorCode: prior.acknowledgeErrorCode || next.acknowledgeErrorCode,
-    acknowledgeErrorMessage: prior.acknowledgeErrorCode !== 0
-      ? prior.acknowledgeErrorMessage
-      : next.acknowledgeErrorMessage,
-    records: concatBytes(prior.records, next.records),
-    acquiredRecords: [...prior.acquiredRecords, ...next.acquiredRecords],
-  };
-}
-
-function concatBytes(left: Uint8Array, right: Uint8Array): Uint8Array {
-  if (left.byteLength === 0) {
-    return right;
-  }
-  if (right.byteLength === 0) {
-    return left;
-  }
-  const result = new Uint8Array(left.byteLength + right.byteLength);
-  result.set(left, 0);
-  result.set(right, left.byteLength);
-  return result;
-}
-
-function concatByteArrays(parts: readonly Uint8Array[]): Uint8Array {
-  const result = new Uint8Array(parts.reduce((total, part) => total + part.byteLength, 0));
-  let offset = 0;
-  for (const part of parts) {
-    result.set(part, offset);
-    offset += part.byteLength;
-  }
-  return result;
-}
-
-function responseBytes(responses: Map<string, KafkaShareFetchPartitionResponse>): number {
-  return [...responses.values()].reduce((total, response) => total + response.records.byteLength, 0);
-}
-
-function groupAcknowledgeResponses(
-  results: readonly { readonly topicId: string; readonly outcome: AckOutcome }[],
-): KafkaShareAcknowledgeResponse['responses'] {
-  const topics = new Map<string, Map<number, KafkaShareAcknowledgePartitionResponse>>();
-  for (const { topicId, outcome } of results) {
-    const partitions = topics.get(topicId) ?? new Map();
-    partitions.set(outcome.partitionIndex, {
-      partitionIndex: outcome.partitionIndex,
-      errorCode: outcome.errorCode,
-      errorMessage: outcome.errorMessage,
-      currentLeader: outcome.currentLeader,
-    });
-    topics.set(topicId, partitions);
-  }
-  return [...topics].map(([topicId, partitions]) => ({
-    topicId,
-    partitions: [...partitions.values()],
-  }));
+function emptyAcknowledgementChanges(errorCode: number): AcknowledgementChanges {
+  return { errorCode, completions: [], renewals: [] };
 }

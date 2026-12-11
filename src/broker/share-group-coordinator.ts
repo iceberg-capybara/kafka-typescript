@@ -5,6 +5,7 @@ import {
   groupIdNotFound,
   groupMaxSizeReached,
   invalidGroupId,
+  kafkaErrorMessage,
   nonEmptyGroup,
   unknownMemberId,
   unknownTopicOrPartition,
@@ -28,6 +29,7 @@ import {
 import { sameStrings } from './consumer-group-state.js';
 import type { ConsumerGroup } from './classic-group-coordinator.js';
 import type { ConsumerGroupState } from './consumer-group-state.js';
+import type { StreamsGroupState } from './streams-group-state.js';
 import type {
   KafkaShareGroupDescribeResponse,
   KafkaDescribedShareGroup,
@@ -74,6 +76,11 @@ export interface KafkaShareGroupStateDeletionResult extends KafkaShareGroupState
   readonly errorCode: number;
 }
 
+interface ShareGroupHeartbeatUpdatePlan {
+  readonly writes: readonly ShareGroupRecordWrite[];
+  readonly assignedPartitionsChanged: boolean;
+}
+
 export interface KafkaShareGroupCoordinatorOptions {
   readonly alterShareGroupOffsetsState?: (
     groupId: string,
@@ -89,6 +96,7 @@ export interface KafkaShareGroupCoordinatorContext {
   readonly shareGroups: Map<string, ShareGroupState>;
   readonly groups: ReadonlyMap<string, ConsumerGroup>;
   readonly consumerGroups: ReadonlyMap<string, ConsumerGroupState>;
+  readonly streamsGroups: ReadonlyMap<string, StreamsGroupState>;
   readonly logManager: KafkaLogManager;
   readonly options: KafkaShareGroupCoordinatorOptions;
   readonly shareGroupHeartbeatIntervalMs: number;
@@ -118,6 +126,7 @@ export class KafkaShareGroupCoordinator {
   private get shareGroups(): Map<string, ShareGroupState> { return this.context.shareGroups; }
   private get groups(): ReadonlyMap<string, ConsumerGroup> { return this.context.groups; }
   private get consumerGroups(): ReadonlyMap<string, ConsumerGroupState> { return this.context.consumerGroups; }
+  private get streamsGroups(): ReadonlyMap<string, StreamsGroupState> { return this.context.streamsGroups; }
   private get logManager(): KafkaLogManager { return this.context.logManager; }
   private get options(): KafkaShareGroupCoordinatorOptions { return this.context.options; }
   private get shareGroupHeartbeatIntervalMs(): number { return this.context.shareGroupHeartbeatIntervalMs; }
@@ -160,14 +169,18 @@ describeShareGroups(
       groups: groupIds.map((groupId): KafkaDescribedShareGroup => {
         const group = this.shareGroups.get(groupId);
         if (!group) {
+          const existsWithAnotherType = this.groups.has(groupId) || this.consumerGroups.has(groupId) ||
+            this.streamsGroups.has(groupId);
           return {
             errorCode: groupIdNotFound,
-            errorMessage: null,
+            errorMessage: existsWithAnotherType
+              ? `Group ${groupId} is not a share group.`
+              : `Group ${groupId} not found.`,
             groupId,
             groupState: '',
             groupEpoch: 0,
             assignmentEpoch: 0,
-            assignorName: 'simple',
+            assignorName: '',
             members: [],
             authorizedOperations: -0x8000_0000,
           };
@@ -215,282 +228,573 @@ async alterShareGroupOffsets(
     request: KafkaAlterShareGroupOffsetsRequest,
   ): Promise<KafkaAlterShareGroupOffsetsResponse> {
     if (request.groupId.length === 0) {
-      return { throttleTimeMs: 0, errorCode: invalidGroupId, errorMessage: null, responses: [] };
+      return { throttleTimeMs: 0, errorCode: invalidGroupId, errorMessage: kafkaErrorMessage(invalidGroupId), responses: [] };
     }
     const partition = this.partitionFor(request.groupId);
-    return this.withOffsetPartitionMutation(partition, async () => {
-      if (!this.isCoordinatorAvailable(request.groupId)) {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
-      }
-      try {
-        await this.refreshOffsetLogPartition(partition);
-      } catch {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
-      }
-      if (!this.isCoordinatorAvailable(request.groupId)) {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
-      }
-      if (!this.shareGroups.has(request.groupId) &&
-        (this.groups.has(request.groupId) || this.consumerGroups.has(request.groupId))) {
-        return { throttleTimeMs: 0, errorCode: groupIdNotFound, errorMessage: null, responses: [] };
-      }
-      const previous = this.shareGroups.get(request.groupId);
-      if (previous && previous.members.size > 0) {
-        return { throttleTimeMs: 0, errorCode: nonEmptyGroup, errorMessage: null, responses: [] };
-      }
-      const group = previous ?? newShareGroupState(request.groupId);
-      const responseTopics: KafkaAlterShareGroupOffsetsResponse['responses'][number][] = [];
-      const resetTargets: KafkaShareGroupStateInitialization[] = [];
-      const topicNames = new Map<string, string>();
-      for (const topic of request.topics) {
-        const topicId = this.logManager.getTopicId(topic.topicName) ?? zeroKafkaTopicId;
-        const metadata = topicId === zeroKafkaTopicId
-          ? []
-          : this.logManager.getTopicPartitionMetadata(topic.topicName);
-        const partitions = topic.partitions.map((requested) => {
-          const partitionMetadata = metadata[requested.partitionIndex];
-          if (topicId === zeroKafkaTopicId || requested.partitionIndex < 0 || !partitionMetadata) {
-            return {
-              partitionIndex: requested.partitionIndex,
-              errorCode: unknownTopicOrPartition,
-              errorMessage: null,
-            };
-          }
-          resetTargets.push({
-            topicId,
-            partition: requested.partitionIndex,
-            leaderEpoch: partitionMetadata.leaderEpoch,
-            stateEpoch: group.groupEpoch,
-            startOffset: requested.startOffset,
-          });
-          topicNames.set(topicId, topic.topicName);
-          return { partitionIndex: requested.partitionIndex, errorCode: 0, errorMessage: null };
+    return this.withOffsetPartitionMutation(
+      partition,
+      () => this.alterShareGroupOffsetsWithPartitionLock(request, partition),
+    );
+  }
+
+  private async alterShareGroupOffsetsWithPartitionLock(
+    request: KafkaAlterShareGroupOffsetsRequest,
+    partition: number,
+  ): Promise<KafkaAlterShareGroupOffsetsResponse> {
+    const validationResponse = await this.validateShareGroupOffsetAlteration(request, partition);
+    if (validationResponse) {
+      return validationResponse;
+    }
+    const previous = this.shareGroups.get(request.groupId);
+    const group = previous ?? newShareGroupState(request.groupId);
+    const plan = this.prepareShareGroupOffsetAlteration(request, group);
+    if (plan.resetTargets.length === 0) {
+      return { throttleTimeMs: 0, errorCode: 0, errorMessage: null, responses: plan.responseTopics };
+    }
+
+    const initializing = cloneShareGroupState(group, request.groupId);
+    this.markShareGroupOffsetTargetsInitializing(initializing, plan);
+    if (!await this.persistShareGroupStateMetadata(partition, request.groupId, initializing)) {
+      return this.shareGroupOffsetMutationError(coordinatorNotAvailable);
+    }
+
+    const initialization = await this.initializeShareGroupOffsetTargets(
+      request,
+      plan.resetTargets,
+      plan.responseTopics,
+    );
+    if ('response' in initialization) {
+      return initialization.response;
+    }
+    const errors = this.shareGroupOffsetInitializationErrors(plan.resetTargets, initialization.results);
+    const completed = this.completeShareGroupOffsetInitialization(request.groupId, plan, initializing, errors);
+    if (!await this.persistShareGroupStateMetadata(partition, request.groupId, completed)) {
+      return this.shareGroupOffsetMutationError(coordinatorNotAvailable);
+    }
+    return {
+      throttleTimeMs: 0,
+      errorCode: 0,
+      errorMessage: null,
+      responses: this.shareGroupOffsetInitializationResponses(plan.responseTopics, errors),
+    };
+  }
+
+  private async validateShareGroupOffsetAlteration(
+    request: KafkaAlterShareGroupOffsetsRequest,
+    partition: number,
+  ): Promise<KafkaAlterShareGroupOffsetsResponse | undefined> {
+    if (!this.isCoordinatorAvailable(request.groupId)) {
+      return this.shareGroupOffsetMutationError(coordinatorNotAvailable);
+    }
+    try {
+      await this.refreshOffsetLogPartition(partition);
+    } catch {
+      return this.shareGroupOffsetMutationError(coordinatorNotAvailable);
+    }
+    if (!this.isCoordinatorAvailable(request.groupId)) {
+      return this.shareGroupOffsetMutationError(coordinatorNotAvailable);
+    }
+    if (this.groups.has(request.groupId) || this.consumerGroups.has(request.groupId) ||
+      this.streamsGroups.has(request.groupId)) {
+      return this.shareGroupOffsetMutationError(groupIdNotFound);
+    }
+    const group = this.shareGroups.get(request.groupId);
+    if (group && group.members.size > 0) {
+      return this.shareGroupOffsetMutationError(nonEmptyGroup);
+    }
+    return undefined;
+  }
+
+  private shareGroupOffsetMutationError(errorCode: number): KafkaAlterShareGroupOffsetsResponse {
+    return {
+      throttleTimeMs: 0,
+      errorCode,
+      errorMessage: kafkaErrorMessage(errorCode),
+      responses: [],
+    };
+  }
+
+  private prepareShareGroupOffsetAlteration(
+    request: KafkaAlterShareGroupOffsetsRequest,
+    group: ShareGroupState,
+  ): {
+    readonly responseTopics: KafkaAlterShareGroupOffsetsResponse['responses'][number][];
+    readonly resetTargets: KafkaShareGroupStateInitialization[];
+    readonly topicNames: Map<string, string>;
+  } {
+    const responseTopics: KafkaAlterShareGroupOffsetsResponse['responses'][number][] = [];
+    const resetTargets: KafkaShareGroupStateInitialization[] = [];
+    const topicNames = new Map<string, string>();
+    for (const topic of request.topics) {
+      const topicId = this.logManager.getTopicId(topic.topicName) ?? zeroKafkaTopicId;
+      const metadata = topicId === zeroKafkaTopicId
+        ? []
+        : this.logManager.getTopicPartitionMetadata(topic.topicName);
+      const partitions = topic.partitions.map((requested) => {
+        const partitionMetadata = metadata[requested.partitionIndex];
+        if (topicId === zeroKafkaTopicId || requested.partitionIndex < 0 || !partitionMetadata) {
+          return {
+            partitionIndex: requested.partitionIndex,
+            errorCode: unknownTopicOrPartition,
+            errorMessage: kafkaErrorMessage(unknownTopicOrPartition),
+          };
+        }
+        resetTargets.push({
+          topicId,
+          partition: requested.partitionIndex,
+          leaderEpoch: partitionMetadata.leaderEpoch,
+          stateEpoch: group.groupEpoch,
+          startOffset: requested.startOffset,
         });
-        responseTopics.push({ topicName: topic.topicName, topicId, partitions });
-      }
+        topicNames.set(topicId, topic.topicName);
+        return { partitionIndex: requested.partitionIndex, errorCode: 0, errorMessage: null };
+      });
+      responseTopics.push({ topicName: topic.topicName, topicId, partitions });
+    }
+    return { responseTopics, resetTargets, topicNames };
+  }
 
-      if (resetTargets.length === 0) {
-        return { throttleTimeMs: 0, errorCode: 0, errorMessage: null, responses: responseTopics };
-      }
+  private markShareGroupOffsetTargetsInitializing(
+    group: ShareGroupState,
+    plan: {
+      readonly resetTargets: readonly KafkaShareGroupStateInitialization[];
+      readonly topicNames: ReadonlyMap<string, string>;
+    },
+  ): void {
+    for (const target of plan.resetTargets) {
+      const topicName = plan.topicNames.get(target.topicId) ?? this.logManager.getTopicName(target.topicId) ?? '';
+      const entry = group.initializingTopicPartitions.get(target.topicId) ?? {
+        topicName,
+        partitions: new Set<number>(),
+      };
+      entry.partitions.add(target.partition);
+      group.initializingTopicPartitions.set(target.topicId, entry);
+      group.deletingTopics.delete(target.topicId);
+    }
+  }
 
-      const initializing = cloneShareGroupState(group, request.groupId);
-      for (const target of resetTargets) {
-        const topicName = topicNames.get(target.topicId) ?? this.logManager.getTopicName(target.topicId) ?? '';
-        const entry = initializing.initializingTopicPartitions.get(target.topicId) ?? {
-          topicName,
-          partitions: new Set<number>(),
-        };
-        entry.partitions.add(target.partition);
-        initializing.initializingTopicPartitions.set(target.topicId, entry);
-        initializing.deletingTopics.delete(target.topicId);
-      }
-      if (!await this.persistShareGroupStateMetadata(partition, request.groupId, initializing)) {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
-      }
-
-      let initializationResults: readonly KafkaShareGroupStateInitializationResult[];
-      try {
-        initializationResults = this.options.alterShareGroupOffsetsState
-          ? await this.options.alterShareGroupOffsetsState(request.groupId, resetTargets)
-          : resetTargets.map(({ topicId, partition: partitionIndex }) => ({ topicId, partition: partitionIndex, errorCode: 0 }));
-      } catch (cause) {
-        const errorCode = cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
-        const targetKeys = new Set(resetTargets.map((target) =>
-          shareStateIdentityKey(target.topicId, target.partition)));
-        const errorMessage = cause instanceof Error ? cause.message : null;
-        return {
+  private async initializeShareGroupOffsetTargets(
+    request: KafkaAlterShareGroupOffsetsRequest,
+    resetTargets: readonly KafkaShareGroupStateInitialization[],
+    responseTopics: readonly KafkaAlterShareGroupOffsetsResponse['responses'][number][],
+  ): Promise<
+    | { readonly results: readonly KafkaShareGroupStateInitializationResult[] }
+    | { readonly response: KafkaAlterShareGroupOffsetsResponse }
+  > {
+    try {
+      const results = this.options.alterShareGroupOffsetsState
+        ? await this.options.alterShareGroupOffsetsState(request.groupId, resetTargets)
+        : resetTargets.map(({ topicId, partition }) => ({ topicId, partition, errorCode: 0 }));
+      return { results };
+    } catch (cause) {
+      const errorCode = cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
+      const targetKeys = new Set(resetTargets.map((target) =>
+        shareStateIdentityKey(target.topicId, target.partition)));
+      const errorMessage = cause instanceof Error ? cause.message : null;
+      return {
+        response: {
           throttleTimeMs: 0,
           errorCode,
           errorMessage,
-          responses: responseTopics.map((topic) => ({
-            ...topic,
-            partitions: topic.partitions.map((partitionResult) =>
-              targetKeys.has(shareStateIdentityKey(topic.topicId, partitionResult.partitionIndex))
-                ? { ...partitionResult, errorCode, errorMessage }
-                : partitionResult),
-          })),
-        };
-      }
-      const errors = new Map<string, number>();
-      for (const result of initializationResults) {
-        errors.set(shareStateIdentityKey(result.topicId, result.partition), result.errorCode);
-      }
-      for (const target of resetTargets) {
-        const key = shareStateIdentityKey(target.topicId, target.partition);
-        if (!errors.has(key)) {
-          errors.set(key, coordinatorNotAvailable);
-        }
-      }
+          responses: this.mapShareGroupOffsetInitializationFailure(
+            responseTopics,
+            targetKeys,
+            errorCode,
+            errorMessage,
+          ),
+        },
+      };
+    }
+  }
 
-      const completed = cloneShareGroupState(
-        this.shareGroups.get(request.groupId) ?? initializing,
-        request.groupId,
-      );
-      for (const target of resetTargets) {
-        const topicName = topicNames.get(target.topicId) ?? '';
-        const key = shareStateIdentityKey(target.topicId, target.partition);
-        const errorCode = errors.get(key) ?? coordinatorNotAvailable;
-        if (errorCode === 0) {
-          const initializingTopic = completed.initializingTopicPartitions.get(target.topicId);
-          initializingTopic?.partitions.delete(target.partition);
-          if (initializingTopic?.partitions.size === 0) {
-            completed.initializingTopicPartitions.delete(target.topicId);
-          }
-          const initializedTopic = completed.initializedTopicPartitions.get(target.topicId) ?? {
-            topicName,
-            partitions: new Set<number>(),
-          };
-          initializedTopic.partitions.add(target.partition);
-          completed.initializedTopicPartitions.set(target.topicId, initializedTopic);
-        } else {
-          const initializingTopic = completed.initializingTopicPartitions.get(target.topicId) ?? {
-            topicName,
-            partitions: new Set<number>(),
-          };
-          initializingTopic.partitions.add(target.partition);
-          completed.initializingTopicPartitions.set(target.topicId, initializingTopic);
-        }
+  private mapShareGroupOffsetInitializationFailure(
+    responseTopics: readonly KafkaAlterShareGroupOffsetsResponse['responses'][number][],
+    targetKeys: ReadonlySet<string>,
+    errorCode: number,
+    errorMessage: string | null,
+  ): KafkaAlterShareGroupOffsetsResponse['responses'][number][] {
+    return responseTopics.map((topic) => ({
+      ...topic,
+      partitions: topic.partitions.map((partition) =>
+        targetKeys.has(shareStateIdentityKey(topic.topicId, partition.partitionIndex))
+          ? { ...partition, errorCode, errorMessage }
+          : partition),
+    }));
+  }
+
+  private shareGroupOffsetInitializationErrors(
+    resetTargets: readonly KafkaShareGroupStateInitialization[],
+    results: readonly KafkaShareGroupStateInitializationResult[],
+  ): Map<string, number> {
+    const errors = new Map<string, number>();
+    for (const result of results) {
+      errors.set(shareStateIdentityKey(result.topicId, result.partition), result.errorCode);
+    }
+    for (const target of resetTargets) {
+      const key = shareStateIdentityKey(target.topicId, target.partition);
+      if (!errors.has(key)) {
+        errors.set(key, coordinatorNotAvailable);
       }
-      if (!await this.persistShareGroupStateMetadata(partition, request.groupId, completed)) {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
+    }
+    return errors;
+  }
+
+  private completeShareGroupOffsetInitialization(
+    groupId: string,
+    plan: {
+      readonly resetTargets: readonly KafkaShareGroupStateInitialization[];
+      readonly topicNames: ReadonlyMap<string, string>;
+    },
+    initializing: ShareGroupState,
+    errors: ReadonlyMap<string, number>,
+  ): ShareGroupState {
+    const completed = cloneShareGroupState(this.shareGroups.get(groupId) ?? initializing, groupId);
+    for (const target of plan.resetTargets) {
+      this.applyShareGroupOffsetInitializationResult(completed, plan.topicNames, target, errors);
+    }
+    return completed;
+  }
+
+  private applyShareGroupOffsetInitializationResult(
+    group: ShareGroupState,
+    topicNames: ReadonlyMap<string, string>,
+    target: KafkaShareGroupStateInitialization,
+    errors: ReadonlyMap<string, number>,
+  ): void {
+    const topicName = topicNames.get(target.topicId) ?? '';
+    const errorCode = errors.get(shareStateIdentityKey(target.topicId, target.partition)) ?? coordinatorNotAvailable;
+    if (errorCode === 0) {
+      const initializingTopic = group.initializingTopicPartitions.get(target.topicId);
+      initializingTopic?.partitions.delete(target.partition);
+      if (initializingTopic?.partitions.size === 0) {
+        group.initializingTopicPartitions.delete(target.topicId);
       }
-      const responses = responseTopics.map((topic) => ({
-        ...topic,
-        partitions: topic.partitions.map((partitionResult) => ({
-          ...partitionResult,
-          errorCode: errors.get(shareStateIdentityKey(topic.topicId, partitionResult.partitionIndex)) ??
-            partitionResult.errorCode,
-        })),
-      }));
-      return { throttleTimeMs: 0, errorCode: 0, errorMessage: null, responses };
-    });
+      const initializedTopic = group.initializedTopicPartitions.get(target.topicId) ?? {
+        topicName,
+        partitions: new Set<number>(),
+      };
+      initializedTopic.partitions.add(target.partition);
+      group.initializedTopicPartitions.set(target.topicId, initializedTopic);
+      return;
+    }
+    const initializingTopic = group.initializingTopicPartitions.get(target.topicId) ?? {
+      topicName,
+      partitions: new Set<number>(),
+    };
+    initializingTopic.partitions.add(target.partition);
+    group.initializingTopicPartitions.set(target.topicId, initializingTopic);
+  }
+
+  private shareGroupOffsetInitializationResponses(
+    responseTopics: readonly KafkaAlterShareGroupOffsetsResponse['responses'][number][],
+    errors: ReadonlyMap<string, number>,
+  ): KafkaAlterShareGroupOffsetsResponse['responses'][number][] {
+    return responseTopics.map((topic) => ({
+      ...topic,
+      partitions: topic.partitions.map((partition) => {
+        const errorCode = errors.get(shareStateIdentityKey(topic.topicId, partition.partitionIndex)) ??
+          partition.errorCode;
+        return {
+          ...partition,
+          errorCode,
+          errorMessage: errorCode === 0 ? null : kafkaErrorMessage(errorCode),
+        };
+      }),
+    }));
   }
 
 async deleteShareGroupOffsets(
     request: KafkaDeleteShareGroupOffsetsRequest,
   ): Promise<KafkaDeleteShareGroupOffsetsResponse> {
     if (request.groupId.length === 0) {
-      return { throttleTimeMs: 0, errorCode: invalidGroupId, errorMessage: null, responses: [] };
+      return { throttleTimeMs: 0, errorCode: invalidGroupId, errorMessage: kafkaErrorMessage(invalidGroupId), responses: [] };
     }
     const partition = this.partitionFor(request.groupId);
-    return this.withOffsetPartitionMutation(partition, async () => {
-      if (!this.isCoordinatorAvailable(request.groupId)) {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
-      }
-      try {
-        await this.refreshOffsetLogPartition(partition);
-      } catch {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
-      }
-      if (!this.isCoordinatorAvailable(request.groupId)) {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
-      }
-      const group = this.shareGroups.get(request.groupId);
-      if (!group || this.groups.has(request.groupId) || this.consumerGroups.has(request.groupId)) {
-        return { throttleTimeMs: 0, errorCode: groupIdNotFound, errorMessage: null, responses: [] };
-      }
-      if (group.members.size > 0) {
-        return { throttleTimeMs: 0, errorCode: nonEmptyGroup, errorMessage: null, responses: [] };
-      }
+    return this.withOffsetPartitionMutation(
+      partition,
+      () => this.deleteShareGroupOffsetsWithPartitionLock(request, partition),
+    );
+  }
 
-      const responseTopics: KafkaDeleteShareGroupOffsetsResponse['responses'][number][] = [];
-      const deleteTargets: KafkaShareGroupStateDeletion[] = [];
-      const topicTargets = new Map<string, { readonly topicName: string; readonly partitions: Set<number> }>();
-      for (const topic of request.topics) {
-        const topicId = this.logManager.getTopicId(topic.topicName) ?? zeroKafkaTopicId;
-        const metadata = topicId === zeroKafkaTopicId
-          ? []
-          : this.logManager.getTopicPartitionMetadata(topic.topicName);
-        const initialized = group.initializedTopicPartitions.get(topicId);
-        const isDeleting = group.deletingTopics.has(topicId);
-        if (topicId === zeroKafkaTopicId || metadata.length === 0) {
-          responseTopics.push({
-            topicName: topic.topicName,
-            topicId,
-            errorCode: unknownTopicOrPartition,
-            errorMessage: null,
-          });
-        } else if (!initialized && !isDeleting) {
-          responseTopics.push({
-            topicName: topic.topicName,
-            topicId,
-            errorCode: unknownTopicOrPartition,
-            errorMessage: 'There is no offset information to delete.',
-          });
-        } else {
-          const partitions = isDeleting
-            ? new Set(metadata.map((_, index) => index))
-            : new Set(initialized?.partitions ?? []);
-          topicTargets.set(topicId, { topicName: topic.topicName, partitions });
-          for (const partitionIndex of partitions) {
-            deleteTargets.push({ topicId, partition: partitionIndex });
-          }
-          responseTopics.push({ topicName: topic.topicName, topicId, errorCode: 0, errorMessage: null });
-        }
-      }
+  private async deleteShareGroupOffsetsWithPartitionLock(
+    request: KafkaDeleteShareGroupOffsetsRequest,
+    partition: number,
+  ): Promise<KafkaDeleteShareGroupOffsetsResponse> {
+    const preflight = await this.validateShareGroupOffsetDeletion(request, partition);
+    if ('response' in preflight) {
+      return preflight.response;
+    }
+    const plan = this.prepareShareGroupOffsetDeletion(request, preflight.group);
+    if (plan.topicTargets.size === 0) {
+      return this.shareGroupOffsetDeletionResponse(plan.responseTopics);
+    }
 
-      if (deleteTargets.length === 0) {
-        return { throttleTimeMs: 0, errorCode: 0, errorMessage: null, responses: responseTopics };
-      }
+    const deleting = cloneShareGroupState(preflight.group, request.groupId);
+    this.markShareGroupOffsetTargetsDeleting(deleting, plan.topicTargets);
+    if (!await this.persistShareGroupStateMetadata(partition, request.groupId, deleting)) {
+      return this.shareGroupOffsetDeletionError(coordinatorNotAvailable);
+    }
 
-      const deleting = cloneShareGroupState(group, request.groupId);
-      for (const [topicId, target] of topicTargets) {
-        deleting.initializedTopicPartitions.delete(topicId);
-        deleting.deletingTopics.set(topicId, target.topicName);
-      }
-      if (!await this.persistShareGroupStateMetadata(partition, request.groupId, deleting)) {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
-      }
+    const deletion = await this.deleteShareGroupOffsetTargets(request, plan);
+    if ('response' in deletion) {
+      return deletion.response;
+    }
+    const errors = this.shareGroupOffsetDeletionErrors(plan.deleteTargets, deletion.results);
+    const finished = this.finishShareGroupOffsetDeletion(request.groupId, plan, deleting, errors);
+    if (!await this.persistShareGroupStateMetadata(partition, request.groupId, finished)) {
+      return this.shareGroupOffsetDeletionError(coordinatorNotAvailable);
+    }
+    return this.buildShareGroupOffsetDeletionResponse(plan, errors);
+  }
 
-      let deletionResults: readonly KafkaShareGroupStateDeletionResult[];
-      try {
-        deletionResults = this.options.deleteShareGroupOffsetsState
-          ? await this.options.deleteShareGroupOffsetsState(request.groupId, deleteTargets)
-          : deleteTargets.map(({ topicId, partition: partitionIndex }) => ({ topicId, partition: partitionIndex, errorCode: 0 }));
-      } catch (cause) {
-        const errorCode = cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
-        const errorMessage = cause instanceof Error ? cause.message : null;
-        return {
+  private async validateShareGroupOffsetDeletion(
+    request: KafkaDeleteShareGroupOffsetsRequest,
+    partition: number,
+  ): Promise<
+    | { readonly group: ShareGroupState }
+    | { readonly response: KafkaDeleteShareGroupOffsetsResponse }
+  > {
+    if (!this.isCoordinatorAvailable(request.groupId)) {
+      return { response: this.shareGroupOffsetDeletionError(coordinatorNotAvailable) };
+    }
+    try {
+      await this.refreshOffsetLogPartition(partition);
+    } catch {
+      return { response: this.shareGroupOffsetDeletionError(coordinatorNotAvailable) };
+    }
+    if (!this.isCoordinatorAvailable(request.groupId)) {
+      return { response: this.shareGroupOffsetDeletionError(coordinatorNotAvailable) };
+    }
+    const group = this.shareGroups.get(request.groupId);
+    if (!group || this.groups.has(request.groupId) || this.consumerGroups.has(request.groupId) ||
+      this.streamsGroups.has(request.groupId)) {
+      return { response: this.shareGroupOffsetDeletionError(groupIdNotFound) };
+    }
+    if (group.members.size > 0) {
+      return { response: this.shareGroupOffsetDeletionError(nonEmptyGroup) };
+    }
+    if (!group.statePartitionMetadataExists) {
+      return { response: this.shareGroupOffsetDeletionResponse([]) };
+    }
+    return { group };
+  }
+
+  private shareGroupOffsetDeletionError(errorCode: number): KafkaDeleteShareGroupOffsetsResponse {
+    return {
+      throttleTimeMs: 0,
+      errorCode,
+      errorMessage: kafkaErrorMessage(errorCode),
+      responses: [],
+    };
+  }
+
+  private shareGroupOffsetDeletionResponse(
+    responses: readonly KafkaDeleteShareGroupOffsetsResponse['responses'][number][],
+  ): KafkaDeleteShareGroupOffsetsResponse {
+    return { throttleTimeMs: 0, errorCode: 0, errorMessage: null, responses };
+  }
+
+  private prepareShareGroupOffsetDeletion(
+    request: KafkaDeleteShareGroupOffsetsRequest,
+    group: ShareGroupState,
+  ): {
+    readonly responseTopics: KafkaDeleteShareGroupOffsetsResponse['responses'][number][];
+    readonly deleteTargets: KafkaShareGroupStateDeletion[];
+    readonly topicTargets: Map<string, { readonly topicName: string; readonly partitions: Set<number> }>;
+  } {
+    const responseTopics: KafkaDeleteShareGroupOffsetsResponse['responses'][number][] = [];
+    const deleteTargets: KafkaShareGroupStateDeletion[] = [];
+    const topicTargets = new Map<string, { readonly topicName: string; readonly partitions: Set<number> }>();
+    for (const topic of request.topics) {
+      const topicId = this.logManager.getTopicId(topic.topicName) ?? zeroKafkaTopicId;
+      const metadata = topicId === zeroKafkaTopicId
+        ? []
+        : this.logManager.getTopicPartitionMetadata(topic.topicName);
+      const initialized = group.initializedTopicPartitions.get(topicId);
+      const isDeleting = group.deletingTopics.has(topicId);
+      const errorTopic = this.shareGroupOffsetDeletionTopicError(topic.topicName, topicId, metadata.length, initialized, isDeleting);
+      if (errorTopic) {
+        responseTopics.push(errorTopic);
+        continue;
+      }
+      const partitions = this.shareGroupOffsetDeletionPartitions(metadata.length, initialized, isDeleting);
+      topicTargets.set(topicId, { topicName: topic.topicName, partitions });
+      for (const partitionIndex of partitions) {
+        deleteTargets.push({ topicId, partition: partitionIndex });
+      }
+      responseTopics.push({ topicName: topic.topicName, topicId, errorCode: 0, errorMessage: null });
+    }
+    return { responseTopics, deleteTargets, topicTargets };
+  }
+
+  private shareGroupOffsetDeletionTopicError(
+    topicName: string,
+    topicId: string,
+    metadataCount: number,
+    initialized: { readonly partitions: ReadonlySet<number> } | undefined,
+    isDeleting: boolean,
+  ): KafkaDeleteShareGroupOffsetsResponse['responses'][number] | undefined {
+    if (topicId === zeroKafkaTopicId || metadataCount === 0) {
+      return {
+        topicName,
+        topicId: zeroKafkaTopicId,
+        errorCode: unknownTopicOrPartition,
+        errorMessage: kafkaErrorMessage(unknownTopicOrPartition),
+      };
+    }
+    if (!initialized && !isDeleting) {
+      return {
+        topicName,
+        topicId: zeroKafkaTopicId,
+        errorCode: unknownTopicOrPartition,
+        errorMessage: 'There is no offset information to delete.',
+      };
+    }
+    return undefined;
+  }
+
+  private shareGroupOffsetDeletionPartitions(
+    metadataCount: number,
+    initialized: { readonly partitions: ReadonlySet<number> } | undefined,
+    isDeleting: boolean,
+  ): Set<number> {
+    if (isDeleting) {
+      return new Set(Array.from({ length: metadataCount }, (_, index) => index));
+    }
+    return new Set(initialized?.partitions ?? []);
+  }
+
+  private markShareGroupOffsetTargetsDeleting(
+    group: ShareGroupState,
+    topicTargets: ReadonlyMap<string, { readonly topicName: string; readonly partitions: Set<number> }>,
+  ): void {
+    for (const [topicId, target] of topicTargets) {
+      group.initializedTopicPartitions.delete(topicId);
+      group.deletingTopics.set(topicId, target.topicName);
+    }
+  }
+
+  private async deleteShareGroupOffsetTargets(
+    request: KafkaDeleteShareGroupOffsetsRequest,
+    plan: {
+      readonly responseTopics: readonly KafkaDeleteShareGroupOffsetsResponse['responses'][number][];
+      readonly deleteTargets: readonly KafkaShareGroupStateDeletion[];
+      readonly topicTargets: ReadonlyMap<string, { readonly topicName: string; readonly partitions: Set<number> }>;
+    },
+  ): Promise<
+    | { readonly results: readonly KafkaShareGroupStateDeletionResult[] }
+    | { readonly response: KafkaDeleteShareGroupOffsetsResponse }
+  > {
+    try {
+      const results = this.options.deleteShareGroupOffsetsState
+        ? await this.options.deleteShareGroupOffsetsState(request.groupId, plan.deleteTargets)
+        : plan.deleteTargets.map(({ topicId, partition }) => ({ topicId, partition, errorCode: 0 }));
+      return { results };
+    } catch (cause) {
+      const errorCode = cause instanceof KafkaProduceError ? cause.errorCode : coordinatorNotAvailable;
+      const errorMessage = cause instanceof Error ? cause.message : null;
+      return {
+        response: {
           throttleTimeMs: 0,
           errorCode,
           errorMessage,
-          responses: responseTopics.map((topic) => topicTargets.has(topic.topicId)
-            ? { ...topic, errorCode, errorMessage }
-            : topic),
-        };
+          responses: this.mapShareGroupOffsetDeletionFailure(plan.responseTopics, plan.topicTargets, errorCode, errorMessage),
+        },
+      };
+    }
+  }
+
+  private mapShareGroupOffsetDeletionFailure(
+    responseTopics: readonly KafkaDeleteShareGroupOffsetsResponse['responses'][number][],
+    topicTargets: ReadonlyMap<string, unknown>,
+    errorCode: number,
+    errorMessage: string | null,
+  ): KafkaDeleteShareGroupOffsetsResponse['responses'][number][] {
+    return responseTopics.map((topic) => topicTargets.has(topic.topicId)
+      ? { ...topic, errorCode, errorMessage }
+      : topic);
+  }
+
+  private shareGroupOffsetDeletionErrors(
+    deleteTargets: readonly KafkaShareGroupStateDeletion[],
+    results: readonly KafkaShareGroupStateDeletionResult[],
+  ): Map<string, number> {
+    const errors = new Map<string, number>();
+    for (const result of results) {
+      errors.set(shareStateIdentityKey(result.topicId, result.partition), result.errorCode);
+    }
+    for (const target of deleteTargets) {
+      const key = shareStateIdentityKey(target.topicId, target.partition);
+      if (!errors.has(key)) {
+        errors.set(key, coordinatorNotAvailable);
       }
-      const errors = new Map<string, number>();
-      for (const result of deletionResults) {
-        errors.set(shareStateIdentityKey(result.topicId, result.partition), result.errorCode);
+    }
+    return errors;
+  }
+
+  private finishShareGroupOffsetDeletion(
+    groupId: string,
+    plan: {
+      readonly responseTopics: readonly KafkaDeleteShareGroupOffsetsResponse['responses'][number][];
+      readonly topicTargets: ReadonlyMap<string, { readonly topicName: string; readonly partitions: Set<number> }>;
+    },
+    deleting: ShareGroupState,
+    errors: ReadonlyMap<string, number>,
+  ): ShareGroupState {
+    const finished = cloneShareGroupState(this.shareGroups.get(groupId) ?? deleting, groupId);
+    for (const topic of plan.responseTopics) {
+      const target = plan.topicTargets.get(topic.topicId);
+      if (!target) {
+        continue;
       }
-      for (const target of deleteTargets) {
-        const key = shareStateIdentityKey(target.topicId, target.partition);
-        if (!errors.has(key)) {
-          errors.set(key, coordinatorNotAvailable);
-        }
+      if (this.shareGroupOffsetDeletionTopicErrorCode(topic.topicId, target, errors) === 0) {
+        finished.deletingTopics.delete(topic.topicId);
       }
-      const finished = cloneShareGroupState(
-        this.shareGroups.get(request.groupId) ?? deleting,
-        request.groupId,
-      );
-      const responses = responseTopics.map((topic) => {
-        const target = topicTargets.get(topic.topicId);
-        if (!target) {
-          return topic;
-        }
-        const errorCode = [...target.partitions].map((partitionIndex) =>
-          errors.get(shareStateIdentityKey(topic.topicId, partitionIndex)) ?? coordinatorNotAvailable)
-          .find((code) => code !== 0) ?? 0;
-        if (errorCode === 0) {
-          finished.deletingTopics.delete(topic.topicId);
-        }
-        return { ...topic, errorCode };
-      });
-      if (!await this.persistShareGroupStateMetadata(partition, request.groupId, finished)) {
-        return { throttleTimeMs: 0, errorCode: coordinatorNotAvailable, errorMessage: null, responses: [] };
+    }
+    return finished;
+  }
+
+  private shareGroupOffsetDeletionTopicErrorCode(
+    topicId: string,
+    target: { readonly partitions: ReadonlySet<number> },
+    errors: ReadonlyMap<string, number>,
+  ): number {
+    for (const partitionIndex of target.partitions) {
+      const errorCode = errors.get(shareStateIdentityKey(topicId, partitionIndex)) ?? coordinatorNotAvailable;
+      if (errorCode !== 0) {
+        return errorCode;
       }
-      return { throttleTimeMs: 0, errorCode: 0, errorMessage: null, responses };
+    }
+    return 0;
+  }
+
+  private buildShareGroupOffsetDeletionResponse(
+    plan: {
+      readonly responseTopics: readonly KafkaDeleteShareGroupOffsetsResponse['responses'][number][];
+      readonly topicTargets: ReadonlyMap<string, { readonly topicName: string; readonly partitions: Set<number> }>;
+    },
+    errors: ReadonlyMap<string, number>,
+  ): KafkaDeleteShareGroupOffsetsResponse {
+    const responses = plan.responseTopics.map((topic) => {
+      const target = plan.topicTargets.get(topic.topicId);
+      if (!target) {
+        return topic;
+      }
+      const errorCode = this.shareGroupOffsetDeletionTopicErrorCode(topic.topicId, target, errors);
+      return { ...topic, errorCode, errorMessage: errorCode === 0 ? null : kafkaErrorMessage(errorCode) };
     });
+    const successfulTopicIds = new Set<string>();
+    const uniqueSuccessfulResponses = responses.filter((topic) => {
+      if (topic.errorCode !== 0 || successfulTopicIds.has(topic.topicId)) {
+        return false;
+      }
+      successfulTopicIds.add(topic.topicId);
+      return true;
+    });
+    const orderedResponses = plan.topicTargets.size === 0
+      ? responses
+      : [...uniqueSuccessfulResponses, ...responses.filter((topic) => topic.errorCode !== 0)];
+    return this.shareGroupOffsetDeletionResponse(orderedResponses);
   }
 
 async updateShareGroupHeartbeat(
@@ -499,21 +803,44 @@ async updateShareGroupHeartbeat(
     clientHost: string,
     partition: number,
   ): Promise<KafkaShareGroupHeartbeatResponse> {
+    const validationError = this.validateShareGroupHeartbeat(request);
+    if (validationError !== 0) {
+      return shareHeartbeatError(validationError);
+    }
+    const plan = this.prepareShareGroupHeartbeatUpdate(request, clientId, clientHost);
+    if (!await this.appendShareGroupRecords(partition, plan.writes)) {
+      return shareHeartbeatError(coordinatorNotAvailable);
+    }
+    return this.finishShareGroupHeartbeatUpdate(request, partition, plan);
+  }
+
+  private validateShareGroupHeartbeat(request: KafkaShareGroupHeartbeatRequest): number {
     const previous = this.shareGroups.get(request.groupId);
     const previousMember = previous?.members.get(request.memberId);
     if (request.memberEpoch !== 0 && !previous) {
-      return shareHeartbeatError(groupIdNotFound);
+      return groupIdNotFound;
     }
     if (request.memberEpoch !== 0 && !previousMember) {
-      return shareHeartbeatError(unknownMemberId);
+      return unknownMemberId;
     }
-    if (previousMember && request.memberEpoch !== 0 && request.memberEpoch !== previousMember.memberEpoch) {
-      return shareHeartbeatError(fencedMemberEpoch);
+    if (previousMember && request.memberEpoch !== 0 &&
+      (request.memberEpoch > previousMember.memberEpoch ||
+        (request.memberEpoch < previousMember.memberEpoch &&
+          request.memberEpoch !== previousMember.previousMemberEpoch))) {
+      return fencedMemberEpoch;
     }
     if (!previousMember && (previous?.members.size ?? 0) >= this.shareGroupMaxSize) {
-      return shareHeartbeatError(groupMaxSizeReached);
+      return groupMaxSizeReached;
     }
+    return 0;
+  }
 
+  private prepareShareGroupHeartbeatUpdate(
+    request: KafkaShareGroupHeartbeatRequest,
+    clientId: string,
+    clientHost: string,
+  ): ShareGroupHeartbeatUpdatePlan {
+    const previous = this.shareGroups.get(request.groupId);
     const next = cloneShareGroupState(previous, request.groupId);
     const oldMember = next.members.get(request.memberId);
     const member = oldMember ?? newShareGroupMemberState(request.memberId);
@@ -537,7 +864,7 @@ async updateShareGroupHeartbeat(
     );
     if (groupChanged) {
       next.groupEpoch += 1;
-      next.metadataHash = hashShareGroupSubscriptions(next);
+      next.metadataHash = hashShareGroupSubscriptions(next, this.logManager);
       next.assignmentEpoch = next.groupEpoch;
       next.assignmentTimestamp = BigInt(Date.now());
       replaceShareGroupTargetAssignments(next, candidateAssignments);
@@ -545,14 +872,35 @@ async updateShareGroupHeartbeat(
 
     const previousAssignment = oldMember?.assignedPartitions ?? [];
     const targetAssignment = next.targetAssignments.get(request.memberId) ?? [];
-    const assignmentChanged = groupChanged || !shareTopicPartitionsEqual(previousAssignment, targetAssignment);
-    if (assignmentChanged) {
+    const assignedPartitionsChanged = !shareTopicPartitionsEqual(previousAssignment, targetAssignment);
+    const currentAssignmentChanged = groupChanged || member.memberEpoch !== next.assignmentEpoch ||
+      assignedPartitionsChanged;
+    if (currentAssignmentChanged) {
       member.previousMemberEpoch = member.memberEpoch;
       member.memberEpoch = next.assignmentEpoch;
       member.assignedPartitions = cloneShareTopicPartitions(targetAssignment);
       member.state = 0;
     }
 
+    const writes = this.buildShareGroupHeartbeatWrites(
+      request,
+      next,
+      member,
+      memberMetadataChanged,
+      groupChanged,
+      currentAssignmentChanged,
+    );
+    return { writes, assignedPartitionsChanged };
+  }
+
+  private buildShareGroupHeartbeatWrites(
+    request: KafkaShareGroupHeartbeatRequest,
+    group: ShareGroupState,
+    member: ShareGroupMemberState,
+    memberMetadataChanged: boolean,
+    groupChanged: boolean,
+    currentAssignmentChanged: boolean,
+  ): ShareGroupRecordWrite[] {
     const writes: ShareGroupRecordWrite[] = [];
     if (memberMetadataChanged) {
       writes.push({
@@ -571,26 +919,26 @@ async updateShareGroupHeartbeat(
         key: { type: 'share-group-metadata', groupId: request.groupId },
         value: {
           type: 'share-group-metadata',
-          groupEpoch: next.groupEpoch,
-          metadataHash: next.metadataHash,
+          groupEpoch: group.groupEpoch,
+          metadataHash: group.metadataHash,
         },
       });
       writes.push({
         key: { type: 'share-group-target-assignment-metadata', groupId: request.groupId },
         value: {
           type: 'share-group-target-assignment-metadata',
-          assignmentEpoch: next.assignmentEpoch,
-          assignmentTimestamp: next.assignmentTimestamp,
+          assignmentEpoch: group.assignmentEpoch,
+          assignmentTimestamp: group.assignmentTimestamp,
         },
       });
-      for (const [memberId, partitions] of next.targetAssignments) {
+      for (const [memberId, partitions] of group.targetAssignments) {
         writes.push({
           key: { type: 'share-group-target-assignment', groupId: request.groupId, memberId },
           value: { type: 'share-group-target-assignment', partitions },
         });
       }
     }
-    if (assignmentChanged) {
+    if (currentAssignmentChanged) {
       writes.push({
         key: { type: 'share-group-current-assignment', groupId: request.groupId, memberId: request.memberId },
         value: {
@@ -602,9 +950,14 @@ async updateShareGroupHeartbeat(
         },
       });
     }
-    if (!await this.appendShareGroupRecords(partition, writes)) {
-      return shareHeartbeatError(coordinatorNotAvailable);
-    }
+    return writes;
+  }
+
+  private async finishShareGroupHeartbeatUpdate(
+    request: KafkaShareGroupHeartbeatRequest,
+    partition: number,
+    plan: ShareGroupHeartbeatUpdatePlan,
+  ): Promise<KafkaShareGroupHeartbeatResponse> {
     const committedMember = this.shareGroups.get(request.groupId)?.members.get(request.memberId);
     if (!committedMember) {
       return shareHeartbeatError(coordinatorNotAvailable);
@@ -613,12 +966,21 @@ async updateShareGroupHeartbeat(
     if (stateInitializationError !== 0) {
       return shareHeartbeatError(stateInitializationError);
     }
+    const assignmentError = await this.assignInitializedShareGroupPartitions(
+      request.groupId,
+      request.memberId,
+      partition,
+    );
+    if (assignmentError !== 0) {
+      return shareHeartbeatError(assignmentError);
+    }
     const initializedMember = this.shareGroups.get(request.groupId)?.members.get(request.memberId);
     if (!initializedMember) {
       return shareHeartbeatError(coordinatorNotAvailable);
     }
     this.touchShareGroupMember(request.groupId, request.memberId, initializedMember);
-    const sendAssignment = request.memberEpoch === 0 || request.subscribedTopicNames !== null || assignmentChanged;
+    const sendAssignment = request.memberEpoch === 0 || request.subscribedTopicNames !== null ||
+      plan.assignedPartitionsChanged;
     return {
       throttleTimeMs: 0,
       errorCode: 0,
@@ -630,6 +992,66 @@ async updateShareGroupHeartbeat(
         ? cloneShareTopicPartitions(initializedMember.assignedPartitions)
         : null,
     };
+  }
+
+  private async assignInitializedShareGroupPartitions(
+    groupId: string,
+    memberId: string,
+    partition: number,
+  ): Promise<number> {
+    const previous = this.shareGroups.get(groupId);
+    if (!previous) {
+      return coordinatorNotAvailable;
+    }
+    const next = cloneShareGroupState(previous, groupId);
+    const assignments = computeShareGroupTargetAssignments(next, this.logManager);
+    if (shareGroupTargetAssignmentsEqual(next.targetAssignments, assignments)) {
+      return 0;
+    }
+    next.groupEpoch += 1;
+    next.metadataHash = hashShareGroupSubscriptions(next, this.logManager);
+    next.assignmentEpoch = next.groupEpoch;
+    next.assignmentTimestamp = BigInt(Date.now());
+    replaceShareGroupTargetAssignments(next, assignments);
+
+    const writes: ShareGroupRecordWrite[] = [
+      {
+        key: { type: 'share-group-metadata', groupId },
+        value: { type: 'share-group-metadata', groupEpoch: next.groupEpoch, metadataHash: next.metadataHash },
+      },
+      {
+        key: { type: 'share-group-target-assignment-metadata', groupId },
+        value: {
+          type: 'share-group-target-assignment-metadata',
+          assignmentEpoch: next.assignmentEpoch,
+          assignmentTimestamp: next.assignmentTimestamp,
+        },
+      },
+      ...[...next.targetAssignments].map(([assignmentMemberId, partitions]): ShareGroupRecordWrite => ({
+        key: { type: 'share-group-target-assignment', groupId, memberId: assignmentMemberId },
+        value: { type: 'share-group-target-assignment', partitions },
+      })),
+    ];
+    const member = next.members.get(memberId);
+    const previousMember = previous.members.get(memberId);
+    const targetAssignment = next.targetAssignments.get(memberId) ?? [];
+    if (member && previousMember && !shareTopicPartitionsEqual(previousMember.assignedPartitions, targetAssignment)) {
+      member.previousMemberEpoch = member.memberEpoch;
+      member.memberEpoch = next.assignmentEpoch;
+      member.state = 0;
+      member.assignedPartitions = cloneShareTopicPartitions(targetAssignment);
+      writes.push({
+        key: { type: 'share-group-current-assignment', groupId, memberId },
+        value: {
+          type: 'share-group-current-assignment',
+          memberEpoch: member.memberEpoch,
+          previousMemberEpoch: member.previousMemberEpoch,
+          state: member.state,
+          assignedPartitions: member.assignedPartitions,
+        },
+      });
+    }
+    return await this.appendShareGroupRecords(partition, writes) ? 0 : coordinatorNotAvailable;
   }
 
 async leaveShareGroupHeartbeat(
@@ -646,7 +1068,7 @@ async leaveShareGroupHeartbeat(
     next.members.delete(memberId);
     next.targetAssignments.delete(memberId);
     next.groupEpoch += 1;
-    next.metadataHash = hashShareGroupSubscriptions(next);
+    next.metadataHash = hashShareGroupSubscriptions(next, this.logManager);
     next.assignmentEpoch = next.groupEpoch;
     next.assignmentTimestamp = BigInt(Date.now());
     replaceShareGroupTargetAssignments(next, computeShareGroupTargetAssignments(next, this.logManager));

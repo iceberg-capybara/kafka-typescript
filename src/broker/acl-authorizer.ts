@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import type { KafkaAclBinding, KafkaAclFilter } from '../protocol/acl.js';
+import { clusterResourceName } from './security-constants.js';
 
 export interface KafkaAclAuthorizerOptions {
   readonly superUsers?: readonly string[];
@@ -47,33 +48,64 @@ export const kafkaAclPermissions = {
   allow: 3,
 } as const;
 
-export function validateKafkaAclBinding(binding: KafkaAclBinding, apiVersion: number): string | undefined {
+export interface KafkaAclBindingValidationError {
+  readonly kind: 'invalid-request' | 'unsupported-version';
+  readonly message: string;
+}
+
+export function validateKafkaAclBindingWithMetadataVersion(
+  binding: KafkaAclBinding,
+  apiVersion: number,
+  metadataVersion: number,
+): KafkaAclBindingValidationError | undefined {
   if (!Number.isInteger(binding.resourceType) || binding.resourceType < kafkaAclResourceTypes.topic ||
     binding.resourceType > kafkaAclResourceTypes.clientMetrics ||
     ((binding.resourceType === kafkaAclResourceTypes.user ||
       binding.resourceType === kafkaAclResourceTypes.clientMetrics) && apiVersion < 3)) {
-    return 'The ACL resource type is invalid or unavailable in this API version.';
+    return { kind: 'invalid-request', message: 'The ACL resource type is invalid or unavailable in this API version.' };
   }
-  if (binding.resourceName.length === 0) {
-    return 'The ACL resource name must not be empty.';
+  if (binding.resourceType === kafkaAclResourceTypes.cluster && binding.resourceName !== clusterResourceName) {
+    return {
+      kind: 'invalid-request',
+      message: `The only valid name for the CLUSTER resource is ${clusterResourceName}.`,
+    };
   }
   if (binding.patternType !== kafkaAclPatternTypes.literal && binding.patternType !== kafkaAclPatternTypes.prefixed) {
-    return 'The ACL resource pattern type must be LITERAL or PREFIXED.';
-  }
-  if (binding.principal.indexOf(':') <= 0) {
-    return 'The ACL principal must include a principal type and name separated by a colon.';
-  }
-  if (binding.host.length === 0 || !isValidHostPattern(binding.host)) {
-    return 'The ACL host pattern is invalid.';
+    return { kind: 'invalid-request', message: 'The ACL resource pattern type must be LITERAL or PREFIXED.' };
   }
   if (!Number.isInteger(binding.operation) || binding.operation < kafkaAclOperations.all ||
     binding.operation > kafkaAclOperations.twoPhaseCommit) {
-    return 'The ACL operation is invalid.';
+    return { kind: 'invalid-request', message: 'The ACL operation is invalid.' };
   }
   if (binding.permissionType !== kafkaAclPermissions.allow && binding.permissionType !== kafkaAclPermissions.deny) {
-    return 'The ACL permission type must be ALLOW or DENY.';
+    return { kind: 'invalid-request', message: 'The ACL permission type must be ALLOW or DENY.' };
+  }
+  if (binding.resourceName.length === 0) {
+    return { kind: 'invalid-request', message: 'The ACL resource name must not be empty.' };
+  }
+  if (binding.principal.indexOf(':') <= 0) {
+    return {
+      kind: 'invalid-request',
+      message: 'The ACL principal must include a principal type and name separated by a colon.',
+    };
+  }
+  if (binding.host.length === 0) {
+    return { kind: 'invalid-request', message: 'The ACL host pattern is invalid.' };
+  }
+  if (binding.host.includes('/') && metadataVersion < 32) {
+    return {
+      kind: 'unsupported-version',
+      message: 'CIDR-based ACL host patterns require metadata version 4.4-IV1 or higher.',
+    };
+  }
+  if (!isValidHostPattern(binding.host)) {
+    return { kind: 'invalid-request', message: 'The ACL host pattern is invalid.' };
   }
   return undefined;
+}
+
+export function validateKafkaAclBinding(binding: KafkaAclBinding, apiVersion: number): string | undefined {
+  return validateKafkaAclBindingWithMetadataVersion(binding, apiVersion, 33)?.message;
 }
 
 export function validateKafkaAclFilter(filter: KafkaAclFilter, apiVersion: number): string | undefined {
@@ -173,7 +205,7 @@ export class KafkaAclAuthorizer {
     const normalizedHost = normalizeHost(clientHost);
     let allowed = false;
     for (const acl of matchingResourceAcls) {
-      if ((acl.principal !== principal && acl.principal !== 'User:*') ||
+      if (!aclPrincipalMatches(acl.principal, principal) ||
         !hostPatternMatches(acl.host, normalizedHost) || !aclOperationMatches(acl, operation)) {
         continue;
       }
@@ -195,17 +227,106 @@ export class KafkaAclAuthorizer {
     if (this.superUsers.has(principal)) {
       return true;
     }
-    const resourceAcls = acls.filter((acl) => acl.resourceType === resourceType);
-    const candidateNames = new Set<string>();
-    for (const acl of resourceAcls) {
-      candidateNames.add(acl.resourceName === '*' ? '__kafka_authorization_probe__' : acl.resourceName);
+    if (this.authorize(acls, principal, clientHost, resourceType, 'hardcode', operation)) {
+      return true;
     }
-    if (candidateNames.size === 0) {
-      return this.defaultAllow;
-    }
-    return [...candidateNames].some((resourceName) =>
-      this.authorize(acls, principal, clientHost, resourceType, resourceName, operation));
+    const permissions = collectResourceTypePermissions(acls, principal, clientHost, resourceType, operation);
+    return hasResourceTypePermission(permissions, this.defaultAllow);
   }
+}
+
+interface ResourceTypePermissions {
+  readonly deniedLiteralNames: ReadonlySet<string>;
+  readonly deniedPrefixes: ReadonlySet<string>;
+  readonly allowedLiteralNames: ReadonlySet<string>;
+  readonly allowedPrefixes: ReadonlySet<string>;
+  readonly hasWildcardAllow: boolean;
+  readonly hasWildcardDeny: boolean;
+}
+
+function collectResourceTypePermissions(
+  acls: readonly KafkaAclBinding[],
+  principal: string,
+  clientHost: string,
+  resourceType: number,
+  operation: number,
+): ResourceTypePermissions {
+  const normalizedHost = normalizeHost(clientHost);
+  const deniedLiteralNames = new Set<string>();
+  const deniedPrefixes = new Set<string>();
+  const allowedLiteralNames = new Set<string>();
+  const allowedPrefixes = new Set<string>();
+  let hasWildcardAllow = false;
+  let hasWildcardDeny = false;
+  for (const acl of acls) {
+    if (!matchesResourceTypeAcl(acl, principal, normalizedHost, resourceType, operation)) {
+      continue;
+    }
+    if (acl.permissionType === kafkaAclPermissions.deny) {
+      if (acl.patternType === kafkaAclPatternTypes.literal && acl.resourceName === '*') {
+        hasWildcardDeny = true;
+      } else if (acl.patternType === kafkaAclPatternTypes.literal) {
+        deniedLiteralNames.add(acl.resourceName);
+      } else if (acl.patternType === kafkaAclPatternTypes.prefixed) {
+        deniedPrefixes.add(acl.resourceName);
+      }
+    } else if (acl.permissionType === kafkaAclPermissions.allow) {
+      if (acl.patternType === kafkaAclPatternTypes.literal && acl.resourceName === '*') {
+        hasWildcardAllow = true;
+      } else if (acl.patternType === kafkaAclPatternTypes.literal) {
+        allowedLiteralNames.add(acl.resourceName);
+      } else if (acl.patternType === kafkaAclPatternTypes.prefixed) {
+        allowedPrefixes.add(acl.resourceName);
+      }
+    }
+  }
+  return { deniedLiteralNames, deniedPrefixes, allowedLiteralNames, allowedPrefixes, hasWildcardAllow, hasWildcardDeny };
+}
+
+function matchesResourceTypeAcl(
+  acl: KafkaAclBinding,
+  principal: string,
+  normalizedHost: string,
+  resourceType: number,
+  operation: number,
+): boolean {
+  return acl.resourceType === resourceType && aclPrincipalMatches(acl.principal, principal) &&
+    hostPatternMatches(acl.host, normalizedHost) &&
+    (acl.operation === operation || acl.operation === kafkaAclOperations.all);
+}
+
+function hasResourceTypePermission(permissions: ResourceTypePermissions, defaultAllow: boolean): boolean {
+  if (permissions.hasWildcardDeny || permissions.deniedPrefixes.has('')) {
+    return false;
+  }
+  if (permissions.hasWildcardAllow || defaultAllow) {
+    return true;
+  }
+  for (const resourceName of permissions.allowedLiteralNames) {
+    if (!permissions.deniedLiteralNames.has(resourceName) &&
+      !hasDeniedPrefix(permissions.deniedPrefixes, resourceName)) {
+      return true;
+    }
+  }
+  for (const resourcePrefix of permissions.allowedPrefixes) {
+    if (!hasDeniedPrefix(permissions.deniedPrefixes, resourcePrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDeniedPrefix(deniedPrefixes: ReadonlySet<string>, resourceName: string): boolean {
+  for (let length = 1; length <= resourceName.length; length += 1) {
+    if (deniedPrefixes.has(resourceName.slice(0, length))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function aclPrincipalMatches(aclPrincipal: string, principal: string): boolean {
+  return aclPrincipal === principal || aclPrincipal === 'User:*';
 }
 
 function resourcePatternMatches(acl: KafkaAclBinding, resourceName: string): boolean {

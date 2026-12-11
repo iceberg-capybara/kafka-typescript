@@ -2,71 +2,125 @@
 import {
   coordinatorNotAvailable,
   fencedInstanceId,
-  fencedMemberEpoch,
   groupIdNotFound,
-  groupMaxSizeReached,
+  illegalGeneration,
   inconsistentGroupProtocol,
   invalidGroupId,
-  invalidRegularExpression,
   invalidRequest,
+  rebalanceInProgress,
   unknownMemberId,
-  unreleasedInstanceId,
-  unsupportedAssignor,
 } from '../protocol/error-codes.js';
-import { computeConsumerGroupTargetAssignments } from './consumer-group-assignor.js';
+import { compileConsumerGroupRegex, computeConsumerGroupTargetAssignments } from './consumer-group-assignor.js';
+import type { RE2JS } from 're2js';
 import {
-  cloneConsumerGroupMemberState,
   cloneConsumerGroupState,
-  consumerGroupCurrentAssignmentEqual,
-  consumerGroupMemberMetadataEqual,
   consumerGroupPartitionKey,
-  consumerGroupRecordTopicPartitionsEqual,
   consumerGroupTargetAssignmentWrites,
-  consumerGroupTargetAssignmentsEqual,
   consumerHeartbeatError,
   consumerHeartbeatSuccess,
-  emptyConsumerGroupCurrentAssignment,
   flattenConsumerGroupPartitions,
-  isConsumerGroupPartitionSubset,
-  newConsumerGroupMemberState,
-  preserveConsumerGroupAssignmentEpochs,
-  reconcileConsumerGroupMember,
   resetConsumerGroupAssignmentEpochsToZero,
   replaceConsumerGroupTargetAssignments,
-  sameStrings,
   selectConsumerGroupAssignor,
-  updateConsumerGroupMemberMetadata,
   validateConsumerGroupHeartbeatRequest,
-  validateConsumerGroupOwnedPartitions,
 } from './consumer-group-state.js';
-import type { ConsumerGroup } from './classic-group-coordinator.js';
+import type {
+  ConsumerGroup,
+  JoinGroupResponse,
+  SyncGroupResponse,
+} from './classic-group-coordinator.js';
+import type { ShareGroupState } from './share-group-state.js';
+import type { StreamsGroupState } from './streams-group-state.js';
 import type {
   KafkaConsumerGroupHeartbeatRequest,
   KafkaConsumerGroupHeartbeatResponse,
 } from '../protocol/consumer-group.js';
+import {
+  encodeConsumerAssignment,
+  decodeConsumerSubscriptionDetails,
+  type KafkaHeartbeatRequest,
+  type KafkaJoinGroupRequest,
+  type KafkaLeaveGroupMember,
+  type KafkaLeaveGroupResponse,
+  type KafkaTopicPartitions,
+  type KafkaSyncGroupRequest,
+} from '../protocol/consumer.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
+import {
+  decodeConsumerGroupClassicMemberMetadata,
+  type KafkaConsumerGroupClassicProtocol,
+} from '../protocol/consumer-group-record.js';
+import type { KafkaConsumerGroupMigrationPolicy } from './consumer-group-migration.js';
+import {
+  computeConsumerGroupMetadataHash,
+} from './group-metadata-hash.js';
+import {
+  convertConsumerGroupToClassicGroup,
+  isConsumerGroupDowngradeEnabled,
+} from './consumer-group-migration.js';
 import type {
   ConsumerGroupMemberState,
   ConsumerGroupRecordWrite,
   ConsumerGroupState,
 } from './consumer-group-state.js';
+import {
+  ConsumerGroupCoordinatorMutations,
+} from './consumer-group-coordinator-mutations.js';
+import type { ConsumerGroupMutationRuntime } from './consumer-group-coordinator-mutations.js';
+
+const consumerGroupAssignmentRetryBaseMs = 1_000;
+const consumerGroupAssignmentRetryMaxMs = 30_000;
+
+interface ConsumerGroupMetadataHashCacheEntry {
+  readonly groupEpoch: number;
+  readonly topicMetadataRevision: bigint;
+  readonly refreshedAtMs: number;
+}
+
+interface ClassicTimeout {
+  timer: ReturnType<typeof setTimeout> | undefined;
+  retryDelayMs: number;
+}
+
+interface PendingConsumerGroupAssignment {
+  timer: ReturnType<typeof setTimeout> | undefined;
+  retryDelayMs: number;
+  running: boolean;
+}
 
 export interface KafkaConsumerGroupCoordinatorContext {
   readonly brokerNodeId: number;
   readonly memberIdSequence: { value: number };
+  createClassicMemberId(): string;
+  reserveClassicMemberId(groupId: string, sessionTimeoutMs: number): string;
+  claimClassicMemberIdReservation(groupId: string, memberId: string): void;
   readonly groups: ReadonlyMap<string, ConsumerGroup>;
   readonly consumerGroups: Map<string, ConsumerGroupState>;
+  readonly consumerGroupMigrationPolicy: KafkaConsumerGroupMigrationPolicy;
+  readonly shareGroups: ReadonlyMap<string, ShareGroupState>;
+  readonly streamsGroups: ReadonlyMap<string, StreamsGroupState>;
   readonly logManager: KafkaLogManager;
   readonly consumerAssignors: readonly ('uniform' | 'range')[];
   readonly consumerHeartbeatIntervalMs: number;
   readonly consumerSessionTimeoutMs: number;
   readonly consumerMaxGroupSize: number;
+  readonly classicGroupMaxSize: number;
   isClosed(): boolean;
   isCoordinatorAvailable(groupId: string): boolean;
   partitionFor(groupId: string): number;
   withOffsetPartitionMutation<T>(partition: number, operation: () => Promise<T>): Promise<T>;
   refreshOffsetLogPartition(partition: number): Promise<void>;
-  appendConsumerGroupRecords(partition: number, writes: readonly ConsumerGroupRecordWrite[]): Promise<boolean>;
+  appendConsumerGroupRecords(
+    partition: number,
+    writes: readonly ConsumerGroupRecordWrite[],
+    classicGroupTombstoneGroupIds?: readonly string[],
+  ): Promise<boolean>;
+  completeConsumerGroupDowngrade(
+    partition: number,
+    previous: ConsumerGroupState,
+    classicGroup: ConsumerGroup,
+    rebalance?: boolean,
+  ): Promise<boolean>;
   runMemberExpiration(
     member: ConsumerGroupMemberState,
     heartbeatAt: number,
@@ -80,6 +134,7 @@ export interface KafkaConsumerGroupCoordinatorContext {
     clientId: string,
     clientHost: string,
     partition: number,
+    isTopicAuthorized?: (topicName: string) => boolean,
   ): Promise<KafkaConsumerGroupHeartbeatResponse>;
   updateConsumerGroupHeartbeat(
     apiVersion: number,
@@ -87,6 +142,7 @@ export interface KafkaConsumerGroupCoordinatorContext {
     clientId: string,
     clientHost: string,
     partition: number,
+    isTopicAuthorized?: (topicName: string) => boolean,
   ): Promise<KafkaConsumerGroupHeartbeatResponse>;
   leaveConsumerGroupHeartbeat(
     groupId: string,
@@ -104,7 +160,43 @@ export interface KafkaConsumerGroupCoordinatorContext {
 }
 
 export class KafkaConsumerGroupCoordinator {
-  constructor(private readonly context: KafkaConsumerGroupCoordinatorContext) {}
+  private readonly metadataHashCache = new WeakMap<ConsumerGroupState, ConsumerGroupMetadataHashCacheEntry>();
+  private readonly resolvedRegexTopicNames = new Map<string, ReadonlySet<string>>();
+  private readonly classicJoinTimeouts = new Map<string, Map<string, ClassicTimeout>>();
+  private readonly classicSyncTimeouts = new Map<string, Map<string, ClassicTimeout>>();
+  private readonly pendingAssignments = new Map<string, PendingConsumerGroupAssignment>();
+  private readonly mutations: ConsumerGroupCoordinatorMutations;
+
+  constructor(private readonly context: KafkaConsumerGroupCoordinatorContext) {
+    const mutationRuntime: ConsumerGroupMutationRuntime = {
+      context,
+      groups: context.groups,
+      consumerGroups: context.consumerGroups,
+      logManager: context.logManager,
+      consumerAssignors: context.consumerAssignors,
+      consumerHeartbeatIntervalMs: context.consumerHeartbeatIntervalMs,
+      consumerMaxGroupSize: context.consumerMaxGroupSize,
+      classicGroupMaxSize: context.classicGroupMaxSize,
+      metadataHashCache: this.metadataHashCache,
+      resolvedRegexTopicNames: this.resolvedRegexTopicNames,
+      classicJoinError: (errorCode, memberId) => this.classicJoinError(errorCode, memberId),
+      classicMemberProtocols: (member) => this.classicMemberProtocols(member),
+      resolveConsumerGroupRegexTopicNames: (group, isTopicAuthorized) =>
+        this.resolveConsumerGroupRegexTopicNames(group, isTopicAuthorized),
+      rememberResolvedRegexTopicNames: (groupId, topicNames) =>
+        this.rememberResolvedRegexTopicNames(groupId, topicNames),
+      appendConsumerGroupRecords: (partition, writes, tombstones) =>
+        this.appendConsumerGroupRecords(partition, writes, tombstones),
+      partitionFor: (groupId) => this.partitionFor(groupId),
+      schedulePendingConsumerGroupAssignment: (groupId) => this.schedulePendingConsumerGroupAssignment(groupId),
+      cancelClassicSyncTimeout: (groupId, memberId) => this.cancelClassicSyncTimeout(groupId, memberId),
+      cancelClassicJoinTimeout: (groupId, memberId) => this.cancelClassicJoinTimeout(groupId, memberId),
+      scheduleClassicSyncTimeout: (groupId, memberId, timeoutMs) =>
+        this.scheduleClassicSyncTimeout(groupId, memberId, timeoutMs),
+      hasInvalidConsumerGroupRegex: (group) => this.hasInvalidConsumerGroupRegex(group),
+    };
+    this.mutations = new ConsumerGroupCoordinatorMutations(mutationRuntime);
+  }
 
   private get broker(): { readonly nodeId: number } { return { nodeId: this.context.brokerNodeId }; }
   private get memberIdSequence(): { value: number } { return this.context.memberIdSequence; }
@@ -115,17 +207,81 @@ export class KafkaConsumerGroupCoordinator {
   private get consumerHeartbeatIntervalMs(): number { return this.context.consumerHeartbeatIntervalMs; }
   private get consumerSessionTimeoutMs(): number { return this.context.consumerSessionTimeoutMs; }
   private get consumerMaxGroupSize(): number { return this.context.consumerMaxGroupSize; }
+  private get classicGroupMaxSize(): number { return this.context.classicGroupMaxSize; }
   private get closed(): boolean { return this.context.isClosed(); }
   private isCoordinatorAvailable(groupId: string): boolean { return this.context.isCoordinatorAvailable(groupId); }
   private partitionFor(groupId: string): number { return this.context.partitionFor(groupId); }
+
+  private resolveConsumerGroupRegexTopicNames(
+    group: ConsumerGroupState,
+    isTopicAuthorized?: (topicName: string) => boolean,
+  ): ReadonlySet<string> | undefined {
+    const patterns = [...group.members.values()]
+      .map(({ metadata }) => metadata.subscribedTopicRegex)
+      .filter((regex): regex is string => regex !== null);
+    if (patterns.length === 0) {
+      return undefined;
+    }
+    const expressions = patterns
+      .map((regex) => compileConsumerGroupRegex(regex))
+      .filter((expression): expression is RE2JS => expression !== null);
+    if (expressions.length !== patterns.length) {
+      return new Set<string>();
+    }
+
+    const topicNames = new Set<string>();
+    for (const { name } of this.logManager.listTopics()) {
+      if (expressions.some((expression) => expression.matches(name)) &&
+        (!isTopicAuthorized || isTopicAuthorized(name))) {
+        topicNames.add(name);
+      }
+    }
+    return topicNames;
+  }
+
+  private regexTopicNamesForGroup(group: ConsumerGroupState): ReadonlySet<string> | undefined {
+    if (![...group.members.values()].some(({ metadata }) => metadata.subscribedTopicRegex !== null)) {
+      return undefined;
+    }
+    return this.resolvedRegexTopicNames.get(group.groupId) ?? new Set<string>();
+  }
+
+  private hasInvalidConsumerGroupRegex(group: ConsumerGroupState): boolean {
+    return [...group.members.values()].some(({ metadata }) =>
+      metadata.subscribedTopicRegex !== null && compileConsumerGroupRegex(metadata.subscribedTopicRegex) === null);
+  }
+
+  private rememberResolvedRegexTopicNames(groupId: string, topicNames: ReadonlySet<string> | undefined): void {
+    if (topicNames === undefined) {
+      this.resolvedRegexTopicNames.delete(groupId);
+    } else {
+      this.resolvedRegexTopicNames.set(groupId, topicNames);
+    }
+  }
   private withOffsetPartitionMutation<T>(partition: number, operation: () => Promise<T>): Promise<T> {
     return this.context.withOffsetPartitionMutation(partition, operation);
   }
   private refreshOffsetLogPartition(partition: number): Promise<void> {
     return this.context.refreshOffsetLogPartition(partition);
   }
-  private appendConsumerGroupRecords(partition: number, writes: readonly ConsumerGroupRecordWrite[]): Promise<boolean> {
-    return this.context.appendConsumerGroupRecords(partition, writes);
+  private appendConsumerGroupRecords(
+    partition: number,
+    writes: readonly ConsumerGroupRecordWrite[],
+    classicGroupTombstoneGroupIds?: readonly string[],
+  ): Promise<boolean> {
+    return this.context.appendConsumerGroupRecords(partition, writes, classicGroupTombstoneGroupIds).then((appended) => {
+      if (appended) {
+        for (const groupId of new Set(writes.map(({ key }) => key.groupId))) {
+          const group = this.consumerGroups.get(groupId);
+          if (!group || ![...group.members.values()].some(({ metadata }) =>
+            metadata.subscribedTopicRegex !== null)) {
+            this.resolvedRegexTopicNames.delete(groupId);
+          }
+          this.schedulePendingConsumerGroupAssignment(groupId);
+        }
+      }
+      return appended;
+    });
   }
   private runMemberExpiration(
     member: ConsumerGroupMemberState,
@@ -142,6 +298,7 @@ async consumerGroupHeartbeat(
     request: KafkaConsumerGroupHeartbeatRequest,
     clientId: string,
     clientHost: string,
+    isTopicAuthorized?: (topicName: string) => boolean,
   ): Promise<KafkaConsumerGroupHeartbeatResponse> {
     if (request.groupId.length === 0) {
       return consumerHeartbeatError(invalidGroupId);
@@ -172,7 +329,12 @@ async consumerGroupHeartbeat(
       }
       const classicGroup = this.groups.get(request.groupId);
       if (classicGroup && classicGroup.members.size > 0) {
-        return consumerHeartbeatError(inconsistentGroupProtocol);
+        if (request.memberEpoch !== 0) {
+          return consumerHeartbeatError(groupIdNotFound);
+        }
+      }
+      if (this.context.shareGroups.has(request.groupId) || this.context.streamsGroups.has(request.groupId)) {
+        return consumerHeartbeatError(groupIdNotFound);
       }
       if (request.memberEpoch === -2) {
         return this.context.leaveStaticConsumerGroupHeartbeat(
@@ -203,6 +365,7 @@ async consumerGroupHeartbeat(
           clientId,
           clientHost,
           partition,
+          isTopicAuthorized,
         );
       }
       return this.context.updateConsumerGroupHeartbeat(
@@ -211,9 +374,369 @@ async consumerGroupHeartbeat(
         clientId,
         clientHost,
         partition,
+        isTopicAuthorized,
       );
     });
   }
+
+async joinClassicGroup(
+  request: KafkaJoinGroupRequest & {
+    readonly apiVersion?: number;
+    readonly clientId?: string;
+    readonly clientHost?: string;
+  },
+  signal?: AbortSignal,
+  isTopicAuthorized?: (topicName: string) => boolean,
+): Promise<JoinGroupResponse> {
+  if (request.groupId.length === 0) {
+    return this.classicJoinError(invalidGroupId, request.memberId);
+  }
+  if (!this.isCoordinatorAvailable(request.groupId)) {
+    return this.classicJoinError(coordinatorNotAvailable, request.memberId);
+  }
+  const partition = this.partitionFor(request.groupId);
+  return this.withOffsetPartitionMutation(partition, async () => {
+    try {
+      await this.refreshOffsetLogPartition(partition);
+    } catch {
+      return this.classicJoinError(coordinatorNotAvailable, request.memberId);
+    }
+    if (this.closed || !this.isCoordinatorAvailable(request.groupId) || signal?.aborted) {
+      return this.classicJoinError(coordinatorNotAvailable, request.memberId);
+    }
+    return this.joinClassicGroupWithinPartitionMutation(request, signal, isTopicAuthorized);
+  });
+}
+
+async joinClassicGroupWithinPartitionMutation(
+    request: KafkaJoinGroupRequest & {
+      readonly apiVersion?: number;
+      readonly clientId?: string;
+      readonly clientHost?: string;
+    },
+    signal?: AbortSignal,
+    isTopicAuthorized?: (topicName: string) => boolean,
+  ): Promise<JoinGroupResponse> {
+    return this.mutations.joinClassicGroupWithinPartitionMutation(request, signal, isTopicAuthorized);
+  }
+
+private classicJoinError(errorCode: number, memberId: string): JoinGroupResponse {
+  return {
+    throttleTimeMs: 0,
+    errorCode,
+    generationId: -1,
+    protocolType: null,
+    protocolName: null,
+    leader: '',
+    skipAssignment: false,
+    memberId,
+    members: [],
+  };
+}
+
+heartbeatClassicGroup(request: KafkaHeartbeatRequest): number {
+  if (request.groupId.length === 0) {
+    return invalidGroupId;
+  }
+  if (!this.isCoordinatorAvailable(request.groupId)) {
+    return coordinatorNotAvailable;
+  }
+  const group = this.consumerGroups.get(request.groupId);
+  if (!group) {
+    return unknownMemberId;
+  }
+  const instanceId = request.groupInstanceId ?? null;
+  const member = instanceId === null
+    ? group.members.get(request.memberId)
+    : [...group.members.values()].find((candidate) => candidate.metadata.instanceId === instanceId);
+  if (!member || member.metadata.classicMemberMetadata === null) {
+    return unknownMemberId;
+  }
+  if (instanceId !== null && member.metadata.memberId !== request.memberId) {
+    return fencedInstanceId;
+  }
+  if (!this.classicMemberProtocols(member)) {
+    return unknownMemberId;
+  }
+  if (member.currentAssignment.memberEpoch !== request.generationId) {
+    return illegalGeneration;
+  }
+  this.context.touchConsumerGroupMember(request.groupId, member.metadata.memberId, member);
+  const needsRejoin = member.currentAssignment.memberEpoch < group.assignmentEpoch ||
+    member.currentAssignment.state === 1 ||
+    (member.currentAssignment.state === 2 && !this.waitingOnUnreleasedPartition(group, member));
+  if (needsRejoin) {
+    this.scheduleClassicJoinTimeoutIfAbsent(
+      request.groupId,
+      member.metadata.memberId,
+      this.memberRebalanceTimeoutMs(member),
+    );
+  }
+  return needsRejoin ? rebalanceInProgress : 0;
+}
+
+async syncClassicGroup(request: KafkaSyncGroupRequest, signal?: AbortSignal): Promise<SyncGroupResponse> {
+  if (request.groupId.length === 0) {
+    return this.classicSyncError(invalidGroupId);
+  }
+  if (!this.isCoordinatorAvailable(request.groupId)) {
+    return this.classicSyncError(coordinatorNotAvailable);
+  }
+  if (signal?.aborted) {
+    return this.classicSyncError(coordinatorNotAvailable);
+  }
+  const partition = this.partitionFor(request.groupId);
+  return this.withOffsetPartitionMutation(partition, async () => {
+    try {
+      await this.refreshOffsetLogPartition(partition);
+    } catch {
+      return this.classicSyncError(coordinatorNotAvailable);
+    }
+    if (!this.isCoordinatorAvailable(request.groupId)) {
+      return this.classicSyncError(coordinatorNotAvailable);
+    }
+    if (signal?.aborted) {
+      return this.classicSyncError(coordinatorNotAvailable);
+    }
+    const group = this.consumerGroups.get(request.groupId);
+    const member = group?.members.get(request.memberId);
+    if (!group || !member) {
+      return this.classicSyncError(unknownMemberId);
+    }
+    const instanceId = request.groupInstanceId ?? null;
+    if (instanceId !== null && member.metadata.instanceId !== instanceId) {
+      return this.classicSyncError(fencedInstanceId);
+    }
+    const memberProtocols = this.classicMemberProtocols(member);
+    if (!memberProtocols) {
+      return this.classicSyncError(unknownMemberId);
+    }
+    if (member.currentAssignment.memberEpoch !== request.generationId) {
+      return this.classicSyncError(illegalGeneration);
+    }
+    const selectedProtocol = memberProtocols[0];
+    if ((request.protocolType !== undefined && request.protocolType !== null && request.protocolType !== 'consumer') ||
+      !selectedProtocol ||
+      (request.protocolName !== undefined && request.protocolName !== null &&
+        request.protocolName !== selectedProtocol.name)) {
+      return this.classicSyncError(inconsistentGroupProtocol);
+    }
+    if (group.assignmentEpoch > member.currentAssignment.memberEpoch && member.currentAssignment.state !== 1) {
+      this.scheduleClassicJoinTimeoutIfAbsent(
+        request.groupId,
+        member.metadata.memberId,
+        this.memberRebalanceTimeoutMs(member),
+      );
+      return this.classicSyncError(rebalanceInProgress);
+    }
+    let assignmentVersion: number;
+    try {
+      assignmentVersion = decodeConsumerSubscriptionDetails(selectedProtocol.metadata).version;
+    } catch {
+      return this.classicSyncError(inconsistentGroupProtocol);
+    }
+    const topics: KafkaTopicPartitions[] = member.currentAssignment.assignedPartitions.flatMap((topic) => {
+      const name = this.logManager.getTopicName(topic.topicId);
+      return name === undefined ? [] : [{ topic: name, partitions: [...topic.partitions] }];
+    });
+    const assignment = encodeConsumerAssignment(assignmentVersion, topics);
+    this.cancelClassicSyncTimeout(request.groupId, member.metadata.memberId);
+    this.context.touchConsumerGroupMember(request.groupId, member.metadata.memberId, member);
+    return {
+      throttleTimeMs: 0,
+      errorCode: 0,
+      protocolType: 'consumer',
+      protocolName: selectedProtocol.name,
+      assignment,
+    };
+  });
+}
+
+async leaveClassicGroup(request: {
+  readonly groupId: string;
+  readonly members: readonly KafkaLeaveGroupMember[];
+}): Promise<KafkaLeaveGroupResponse> {
+  if (request.groupId.length === 0) {
+    return { errorCode: invalidGroupId, throttleTimeMs: 0, members: [] };
+  }
+  if (!this.isCoordinatorAvailable(request.groupId)) {
+    return { errorCode: coordinatorNotAvailable, throttleTimeMs: 0, members: [] };
+  }
+  const partition = this.partitionFor(request.groupId);
+  return this.withOffsetPartitionMutation(partition, async () => {
+    try {
+      await this.refreshOffsetLogPartition(partition);
+    } catch {
+      return { errorCode: coordinatorNotAvailable, throttleTimeMs: 0, members: [] };
+    }
+    if (!this.isCoordinatorAvailable(request.groupId)) {
+      return { errorCode: coordinatorNotAvailable, throttleTimeMs: 0, members: [] };
+    }
+    const previous = this.consumerGroups.get(request.groupId);
+    if (!previous) {
+      return {
+        errorCode: 0,
+        throttleTimeMs: 0,
+        members: request.members.map((identity) => ({
+          memberId: identity.memberId,
+          groupInstanceId: identity.groupInstanceId ?? null,
+          errorCode: unknownMemberId,
+        })),
+      };
+    }
+    const memberResponses: KafkaLeaveGroupResponse['members'][number][] = [];
+    const leavingMemberIds = new Set<string>();
+    for (const identity of request.members) {
+      const instanceId = identity.groupInstanceId ?? null;
+      const member = instanceId === null
+        ? previous.members.get(identity.memberId)
+        : [...previous.members.values()].find((candidate) => candidate.metadata.instanceId === instanceId);
+      let errorCode = 0;
+      if (!member) {
+        errorCode = unknownMemberId;
+      } else if (instanceId !== null && identity.memberId.length > 0 && member.metadata.memberId !== identity.memberId) {
+        errorCode = fencedInstanceId;
+      } else {
+        leavingMemberIds.add(member.metadata.memberId);
+      }
+      memberResponses.push({
+        memberId: identity.memberId,
+        groupInstanceId: instanceId,
+        errorCode,
+      });
+    }
+    if (leavingMemberIds.size === 0) {
+      return { errorCode: 0, throttleTimeMs: 0, members: memberResponses };
+    }
+
+    if (isConsumerGroupDowngradeEnabled(this.context.consumerGroupMigrationPolicy)) {
+      const downgrade = convertConsumerGroupToClassicGroup(
+        previous,
+        [...leavingMemberIds],
+        this.logManager,
+        this.classicGroupMaxSize,
+      );
+      if (downgrade) {
+        if (!await this.context.completeConsumerGroupDowngrade(partition, previous, downgrade.group)) {
+          return { errorCode: coordinatorNotAvailable, throttleTimeMs: 0, members: memberResponses };
+        }
+        this.resolvedRegexTopicNames.delete(request.groupId);
+        return { errorCode: 0, throttleTimeMs: 0, members: memberResponses };
+      }
+    }
+
+    const writes = this.consumerGroupMemberRemovalWrites(previous, [...leavingMemberIds]);
+    if (!await this.appendConsumerGroupRecords(partition, writes)) {
+      return { errorCode: coordinatorNotAvailable, throttleTimeMs: 0, members: memberResponses };
+    }
+    this.schedulePendingConsumerGroupAssignment(request.groupId);
+    for (const memberId of leavingMemberIds) {
+      this.cancelClassicSyncTimeout(request.groupId, memberId);
+      this.cancelClassicJoinTimeout(request.groupId, memberId);
+    }
+    return { errorCode: 0, throttleTimeMs: 0, members: memberResponses };
+  });
+}
+
+private consumerGroupMemberRemovalWrites(
+  previous: ConsumerGroupState,
+  memberIds: readonly string[],
+): ConsumerGroupRecordWrite[] {
+  const next: ConsumerGroupState = {
+    ...previous,
+    members: new Map(previous.members),
+    targetAssignments: new Map(previous.targetAssignments),
+  };
+  const writes: ConsumerGroupRecordWrite[] = [];
+  for (const memberId of memberIds) {
+    next.members.delete(memberId);
+    next.targetAssignments.delete(memberId);
+    writes.push(
+      { key: { type: 'current-assignment', groupId: previous.groupId, memberId }, value: null },
+      { key: { type: 'target-assignment', groupId: previous.groupId, memberId }, value: null },
+      { key: { type: 'member-metadata', groupId: previous.groupId, memberId }, value: null },
+    );
+  }
+  next.metadataHash = computeConsumerGroupMetadataHash(
+    next,
+    this.logManager,
+    this.regexTopicNamesForGroup(next),
+  );
+  next.groupEpoch = Math.max(0, next.groupEpoch) + 1;
+  const assignor = selectConsumerGroupAssignor(next, null, this.consumerAssignors);
+  const assignments = assignor === null
+    ? null
+    : computeConsumerGroupTargetAssignments(next, this.logManager, assignor, this.regexTopicNamesForGroup(next));
+  if (assignments) {
+    replaceConsumerGroupTargetAssignments(next, assignments);
+    next.assignmentEpoch = next.groupEpoch;
+    next.assignmentTimestamp = BigInt(Date.now());
+  } else if (next.members.size === 0) {
+    next.assignmentEpoch = next.groupEpoch;
+    next.assignmentTimestamp = 0n;
+  }
+  writes.push({
+    key: { type: 'group-metadata', groupId: previous.groupId },
+    value: { type: 'group-metadata', groupEpoch: next.groupEpoch, metadataHash: next.metadataHash },
+  });
+  if (assignments) {
+    writes.push(...consumerGroupTargetAssignmentWrites(previous, next));
+  }
+  if (next.assignmentEpoch === next.groupEpoch) {
+    writes.push({
+      key: { type: 'target-assignment-metadata', groupId: previous.groupId },
+      value: {
+        type: 'target-assignment-metadata',
+        assignmentEpoch: next.assignmentEpoch,
+        assignmentTimestamp: next.assignmentTimestamp,
+      },
+    });
+  }
+  return writes;
+}
+
+private classicMemberProtocols(member: ConsumerGroupMemberState): readonly KafkaConsumerGroupClassicProtocol[] | null {
+  if (member.metadata.classicMemberMetadata === null) {
+    return null;
+  }
+  try {
+    return decodeConsumerGroupClassicMemberMetadata(member.metadata.classicMemberMetadata).supportedProtocols;
+  } catch {
+    return null;
+  }
+}
+
+private waitingOnUnreleasedPartition(group: ConsumerGroupState, member: ConsumerGroupMemberState): boolean {
+  const targetKeys = new Set(flattenConsumerGroupPartitions(group.targetAssignments.get(member.metadata.memberId) ?? [])
+    .map(({ topicId, partition }) => consumerGroupPartitionKey(topicId, partition)));
+  const assignedKeys = new Set(flattenConsumerGroupPartitions(member.currentAssignment.assignedPartitions)
+    .map(({ topicId, partition }) => consumerGroupPartitionKey(topicId, partition)));
+  for (const [memberId, otherMember] of group.members) {
+    if (memberId === member.metadata.memberId) {
+      continue;
+    }
+    for (const partition of flattenConsumerGroupPartitions([
+      ...otherMember.currentAssignment.assignedPartitions,
+      ...otherMember.currentAssignment.partitionsPendingRevocation,
+    ])) {
+      const key = consumerGroupPartitionKey(partition.topicId, partition.partition);
+      if (targetKeys.has(key) && !assignedKeys.has(key)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+private classicSyncError(errorCode: number): SyncGroupResponse {
+  return {
+    throttleTimeMs: 0,
+    errorCode,
+    protocolType: null,
+    protocolName: null,
+    assignment: new Uint8Array(),
+  };
+}
 
 async joinConsumerGroupHeartbeat(
     apiVersion: number,
@@ -221,141 +744,16 @@ async joinConsumerGroupHeartbeat(
     clientId: string,
     clientHost: string,
     partition: number,
+    isTopicAuthorized?: (topicName: string) => boolean,
   ): Promise<KafkaConsumerGroupHeartbeatResponse> {
-    const previous = this.consumerGroups.get(request.groupId);
-    const next = cloneConsumerGroupState(previous, request.groupId);
-    const instanceId = request.instanceId;
-    const previousStaticMember = instanceId === null
-      ? undefined
-      : [...next.members.values()].find((member) => member.metadata.instanceId === instanceId);
-    const previousStaticTarget = previousStaticMember
-      ? next.targetAssignments.get(previousStaticMember.metadata.memberId)
-      : undefined;
-    if (previousStaticMember && previousStaticMember.currentAssignment.memberEpoch !== -2) {
-      return consumerHeartbeatError(unreleasedInstanceId);
-    }
-    if (previousStaticMember && previousStaticMember.metadata.memberId !== request.memberId &&
-      next.members.has(request.memberId)) {
-      return consumerHeartbeatError(fencedInstanceId);
-    }
-    const previousMember = next.members.get(request.memberId);
-    if (!previousMember && !previousStaticMember && next.members.size >= this.consumerMaxGroupSize) {
-      return consumerHeartbeatError(groupMaxSizeReached);
-    }
-    if (previousStaticMember) {
-      next.members.delete(previousStaticMember.metadata.memberId);
-      next.targetAssignments.delete(previousStaticMember.metadata.memberId);
-      if (previousStaticTarget) {
-        next.targetAssignments.set(request.memberId, previousStaticTarget.map((topic) => ({
-          topicId: topic.topicId,
-          partitions: [...topic.partitions],
-        })));
-      }
-    }
-    const assignor = selectConsumerGroupAssignor(
-      next,
-      request.serverAssignor ?? previousStaticMember?.metadata.serverAssignor ?? previousMember?.metadata.serverAssignor ?? null,
-      this.consumerAssignors,
+    return this.mutations.joinConsumerGroupHeartbeat(
+      apiVersion,
+      request,
+      clientId,
+      clientHost,
+      partition,
+      isTopicAuthorized,
     );
-    if (assignor === null) {
-      return consumerHeartbeatError(unsupportedAssignor);
-    }
-    const member = previousStaticMember
-      ? cloneConsumerGroupMemberState(previousStaticMember, request.groupId, request.memberId)
-      : previousMember ?? newConsumerGroupMemberState(request.groupId, request.memberId);
-    const previousMetadata = previousStaticMember?.metadata ?? previousMember?.metadata;
-    const previousCurrentAssignment = previousStaticMember?.currentAssignment ?? previousMember?.currentAssignment;
-    member.metadata = {
-      ...updateConsumerGroupMemberMetadata(previousMetadata ?? member.metadata, request, apiVersion, clientId, clientHost),
-      groupId: request.groupId,
-      memberId: request.memberId,
-      classicMemberMetadata: null,
-    };
-    if (previousStaticMember) {
-      member.currentAssignment = {
-        ...previousStaticMember.currentAssignment,
-        memberEpoch: 0,
-        previousMemberEpoch: 0,
-        assignedPartitions: resetConsumerGroupAssignmentEpochsToZero(
-          previousStaticMember.currentAssignment.assignedPartitions,
-        ),
-        partitionsPendingRevocation: [],
-      };
-    } else if (!previousMember) {
-      member.currentAssignment = {
-        ...emptyConsumerGroupCurrentAssignment(),
-        previousMemberEpoch: -1,
-      };
-    }
-    member.lastHeartbeatAt = Date.now();
-    next.members.set(request.memberId, member);
-    const memberSubscriptionChanged = previousMetadata !== undefined && (
-      !sameStrings(previousMetadata.subscribedTopicNames, member.metadata.subscribedTopicNames) ||
-      previousMetadata.subscribedTopicRegex !== member.metadata.subscribedTopicRegex ||
-      previousMetadata.serverAssignor !== member.metadata.serverAssignor ||
-      previousMetadata.rackId !== member.metadata.rackId
-    );
-    const preserveStaticTarget = previousStaticMember !== undefined && previousStaticTarget !== undefined &&
-      !memberSubscriptionChanged;
-    const computedAssignments = preserveStaticTarget
-      ? new Map(next.targetAssignments)
-      : computeConsumerGroupTargetAssignments(next, this.logManager, assignor);
-    if (!computedAssignments) {
-      return consumerHeartbeatError(invalidRegularExpression);
-    }
-    const groupChanged = memberSubscriptionChanged ||
-      !consumerGroupTargetAssignmentsEqual(next.targetAssignments, computedAssignments);
-    const memberMetadataChanged = previousMetadata === undefined ||
-      !consumerGroupMemberMetadataEqual(previousMetadata, member.metadata);
-    if (groupChanged) {
-      next.groupEpoch = Math.max(0, next.groupEpoch) + 1;
-      next.assignmentEpoch = next.groupEpoch;
-      next.assignmentTimestamp = BigInt(Date.now());
-    }
-    const assigned = computedAssignments;
-    replaceConsumerGroupTargetAssignments(next, assigned);
-    const responseAssignment = reconcileConsumerGroupMember(next, request.memberId, true);
-    const writes: ConsumerGroupRecordWrite[] = [
-      ...(groupChanged ? [{
-        key: { type: 'group-metadata' as const, groupId: request.groupId },
-        value: { type: 'group-metadata' as const, groupEpoch: next.groupEpoch, metadataHash: next.metadataHash },
-      }] : []),
-      ...(memberMetadataChanged ? [{
-        key: { type: 'member-metadata' as const, groupId: request.groupId, memberId: request.memberId },
-        value: member.metadata,
-      }] : []),
-      ...consumerGroupTargetAssignmentWrites(previous, next),
-      ...(groupChanged ? [{
-        key: { type: 'target-assignment-metadata' as const, groupId: request.groupId },
-        value: {
-          type: 'target-assignment-metadata' as const,
-          assignmentEpoch: next.assignmentEpoch,
-          assignmentTimestamp: next.assignmentTimestamp,
-        },
-      }] : []),
-      ...(!previousCurrentAssignment || !consumerGroupCurrentAssignmentEqual(
-        previousCurrentAssignment,
-        member.currentAssignment,
-      ) ? [{
-        key: { type: 'current-assignment' as const, groupId: request.groupId, memberId: request.memberId },
-        value: member.currentAssignment,
-      }] : []),
-    ];
-    if (previousStaticMember && previousStaticMember.metadata.memberId !== request.memberId) {
-      writes.push(
-        { key: { type: 'member-metadata', groupId: request.groupId, memberId: previousStaticMember.metadata.memberId }, value: null },
-        { key: { type: 'current-assignment', groupId: request.groupId, memberId: previousStaticMember.metadata.memberId }, value: null },
-      );
-    }
-    if (!await this.appendConsumerGroupRecords(partition, writes)) {
-      return consumerHeartbeatError(coordinatorNotAvailable);
-    }
-    const committed = this.consumerGroups.get(request.groupId)?.members.get(request.memberId);
-    if (!committed) {
-      return consumerHeartbeatError(coordinatorNotAvailable);
-    }
-    this.context.touchConsumerGroupMember(request.groupId, request.memberId, committed);
-    return consumerHeartbeatSuccess(committed, responseAssignment, this.consumerHeartbeatIntervalMs);
   }
 
 async updateConsumerGroupHeartbeat(
@@ -364,145 +762,16 @@ async updateConsumerGroupHeartbeat(
     clientId: string,
     clientHost: string,
     partition: number,
+    isTopicAuthorized?: (topicName: string) => boolean,
   ): Promise<KafkaConsumerGroupHeartbeatResponse> {
-    const previous = this.consumerGroups.get(request.groupId);
-    if (!previous) {
-      return consumerHeartbeatError(groupIdNotFound);
-    }
-    const previousMember = previous.members.get(request.memberId);
-    if (!previousMember) {
-      return consumerHeartbeatError(unknownMemberId);
-    }
-    const currentEpoch = previousMember.currentAssignment.memberEpoch;
-    if (request.memberEpoch > currentEpoch) {
-      return consumerHeartbeatError(fencedMemberEpoch);
-    }
-    const reportedPartitions = request.topicPartitions === null
-      ? null
-      : validateConsumerGroupOwnedPartitions(request.topicPartitions, previousMember, previous, this.logManager);
-    if (typeof reportedPartitions === 'number') {
-      return consumerHeartbeatError(reportedPartitions);
-    }
-    const retryingPreviousEpoch = request.memberEpoch < currentEpoch;
-    if (retryingPreviousEpoch && (request.memberEpoch !== previousMember.currentAssignment.previousMemberEpoch ||
-      reportedPartitions === null || !isConsumerGroupPartitionSubset(
-        reportedPartitions,
-        previousMember.currentAssignment.assignedPartitions,
-      ))) {
-      return consumerHeartbeatError(fencedMemberEpoch);
-    }
-    const next = cloneConsumerGroupState(previous, request.groupId);
-    const member = next.members.get(request.memberId);
-    if (!member) {
-      return consumerHeartbeatError(unknownMemberId);
-    }
-    const assignor = selectConsumerGroupAssignor(next, request.serverAssignor, this.consumerAssignors);
-    if (assignor === null) {
-      return consumerHeartbeatError(unsupportedAssignor);
-    }
-    const updatedMetadata = updateConsumerGroupMemberMetadata(
-      member.metadata,
-      request,
+    return this.mutations.updateConsumerGroupHeartbeat(
       apiVersion,
+      request,
       clientId,
       clientHost,
+      partition,
+      isTopicAuthorized,
     );
-    const metadataChanged = !consumerGroupMemberMetadataEqual(member.metadata, updatedMetadata);
-    member.metadata = updatedMetadata;
-    let currentAssignmentChanged = false;
-    if (reportedPartitions !== null) {
-      const pendingKeys = new Set(flattenConsumerGroupPartitions(member.currentAssignment.partitionsPendingRevocation)
-        .map((partition) => consumerGroupPartitionKey(partition.topicId, partition.partition)));
-      const reportedKeys = new Set(flattenConsumerGroupPartitions(reportedPartitions)
-        .map((partition) => consumerGroupPartitionKey(partition.topicId, partition.partition)));
-      const retainedPending = member.currentAssignment.partitionsPendingRevocation
-        .map((topic) => ({
-          ...topic,
-          partitions: topic.partitions.filter((partition, index) => {
-            const key = consumerGroupPartitionKey(topic.topicId, partition);
-            return pendingKeys.has(key) && reportedKeys.has(key) &&
-              (topic.assignmentEpochs === undefined || topic.assignmentEpochs === null ||
-                topic.assignmentEpochs[index] !== undefined);
-          }),
-          ...(topic.assignmentEpochs === undefined || topic.assignmentEpochs === null ? {} : {
-            assignmentEpochs: topic.assignmentEpochs.filter((_, index) => {
-              const partition = topic.partitions[index];
-              return partition !== undefined && reportedKeys.has(consumerGroupPartitionKey(topic.topicId, partition));
-            }),
-          }),
-        }))
-        .filter((topic) => topic.partitions.length > 0);
-      const reportedAssignment = preserveConsumerGroupAssignmentEpochs(
-        reportedPartitions,
-        member.currentAssignment.assignedPartitions,
-        currentEpoch,
-      );
-      if (!consumerGroupRecordTopicPartitionsEqual(member.currentAssignment.assignedPartitions, reportedAssignment) ||
-        !consumerGroupRecordTopicPartitionsEqual(member.currentAssignment.partitionsPendingRevocation, retainedPending)) {
-        member.currentAssignment = {
-          ...member.currentAssignment,
-          assignedPartitions: reportedAssignment,
-          partitionsPendingRevocation: retainedPending,
-        };
-        currentAssignmentChanged = true;
-      }
-    }
-
-    const candidateAssignments = computeConsumerGroupTargetAssignments(next, this.logManager, assignor);
-    if (!candidateAssignments) {
-      return consumerHeartbeatError(invalidRegularExpression);
-    }
-    const targetChanged = !consumerGroupTargetAssignmentsEqual(next.targetAssignments, candidateAssignments);
-    const groupChanged = metadataChanged || targetChanged;
-    if (groupChanged) {
-      next.groupEpoch += 1;
-      next.assignmentEpoch = next.groupEpoch;
-      next.assignmentTimestamp = BigInt(Date.now());
-      replaceConsumerGroupTargetAssignments(next, candidateAssignments);
-    }
-    const responseAssignment = reconcileConsumerGroupMember(next, request.memberId, false, retryingPreviousEpoch);
-    const writes: ConsumerGroupRecordWrite[] = [];
-    if (metadataChanged) {
-      writes.push({
-        key: { type: 'member-metadata', groupId: request.groupId, memberId: request.memberId },
-        value: member.metadata,
-      });
-    }
-    if (groupChanged) {
-      writes.push({
-        key: { type: 'group-metadata', groupId: request.groupId },
-        value: { type: 'group-metadata', groupEpoch: next.groupEpoch, metadataHash: next.metadataHash },
-      });
-      for (const write of consumerGroupTargetAssignmentWrites(previous, next)) {
-        writes.push(write);
-      }
-      writes.push({
-        key: { type: 'target-assignment-metadata', groupId: request.groupId },
-        value: {
-          type: 'target-assignment-metadata',
-          assignmentEpoch: next.assignmentEpoch,
-          assignmentTimestamp: next.assignmentTimestamp,
-        },
-      });
-    }
-    if (currentAssignmentChanged || !consumerGroupCurrentAssignmentEqual(
-      previousMember.currentAssignment,
-      member.currentAssignment,
-    )) {
-      writes.push({
-        key: { type: 'current-assignment', groupId: request.groupId, memberId: request.memberId },
-        value: member.currentAssignment,
-      });
-    }
-    if (!await this.appendConsumerGroupRecords(partition, writes)) {
-      return consumerHeartbeatError(coordinatorNotAvailable);
-    }
-    const committed = this.consumerGroups.get(request.groupId)?.members.get(request.memberId);
-    if (!committed) {
-      return consumerHeartbeatError(coordinatorNotAvailable);
-    }
-    this.context.touchConsumerGroupMember(request.groupId, request.memberId, committed);
-    return consumerHeartbeatSuccess(committed, responseAssignment, this.consumerHeartbeatIntervalMs);
   }
 
 async leaveConsumerGroupHeartbeat(
@@ -518,53 +787,30 @@ async leaveConsumerGroupHeartbeat(
     if (!member) {
       return consumerHeartbeatError(unknownMemberId);
     }
-    const next = cloneConsumerGroupState(previous, groupId);
-    next.members.delete(memberId);
-    next.targetAssignments.delete(memberId);
-    const writes: ConsumerGroupRecordWrite[] = [
-      { key: { type: 'member-metadata', groupId, memberId }, value: null },
-      { key: { type: 'current-assignment', groupId, memberId }, value: null },
-      { key: { type: 'target-assignment', groupId, memberId }, value: null },
-    ];
-    if (next.members.size === 0) {
-      next.groupEpoch += 1;
-      next.assignmentEpoch = next.groupEpoch;
-      next.assignmentTimestamp = BigInt(Date.now());
-      writes.push(
-        { key: { type: 'group-metadata', groupId }, value: {
-          type: 'group-metadata', groupEpoch: next.groupEpoch, metadataHash: next.metadataHash,
-        } },
-        { key: { type: 'target-assignment-metadata', groupId }, value: {
-          type: 'target-assignment-metadata',
-          assignmentEpoch: next.assignmentEpoch,
-          assignmentTimestamp: next.assignmentTimestamp,
-        } },
+    if (isConsumerGroupDowngradeEnabled(this.context.consumerGroupMigrationPolicy)) {
+      const downgrade = convertConsumerGroupToClassicGroup(
+        previous,
+        [memberId],
+        this.logManager,
+        this.classicGroupMaxSize,
       );
-    } else {
-      next.groupEpoch += 1;
-      next.assignmentEpoch = next.groupEpoch;
-      next.assignmentTimestamp = BigInt(Date.now());
-      const assignor = selectConsumerGroupAssignor(next, null, this.consumerAssignors);
-      const assignments = assignor === null ? null : computeConsumerGroupTargetAssignments(next, this.logManager, assignor);
-      if (!assignments) {
-        return consumerHeartbeatError(unsupportedAssignor);
+      if (downgrade) {
+        if (!await this.context.completeConsumerGroupDowngrade(partition, previous, downgrade.group)) {
+          return consumerHeartbeatError(coordinatorNotAvailable);
+        }
+        this.resolvedRegexTopicNames.delete(groupId);
+        this.cancelClassicSyncTimeout(groupId, memberId);
+        this.cancelClassicJoinTimeout(groupId, memberId);
+        return consumerHeartbeatSuccess(member, null, 0, -1);
       }
-      replaceConsumerGroupTargetAssignments(next, assignments);
-      writes.push(
-        { key: { type: 'group-metadata', groupId }, value: {
-          type: 'group-metadata', groupEpoch: next.groupEpoch, metadataHash: next.metadataHash,
-        } },
-        ...consumerGroupTargetAssignmentWrites(previous, next),
-        { key: { type: 'target-assignment-metadata', groupId }, value: {
-          type: 'target-assignment-metadata',
-          assignmentEpoch: next.assignmentEpoch,
-          assignmentTimestamp: next.assignmentTimestamp,
-        } },
-      );
     }
+    const writes = this.consumerGroupMemberRemovalWrites(previous, [memberId]);
     if (!await this.appendConsumerGroupRecords(partition, writes)) {
       return consumerHeartbeatError(coordinatorNotAvailable);
     }
+    this.schedulePendingConsumerGroupAssignment(groupId);
+    this.cancelClassicSyncTimeout(groupId, memberId);
+    this.cancelClassicJoinTimeout(groupId, memberId);
     return consumerHeartbeatSuccess(member, null, 0, -1);
   }
 
@@ -608,6 +854,8 @@ async leaveStaticConsumerGroupHeartbeat(
     }])) {
       return consumerHeartbeatError(coordinatorNotAvailable);
     }
+    this.cancelClassicSyncTimeout(groupId, memberId);
+    this.cancelClassicJoinTimeout(groupId, memberId);
     const committed = this.consumerGroups.get(groupId)?.members.get(memberId);
     if (!committed) {
       return consumerHeartbeatError(coordinatorNotAvailable);
@@ -633,16 +881,345 @@ touchConsumerGroupMember(
         () => this.consumerGroups.get(groupId)?.members.get(memberId) === member,
         () => this.context.expireConsumerGroupMember(groupId, memberId, heartbeatAt),
       );
-    }, this.consumerSessionTimeoutMs);
+    }, this.memberSessionTimeoutMs(member));
     member.heartbeatTimer.unref?.();
+  }
+
+private scheduleClassicSyncTimeout(groupId: string, memberId: string, timeoutMs: number): void {
+    this.cancelClassicSyncTimeout(groupId, memberId);
+    let groupTimeouts = this.classicSyncTimeouts.get(groupId);
+    if (!groupTimeouts) {
+      groupTimeouts = new Map();
+      this.classicSyncTimeouts.set(groupId, groupTimeouts);
+    }
+    const timeout: ClassicTimeout = {
+      timer: undefined,
+      retryDelayMs: 1_000,
+    };
+    groupTimeouts.set(memberId, timeout);
+    this.armClassicSyncTimeout(groupId, memberId, timeout, timeoutMs);
+}
+
+private armClassicSyncTimeout(
+  groupId: string,
+  memberId: string,
+  timeout: ClassicTimeout,
+  delayMs: number,
+): void {
+    timeout.timer = setTimeout(() => {
+      timeout.timer = undefined;
+      void this.expireClassicSyncTimeout(groupId, memberId, timeout);
+    }, delayMs);
+    timeout.timer.unref?.();
+}
+
+private async expireClassicSyncTimeout(
+  groupId: string,
+  memberId: string,
+  timeout: ClassicTimeout,
+): Promise<void> {
+    if (this.classicSyncTimeouts.get(groupId)?.get(memberId) !== timeout || this.closed) {
+      return;
+    }
+    try {
+      const partition = this.partitionFor(groupId);
+      await this.withOffsetPartitionMutation(partition, async () => {
+        if (this.classicSyncTimeouts.get(groupId)?.get(memberId) !== timeout || this.closed) {
+          return;
+        }
+        await this.refreshOffsetLogPartition(partition);
+        if (this.classicSyncTimeouts.get(groupId)?.get(memberId) !== timeout || this.closed) {
+          return;
+        }
+        const member = this.consumerGroups.get(groupId)?.members.get(memberId);
+        if (!member || member.metadata.classicMemberMetadata === null) {
+          this.cancelClassicSyncTimeout(groupId, memberId);
+          return;
+        }
+        if (!this.isCoordinatorAvailable(groupId)) {
+          throw new Error('Consumer group coordinator is not available');
+        }
+        const response = await this.leaveConsumerGroupHeartbeat(groupId, memberId, partition);
+        if (response.errorCode === coordinatorNotAvailable) {
+          throw new Error('Consumer group coordinator is not available');
+        }
+        if (response.errorCode !== 0) {
+          this.cancelClassicSyncTimeout(groupId, memberId);
+        }
+      });
+    } catch {
+      if (this.classicSyncTimeouts.get(groupId)?.get(memberId) === timeout && !this.closed) {
+        const retryDelayMs = timeout.retryDelayMs;
+        timeout.retryDelayMs = Math.min(retryDelayMs * 2, 30_000);
+        this.armClassicSyncTimeout(groupId, memberId, timeout, retryDelayMs);
+      }
+    }
+}
+
+private scheduleClassicJoinTimeoutIfAbsent(groupId: string, memberId: string, timeoutMs: number): void {
+    let groupTimeouts = this.classicJoinTimeouts.get(groupId);
+    if (!groupTimeouts) {
+      groupTimeouts = new Map();
+      this.classicJoinTimeouts.set(groupId, groupTimeouts);
+    }
+    if (groupTimeouts.has(memberId)) {
+      return;
+    }
+    const timeout: ClassicTimeout = {
+      timer: undefined,
+      retryDelayMs: 1_000,
+    };
+    groupTimeouts.set(memberId, timeout);
+    this.armClassicJoinTimeout(groupId, memberId, timeout, timeoutMs);
+}
+
+private armClassicJoinTimeout(
+  groupId: string,
+  memberId: string,
+  timeout: ClassicTimeout,
+  delayMs: number,
+): void {
+    timeout.timer = setTimeout(() => {
+      timeout.timer = undefined;
+      void this.expireClassicJoinTimeout(groupId, memberId, timeout);
+    }, delayMs);
+    timeout.timer.unref?.();
+}
+
+private async expireClassicJoinTimeout(
+  groupId: string,
+  memberId: string,
+  timeout: ClassicTimeout,
+): Promise<void> {
+    if (this.classicJoinTimeouts.get(groupId)?.get(memberId) !== timeout || this.closed) {
+      return;
+    }
+    try {
+      const partition = this.partitionFor(groupId);
+      await this.withOffsetPartitionMutation(partition, async () => {
+        if (this.classicJoinTimeouts.get(groupId)?.get(memberId) !== timeout || this.closed) {
+          return;
+        }
+        await this.refreshOffsetLogPartition(partition);
+        if (this.classicJoinTimeouts.get(groupId)?.get(memberId) !== timeout || this.closed) {
+          return;
+        }
+        const member = this.consumerGroups.get(groupId)?.members.get(memberId);
+        if (!member || member.metadata.classicMemberMetadata === null) {
+          this.cancelClassicJoinTimeout(groupId, memberId);
+          return;
+        }
+        if (!this.isCoordinatorAvailable(groupId)) {
+          throw new Error('Consumer group coordinator is not available');
+        }
+        const response = await this.leaveConsumerGroupHeartbeat(groupId, memberId, partition);
+        if (response.errorCode === coordinatorNotAvailable) {
+          throw new Error('Consumer group coordinator is not available');
+        }
+        if (response.errorCode !== 0) {
+          this.cancelClassicJoinTimeout(groupId, memberId);
+        }
+      });
+    } catch {
+      if (this.classicJoinTimeouts.get(groupId)?.get(memberId) === timeout && !this.closed) {
+        const retryDelayMs = timeout.retryDelayMs;
+        timeout.retryDelayMs = Math.min(retryDelayMs * 2, 30_000);
+        this.armClassicJoinTimeout(groupId, memberId, timeout, retryDelayMs);
+      }
+    }
+}
+
+private cancelClassicJoinTimeout(groupId: string, memberId: string): void {
+    const groupTimeouts = this.classicJoinTimeouts.get(groupId);
+    const timeout = groupTimeouts?.get(memberId);
+    if (timeout?.timer) {
+      clearTimeout(timeout.timer);
+      timeout.timer = undefined;
+    }
+    groupTimeouts?.delete(memberId);
+    if (groupTimeouts?.size === 0) {
+      this.classicJoinTimeouts.delete(groupId);
+    }
+}
+
+private cancelClassicSyncTimeout(groupId: string, memberId: string): void {
+    const groupTimeouts = this.classicSyncTimeouts.get(groupId);
+    const timeout = groupTimeouts?.get(memberId);
+    if (timeout?.timer) {
+      clearTimeout(timeout.timer);
+      timeout.timer = undefined;
+    }
+    groupTimeouts?.delete(memberId);
+    if (groupTimeouts?.size === 0) {
+      this.classicSyncTimeouts.delete(groupId);
+    }
+}
+
+clearClassicSyncTimeouts(groupId: string): void {
+    this.resolvedRegexTopicNames.delete(groupId);
+    for (const timeouts of [this.classicJoinTimeouts, this.classicSyncTimeouts]) {
+      const groupTimeouts = timeouts.get(groupId);
+      if (!groupTimeouts) {
+        continue;
+      }
+      for (const timeout of groupTimeouts.values()) {
+        if (timeout.timer) {
+          clearTimeout(timeout.timer);
+        }
+      }
+      timeouts.delete(groupId);
+    }
+}
+
+close(): void {
+    for (const groupId of new Set([...this.classicJoinTimeouts.keys(), ...this.classicSyncTimeouts.keys()])) {
+      this.clearClassicSyncTimeouts(groupId);
+    }
+    for (const groupId of this.pendingAssignments.keys()) {
+      this.clearPendingConsumerGroupAssignment(groupId);
+    }
+    this.resolvedRegexTopicNames.clear();
+}
+
+  private memberSessionTimeoutMs(member: ConsumerGroupMemberState): number {
+    const classicMemberMetadata = member.metadata.classicMemberMetadata;
+    if (classicMemberMetadata === null) {
+      return this.consumerSessionTimeoutMs;
+    }
+    try {
+      const sessionTimeoutMs = decodeConsumerGroupClassicMemberMetadata(classicMemberMetadata).sessionTimeoutMs;
+      return Number.isInteger(sessionTimeoutMs) && sessionTimeoutMs > 0
+        ? sessionTimeoutMs
+        : this.consumerSessionTimeoutMs;
+    } catch {
+      return this.consumerSessionTimeoutMs;
+    }
+  }
+
+  private memberRebalanceTimeoutMs(member: ConsumerGroupMemberState): number {
+    const rebalanceTimeoutMs = member.metadata.rebalanceTimeoutMs;
+    return Number.isInteger(rebalanceTimeoutMs) && rebalanceTimeoutMs > 0
+      ? rebalanceTimeoutMs
+      : this.memberSessionTimeoutMs(member);
   }
 
 activateRecoveredConsumerGroupMembers(): void {
     for (const [groupId, group] of this.consumerGroups) {
+      if (group.groupEpoch > group.assignmentEpoch) {
+        this.schedulePendingConsumerGroupAssignment(groupId);
+      }
       for (const [memberId, member] of group.members) {
         this.context.touchConsumerGroupMember(groupId, memberId, member);
       }
     }
+  }
+
+  private schedulePendingConsumerGroupAssignment(groupId: string, delayMs = 0): void {
+    const group = this.consumerGroups.get(groupId);
+    if (this.closed || !group || group.groupEpoch <= group.assignmentEpoch) {
+      this.clearPendingConsumerGroupAssignment(groupId);
+      return;
+    }
+    const hasUnresolvedRegex = [...group.members.values()].some(({ metadata }) =>
+      metadata.subscribedTopicRegex !== null) && !this.resolvedRegexTopicNames.has(groupId);
+    if (hasUnresolvedRegex) {
+      this.clearPendingConsumerGroupAssignment(groupId);
+      return;
+    }
+    let pending = this.pendingAssignments.get(groupId);
+    if (!pending) {
+      pending = {
+        timer: undefined,
+        retryDelayMs: consumerGroupAssignmentRetryBaseMs,
+        running: false,
+      };
+      this.pendingAssignments.set(groupId, pending);
+    }
+    if (pending.timer || pending.running) {
+      return;
+    }
+    pending.timer = setTimeout(() => {
+      pending!.timer = undefined;
+      void this.completePendingConsumerGroupAssignment(groupId, pending!);
+    }, delayMs);
+    pending.timer.unref?.();
+  }
+
+  private async completePendingConsumerGroupAssignment(
+    groupId: string,
+    pending: PendingConsumerGroupAssignment,
+  ): Promise<void> {
+    if (this.closed || this.pendingAssignments.get(groupId) !== pending || pending.running) {
+      return;
+    }
+    pending.running = true;
+    try {
+      const partition = this.partitionFor(groupId);
+      await this.withOffsetPartitionMutation(partition, async () => {
+        await this.refreshOffsetLogPartition(partition);
+        if (this.closed || !this.isCoordinatorAvailable(groupId)) {
+          throw new Error('Consumer group coordinator is not available');
+        }
+        const previous = this.consumerGroups.get(groupId);
+        if (!previous || previous.groupEpoch <= previous.assignmentEpoch) {
+          return;
+        }
+        const assignor = selectConsumerGroupAssignor(previous, null, this.consumerAssignors);
+        if (assignor === null) {
+          throw new Error('Consumer group has no available assignor');
+        }
+        const assignments = computeConsumerGroupTargetAssignments(
+          previous,
+          this.logManager,
+          assignor,
+          this.regexTopicNamesForGroup(previous),
+        );
+        if (!assignments) {
+          throw new Error('Consumer group assignment could not be computed');
+        }
+        const next = cloneConsumerGroupState(previous, groupId);
+        replaceConsumerGroupTargetAssignments(next, assignments);
+        next.assignmentEpoch = next.groupEpoch;
+        next.assignmentTimestamp = BigInt(Date.now());
+        const writes: ConsumerGroupRecordWrite[] = [
+          ...consumerGroupTargetAssignmentWrites(previous, next),
+          {
+            key: { type: 'target-assignment-metadata', groupId },
+            value: {
+              type: 'target-assignment-metadata',
+              assignmentEpoch: next.assignmentEpoch,
+              assignmentTimestamp: next.assignmentTimestamp,
+            },
+          },
+        ];
+        if (!await this.appendConsumerGroupRecords(partition, writes)) {
+          throw new Error('Consumer group assignment records could not be appended');
+        }
+      });
+    } catch {
+      // Retry after the partition queue is released; another heartbeat or leader change may unblock the assignment.
+    }
+    pending.running = false;
+    if (this.pendingAssignments.get(groupId) !== pending) {
+      return;
+    }
+    const group = this.consumerGroups.get(groupId);
+    if (this.closed || !group || group.groupEpoch <= group.assignmentEpoch) {
+      this.clearPendingConsumerGroupAssignment(groupId);
+      return;
+    }
+    const retryDelayMs = pending.retryDelayMs;
+    pending.retryDelayMs = Math.min(retryDelayMs * 2, consumerGroupAssignmentRetryMaxMs);
+    this.schedulePendingConsumerGroupAssignment(groupId, retryDelayMs);
+  }
+
+  private clearPendingConsumerGroupAssignment(groupId: string): void {
+    const pending = this.pendingAssignments.get(groupId);
+    if (pending?.timer) {
+      clearTimeout(pending.timer);
+      pending.timer = undefined;
+    }
+    this.pendingAssignments.delete(groupId);
   }
 
 async expireConsumerGroupMember(groupId: string, memberId: string, heartbeatAt: number): Promise<void> {
@@ -654,7 +1231,7 @@ async expireConsumerGroupMember(groupId: string, memberId: string, heartbeatAt: 
       await this.refreshOffsetLogPartition(partition);
       const member = this.consumerGroups.get(groupId)?.members.get(memberId);
       if (!member || member.lastHeartbeatAt !== heartbeatAt ||
-        Date.now() - heartbeatAt < this.consumerSessionTimeoutMs) {
+        Date.now() - heartbeatAt < this.memberSessionTimeoutMs(member)) {
         return;
       }
       await this.context.leaveConsumerGroupHeartbeat(groupId, memberId, partition);

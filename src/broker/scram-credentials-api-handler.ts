@@ -14,13 +14,17 @@ import {
   decodeDescribeUserScramCredentialsRequest,
   encodeAlterUserScramCredentialsResponse,
   encodeDescribeUserScramCredentialsResponse,
+  type KafkaAlterUserScramCredentialsRequest,
   type KafkaAlterUserScramCredentialsResult,
+  type KafkaScramCredentialDeletion,
+  type KafkaScramCredentialUpsertion,
   type KafkaScramMechanism,
 } from '../protocol/scram-admin.js';
 import type {
   KafkaRemoveUserScramCredentialRecord,
   KafkaUserScramCredentialRecord,
 } from '../protocol/metadata-record.js';
+import type { KafkaLogManager } from '../storage/log-manager.js';
 import type { KafkaSecurityApiHandlerContext } from './security-api-handler.js';
 import type { KafkaBrokerServerAddress } from './server.js';
 
@@ -63,6 +67,145 @@ function createScramCredentialRecord(
     serverKey,
     iterations,
   };
+}
+
+type ScramCredentialRecord = KafkaUserScramCredentialRecord | KafkaRemoveUserScramCredentialRecord;
+type ScramCredentialResults = Map<string, KafkaAlterUserScramCredentialsResult>;
+
+function failScramCredentialChange(
+  results: ScramCredentialResults,
+  user: string,
+  errorCode: number,
+  errorMessage: string,
+): void {
+  if (!results.has(user)) {
+    results.set(user, { user, errorCode, errorMessage });
+  }
+}
+
+function validateScramCredentialDeletions(
+  deletions: KafkaAlterUserScramCredentialsRequest['deletions'],
+  logManager: KafkaLogManager,
+  results: ScramCredentialResults,
+  seen: Set<string>,
+  records: ScramCredentialRecord[],
+): void {
+  for (const deletion of deletions) {
+    validateScramCredentialDeletion(deletion, logManager, results, seen, records);
+  }
+}
+
+function validateScramCredentialDeletion(
+  deletion: KafkaScramCredentialDeletion,
+  logManager: KafkaLogManager,
+  results: ScramCredentialResults,
+  seen: Set<string>,
+  records: ScramCredentialRecord[],
+): void {
+  if (results.has(deletion.name)) {
+    return;
+  }
+  if (seen.has(deletion.name)) {
+    failScramCredentialChange(results, deletion.name, duplicateResource,
+      'A user credential cannot be altered twice in the same request.');
+    return;
+  }
+  seen.add(deletion.name);
+  const mechanism = scramMechanismId(deletion.mechanism);
+  if (!validScramUsername(deletion.name)) {
+    failScramCredentialChange(results, deletion.name, unacceptableCredential,
+      'SCRAM user name must not be empty or contain a NUL character.');
+    return;
+  }
+  if (mechanism === undefined) {
+    failScramCredentialChange(results, deletion.name, 33,
+      `SCRAM mechanism ${deletion.mechanism} is not supported.`);
+    return;
+  }
+  if (!logManager.getScramCredential(deletion.name, mechanism)) {
+    failScramCredentialChange(results, deletion.name, resourceNotFound,
+      'The SCRAM credential to delete does not exist.');
+    return;
+  }
+  records.push({ type: 'remove-user-scram-credential', name: deletion.name, mechanism });
+}
+
+function validateScramCredentialUpsertions(
+  upsertions: KafkaAlterUserScramCredentialsRequest['upsertions'],
+  results: ScramCredentialResults,
+  seen: Set<string>,
+  records: ScramCredentialRecord[],
+): void {
+  for (const upsertion of upsertions) {
+    validateScramCredentialUpsertion(upsertion, results, seen, records);
+  }
+}
+
+function validateScramCredentialUpsertion(
+  upsertion: KafkaScramCredentialUpsertion,
+  results: ScramCredentialResults,
+  seen: Set<string>,
+  records: ScramCredentialRecord[],
+): void {
+  try {
+    if (results.has(upsertion.name)) {
+      return;
+    }
+    if (seen.has(upsertion.name)) {
+      failScramCredentialChange(results, upsertion.name, duplicateResource,
+        'A user credential cannot be altered twice in the same request.');
+      return;
+    }
+    seen.add(upsertion.name);
+    const mechanism = scramMechanismId(upsertion.mechanism);
+    if (!validScramUsername(upsertion.name)) {
+      failScramCredentialChange(results, upsertion.name, unacceptableCredential,
+        'SCRAM user name must not be empty or contain a NUL character.');
+      return;
+    }
+    if (mechanism === undefined) {
+      failScramCredentialChange(results, upsertion.name, 33,
+        `SCRAM mechanism ${upsertion.mechanism} is not supported.`);
+      return;
+    }
+    if (!Number.isSafeInteger(upsertion.iterations) ||
+      upsertion.iterations < scramMinimumIterations || upsertion.iterations > scramMaximumIterations ||
+      upsertion.salt.byteLength === 0) {
+      failScramCredentialChange(results, upsertion.name, unacceptableCredential,
+        'The SCRAM credential parameters are unacceptable.');
+      return;
+    }
+    records.push(createScramCredentialRecord(upsertion.name, mechanism, upsertion.salt,
+      upsertion.saltedPassword, upsertion.iterations));
+  } finally {
+    upsertion.saltedPassword.fill(0);
+  }
+}
+
+async function commitScramCredentialRecords(
+  logManager: KafkaLogManager,
+  records: readonly ScramCredentialRecord[],
+  results: ScramCredentialResults,
+): Promise<void> {
+  const validRecords = records.filter((record) => !results.has(record.name));
+  if (validRecords.length === 0) {
+    return;
+  }
+  try {
+    const result = await logManager.alterScramCredentialRecords(validRecords);
+    if (result !== 'timeout') {
+      return;
+    }
+    for (const record of validRecords) {
+      failScramCredentialChange(results, record.name, requestTimedOut,
+        'Timed out waiting for SCRAM credentials to commit.');
+    }
+  } catch (cause) {
+    const errorMessage = cause instanceof Error ? cause.message : 'SCRAM credential update failed.';
+    for (const record of validRecords) {
+      failScramCredentialChange(results, record.name, kafkaStorageError, errorMessage);
+    }
+  }
 }
 
 export class KafkaScramCredentialsApiHandler {
@@ -162,11 +305,6 @@ export class KafkaScramCredentialsApiHandler {
       });
     }
     const results = new Map<string, KafkaAlterUserScramCredentialsResult>();
-    const fail = (user: string, errorCode: number, errorMessage: string): void => {
-      if (!results.has(user)) {
-        results.set(user, { user, errorCode, errorMessage });
-      }
-    };
     const controller = this.requireController();
     if (!controller.isLeader && controller.leaderId >= 0) {
       const leader = this.brokerAddresses().find((broker) => broker.nodeId === controller.leaderId);
@@ -176,81 +314,16 @@ export class KafkaScramCredentialsApiHandler {
     }
     if (!controller.isLeader || !controller.hasCurrentMetadataLeader) {
       for (const user of users) {
-        fail(user, notController, 'This node is not the active Kafka controller.');
+        failScramCredentialChange(results, user, notController,
+          'This node is not the active Kafka controller.');
       }
     } else {
       const logManager = this.requireLogManager();
       const seen = new Set<string>();
-      const records: Array<KafkaUserScramCredentialRecord | KafkaRemoveUserScramCredentialRecord> = [];
-      for (const deletion of request.deletions) {
-        if (results.has(deletion.name)) {
-          continue;
-        }
-        if (seen.has(deletion.name)) {
-          fail(deletion.name, duplicateResource, 'A user credential cannot be altered twice in the same request.');
-          continue;
-        }
-        seen.add(deletion.name);
-        const mechanism = scramMechanismId(deletion.mechanism);
-        if (!validScramUsername(deletion.name)) {
-          fail(deletion.name, unacceptableCredential, 'SCRAM user name must not be empty or contain a NUL character.');
-        } else if (mechanism === undefined) {
-          fail(deletion.name, 33, `SCRAM mechanism ${deletion.mechanism} is not supported.`);
-        } else if (!logManager.getScramCredential(deletion.name, mechanism)) {
-          fail(deletion.name, resourceNotFound, 'The SCRAM credential to delete does not exist.');
-        } else {
-          records.push({
-            type: 'remove-user-scram-credential',
-            name: deletion.name,
-            mechanism,
-          });
-        }
-      }
-      for (const upsertion of request.upsertions) {
-        try {
-          if (results.has(upsertion.name)) {
-            continue;
-          }
-          if (seen.has(upsertion.name)) {
-            fail(upsertion.name, duplicateResource,
-              'A user credential cannot be altered twice in the same request.');
-            continue;
-          }
-          seen.add(upsertion.name);
-          const mechanism = scramMechanismId(upsertion.mechanism);
-          if (!validScramUsername(upsertion.name)) {
-            fail(upsertion.name, unacceptableCredential,
-              'SCRAM user name must not be empty or contain a NUL character.');
-          } else if (mechanism === undefined) {
-            fail(upsertion.name, 33, `SCRAM mechanism ${upsertion.mechanism} is not supported.`);
-          } else if (!Number.isSafeInteger(upsertion.iterations) ||
-            upsertion.iterations < scramMinimumIterations || upsertion.iterations > scramMaximumIterations ||
-            upsertion.salt.byteLength === 0) {
-            fail(upsertion.name, unacceptableCredential, 'The SCRAM credential parameters are unacceptable.');
-          } else {
-            records.push(createScramCredentialRecord(upsertion.name, mechanism, upsertion.salt,
-              upsertion.saltedPassword, upsertion.iterations));
-          }
-        } finally {
-          upsertion.saltedPassword.fill(0);
-        }
-      }
-      const validRecords = records.filter((record) => !results.has(record.name));
-      if (validRecords.length > 0) {
-        try {
-          const result = await logManager.alterScramCredentialRecords(validRecords);
-          if (result === 'timeout') {
-            for (const record of validRecords) {
-              fail(record.name, requestTimedOut, 'Timed out waiting for SCRAM credentials to commit.');
-            }
-          }
-        } catch (cause) {
-          for (const record of validRecords) {
-            fail(record.name, kafkaStorageError,
-              cause instanceof Error ? cause.message : 'SCRAM credential update failed.');
-          }
-        }
-      }
+      const records: ScramCredentialRecord[] = [];
+      validateScramCredentialDeletions(request.deletions, logManager, results, seen, records);
+      validateScramCredentialUpsertions(request.upsertions, results, seen, records);
+      await commitScramCredentialRecords(logManager, records, results);
     }
     return encodeAlterUserScramCredentialsResponse(0, {
       throttleTimeMs: 0,

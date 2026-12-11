@@ -520,7 +520,7 @@ test('replica manager reconciles divergent epochs, out-of-range offsets, and fai
     hasLeaderEpoch(epoch) { return epoch === 5; },
     async truncateTo(offset) {
       this.logEndOffset = offset;
-      if (this.highWatermark > offset) this.highWatermark = offset;
+      if (this.highWatermark > offset) {this.highWatermark = offset;}
     },
     async advanceHighWatermark(offset) { this.highWatermark = offset; },
     async advanceLogStartOffset(offset) { this.logStartOffset = offset; },
@@ -580,7 +580,7 @@ test('replica worker repairs diverging offsets and advances follower log waterma
     const logManager = {
       getTopicPartitionMetadata: () => {
         metadataReads += 1;
-        if (metadataReads > 1 && metadataAfterResponse) return [metadataAfterResponse];
+        if (metadataReads > 1 && metadataAfterResponse) {return [metadataAfterResponse];}
         return [metadata];
       },
       getTopic: () => [log],

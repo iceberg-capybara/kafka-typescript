@@ -1,6 +1,7 @@
 import { RE2JS, RE2JSCompileException, RE2JSSyntaxException } from 're2js';
 import { KafkaProtocolError } from '../errors.js';
 import type { KafkaConsumerGroupTopicPartitions } from '../protocol/consumer-group.js';
+import { compareOrderedScalars } from '../utils/comparison.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 
 interface ConsumerGroupAssignorMember {
@@ -47,120 +48,29 @@ export function computeConsumerGroupTargetAssignments(
   group: ConsumerGroupAssignorState,
   logManager: KafkaLogManager,
   assignor: 'uniform' | 'range',
+  resolvedRegexTopicNames?: ReadonlySet<string>,
 ): Map<string, readonly KafkaConsumerGroupTopicPartitions[]> | null {
   const members = [...group.members.values()].sort((left, right) =>
     compareKafkaStrings(left.metadata.memberId, right.metadata.memberId));
-  const memberTopicIds = new Map<string, Set<string>>();
-  const topicsById = new Map<string, ConsumerGroupAssignorTopic>();
-  const availableTopics = logManager.listTopics();
-  for (let memberIndex = 0; memberIndex < members.length; memberIndex += 1) {
-    const member = members[memberIndex];
-    if (!member) {
-      continue;
-    }
-    const topicNames = new Set(member.metadata.subscribedTopicNames);
-    if (member.metadata.subscribedTopicRegex !== null) {
-      const expression = compileConsumerGroupRegex(member.metadata.subscribedTopicRegex);
-      if (expression === null) {
-        return null;
-      }
-      for (const { name } of availableTopics) {
-        if (expression.matches(name)) {
-          topicNames.add(name);
-        }
-      }
-    }
-
-    const subscribedIds = new Set<string>();
-    for (const name of topicNames) {
-      const topicId = logManager.getTopicId(name);
-      if (!topicId || subscribedIds.has(topicId)) {
-        continue;
-      }
-      subscribedIds.add(topicId);
-      let topic = topicsById.get(topicId);
-      if (!topic) {
-        topic = {
-          topicId,
-          name,
-          partitionCount: logManager.getTopicPartitionMetadata(name).length,
-          subscribers: [],
-        };
-        topicsById.set(topicId, topic);
-      }
-      topic.subscribers.push(memberIndex);
-    }
-    memberTopicIds.set(member.metadata.memberId, subscribedIds);
+  const topicIndex = buildConsumerGroupTopicIndex(members, logManager, resolvedRegexTopicNames);
+  if (topicIndex === null) {
+    return null;
   }
-
-  const topics = [...topicsById.values()]
+  const topics = [...topicIndex.topicsById.values()]
     .sort((left, right) => compareKafkaUuids(left.topicId, right.topicId));
   const assignments = createEmptyConsumerGroupAssignments(members);
   if (members.length === 0) {
     return formatConsumerGroupAssignments(assignments);
   }
-
   if (assignor === 'range') {
-    for (const topic of topics) {
-      const eligible = topic.subscribers
-        .map((memberIndex) => members[memberIndex])
-        .filter((member): member is ConsumerGroupAssignorMember => member !== undefined)
-        .sort(compareConsumerGroupRangeMembers);
-      if (eligible.length === 0) {
-        continue;
-      }
-      const baseCount = Math.floor(topic.partitionCount / eligible.length);
-      let extra = topic.partitionCount % eligible.length;
-      let start = 0;
-      for (const member of eligible) {
-        const count = baseCount + (extra > 0 ? 1 : 0);
-        if (extra > 0) {
-          extra -= 1;
-        }
-        for (let partition = start; partition < start + count; partition += 1) {
-          addConsumerGroupAssignmentPartition(assignments, member.metadata.memberId, topic.topicId, partition);
-        }
-        start += count;
-      }
-    }
+    assignRangeConsumerGroupTargets(members, topics, assignments);
     return formatConsumerGroupAssignments(assignments);
   }
-
-  const partitionOwners = new Map<string, Int32Array>();
-  for (const topic of topics) {
-    const owners = new Int32Array(topic.partitionCount);
-    owners.fill(-1);
-    partitionOwners.set(topic.topicId, owners);
-  }
-  for (let memberIndex = 0; memberIndex < members.length; memberIndex += 1) {
-    const member = members[memberIndex];
-    if (!member) {
-      continue;
-    }
-    const subscriptions = memberTopicIds.get(member.metadata.memberId);
-    for (const previousTopic of group.targetAssignments.get(member.metadata.memberId) ?? []) {
-      const topic = topicsById.get(previousTopic.topicId);
-      const owners = partitionOwners.get(previousTopic.topicId);
-      if (!topic || !owners || !subscriptions?.has(previousTopic.topicId)) {
-        continue;
-      }
-      for (const partition of previousTopic.partitions) {
-        if (!Number.isInteger(partition) || partition < 0 || partition >= topic.partitionCount ||
-          owners[partition] !== -1) {
-          continue;
-        }
-        owners[partition] = memberIndex;
-        addConsumerGroupAssignmentPartition(
-          assignments,
-          member.metadata.memberId,
-          previousTopic.topicId,
-          partition,
-        );
-      }
-    }
-  }
-
-  if (hasHomogeneousConsumerGroupSubscriptions(members, memberTopicIds)) {
+  const partitionOwners = createConsumerGroupPartitionOwners(topics);
+  restoreConsumerGroupTargetAssignments(
+    group, members, topics, topicIndex.memberTopicIds, assignments, partitionOwners,
+  );
+  if (hasHomogeneousConsumerGroupSubscriptions(members, topicIndex.memberTopicIds)) {
     assignHomogeneousConsumerGroupTargets(members, topics, assignments, partitionOwners);
   } else {
     assignHeterogeneousConsumerGroupTargets(members, topics, assignments, partitionOwners);
@@ -168,6 +78,179 @@ export function computeConsumerGroupTargetAssignments(
   return formatConsumerGroupAssignments(assignments);
 }
 
+interface ConsumerGroupTopicIndex {
+  readonly memberTopicIds: Map<string, Set<string>>;
+  readonly topicsById: Map<string, ConsumerGroupAssignorTopic>;
+}
+
+function buildConsumerGroupTopicIndex(
+  members: readonly ConsumerGroupAssignorMember[],
+  logManager: KafkaLogManager,
+  resolvedRegexTopicNames: ReadonlySet<string> | undefined,
+): ConsumerGroupTopicIndex | null {
+  const memberTopicIds = new Map<string, Set<string>>();
+  const topicsById = new Map<string, ConsumerGroupAssignorTopic>();
+  const availableTopics = resolvedRegexTopicNames === undefined
+    ? logManager.listTopics()
+    : [...resolvedRegexTopicNames].map((name) => ({ name }));
+  for (let memberIndex = 0; memberIndex < members.length; memberIndex += 1) {
+    const member = members[memberIndex];
+    if (!member) {
+      continue;
+    }
+    const topicNames = resolveConsumerGroupSubscribedTopicNames(member, availableTopics);
+    if (topicNames === null) {
+      return null;
+    }
+    const subscribedIds = indexMemberTopicSubscriptions(memberIndex, member, topicNames, topicsById, logManager);
+    memberTopicIds.set(member.metadata.memberId, subscribedIds);
+  }
+  return { memberTopicIds, topicsById };
+}
+
+function resolveConsumerGroupSubscribedTopicNames(
+  member: ConsumerGroupAssignorMember,
+  availableTopics: readonly { readonly name: string }[],
+): Set<string> | null {
+  const topicNames = new Set(member.metadata.subscribedTopicNames);
+  if (member.metadata.subscribedTopicRegex === null) {
+    return topicNames;
+  }
+  const expression = compileConsumerGroupRegex(member.metadata.subscribedTopicRegex);
+  if (expression === null) {
+    return null;
+  }
+  for (const { name } of availableTopics) {
+    if (expression.matches(name)) {
+      topicNames.add(name);
+    }
+  }
+  return topicNames;
+}
+
+function indexMemberTopicSubscriptions(
+  memberIndex: number,
+  member: ConsumerGroupAssignorMember,
+  topicNames: ReadonlySet<string>,
+  topicsById: Map<string, ConsumerGroupAssignorTopic>,
+  logManager: KafkaLogManager,
+): Set<string> {
+  const subscribedIds = new Set<string>();
+  for (const name of topicNames) {
+    const topicId = logManager.getTopicId(name);
+    if (!topicId || subscribedIds.has(topicId)) {
+      continue;
+    }
+    subscribedIds.add(topicId);
+    let topic = topicsById.get(topicId);
+    if (!topic) {
+      topic = {
+        topicId,
+        name,
+        partitionCount: logManager.getTopicPartitionMetadata(name).length,
+        subscribers: [],
+      };
+      topicsById.set(topicId, topic);
+    }
+    topic.subscribers.push(memberIndex);
+  }
+  return subscribedIds;
+}
+
+function assignRangeConsumerGroupTargets(
+  members: readonly ConsumerGroupAssignorMember[],
+  topics: readonly ConsumerGroupAssignorTopic[],
+  assignments: ConsumerGroupMutableAssignment,
+): void {
+  for (const topic of topics) {
+    const eligible = topic.subscribers
+      .map((memberIndex) => members[memberIndex])
+      .filter((member): member is ConsumerGroupAssignorMember => member !== undefined)
+      .sort(compareConsumerGroupRangeMembers);
+    assignRangeTopicPartitions(topic, eligible, assignments);
+  }
+}
+
+function assignRangeTopicPartitions(
+  topic: ConsumerGroupAssignorTopic,
+  eligible: readonly ConsumerGroupAssignorMember[],
+  assignments: ConsumerGroupMutableAssignment,
+): void {
+  if (eligible.length === 0) {
+    return;
+  }
+  const baseCount = Math.floor(topic.partitionCount / eligible.length);
+  let extra = topic.partitionCount % eligible.length;
+  let start = 0;
+  for (const member of eligible) {
+    const count = baseCount + (extra > 0 ? 1 : 0);
+    if (extra > 0) {
+      extra -= 1;
+    }
+    for (let partition = start; partition < start + count; partition += 1) {
+      addConsumerGroupAssignmentPartition(assignments, member.metadata.memberId, topic.topicId, partition);
+    }
+    start += count;
+  }
+}
+
+function createConsumerGroupPartitionOwners(
+  topics: readonly ConsumerGroupAssignorTopic[],
+): Map<string, Int32Array> {
+  const partitionOwners = new Map<string, Int32Array>();
+  for (const topic of topics) {
+    const owners = new Int32Array(topic.partitionCount);
+    owners.fill(-1);
+    partitionOwners.set(topic.topicId, owners);
+  }
+  return partitionOwners;
+}
+
+function restoreConsumerGroupTargetAssignments(
+  group: ConsumerGroupAssignorState,
+  members: readonly ConsumerGroupAssignorMember[],
+  topics: readonly ConsumerGroupAssignorTopic[],
+  memberTopicIds: ReadonlyMap<string, ReadonlySet<string>>,
+  assignments: ConsumerGroupMutableAssignment,
+  partitionOwners: Map<string, Int32Array>,
+): void {
+  const topicsById = new Map(topics.map((topic) => [topic.topicId, topic]));
+  for (let memberIndex = 0; memberIndex < members.length; memberIndex += 1) {
+    const member = members[memberIndex];
+    if (!member) {
+      continue;
+    }
+    restoreMemberTargetAssignments(
+      group, member, memberIndex, memberTopicIds, topicsById, assignments, partitionOwners,
+    );
+  }
+}
+
+function restoreMemberTargetAssignments(
+  group: ConsumerGroupAssignorState,
+  member: ConsumerGroupAssignorMember,
+  memberIndex: number,
+  memberTopicIds: ReadonlyMap<string, ReadonlySet<string>>,
+  topicsById: ReadonlyMap<string, ConsumerGroupAssignorTopic>,
+  assignments: ConsumerGroupMutableAssignment,
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+): void {
+  const subscriptions = memberTopicIds.get(member.metadata.memberId);
+  for (const previousTopic of group.targetAssignments.get(member.metadata.memberId) ?? []) {
+    const topic = topicsById.get(previousTopic.topicId);
+    const owners = partitionOwners.get(previousTopic.topicId);
+    if (!topic || !owners || !subscriptions?.has(previousTopic.topicId)) {
+      continue;
+    }
+    for (const partition of previousTopic.partitions) {
+      if (!Number.isInteger(partition) || partition < 0 || partition >= topic.partitionCount || owners[partition] !== -1) {
+        continue;
+      }
+      owners[partition] = memberIndex;
+      addConsumerGroupAssignmentPartition(assignments, member.metadata.memberId, previousTopic.topicId, partition);
+    }
+  }
+}
 function createEmptyConsumerGroupAssignments(
   members: readonly ConsumerGroupAssignorMember[],
 ): ConsumerGroupMutableAssignment {
@@ -242,8 +325,47 @@ function assignHomogeneousConsumerGroupTargets(
   assignments: ConsumerGroupMutableAssignment,
   partitionOwners: ReadonlyMap<string, Int32Array>,
 ): void {
+  const unassigned = collectUnassignedConsumerGroupPartitions(topics, partitionOwners);
+  const minimumQuota = Math.floor(unassigned.totalPartitionCount / members.length);
+  let membersWithExtraQuota = unassigned.totalPartitionCount % members.length;
+  const unfilledMembers: Array<{ readonly memberIndex: number; readonly remainingQuota: number }> = [];
+
+  for (let memberIndex = 0; memberIndex < members.length; memberIndex += 1) {
+    const quota = rebalanceHomogeneousConsumerGroupMember(
+      memberIndex,
+      members,
+      unassigned.topicsById,
+      assignments,
+      partitionOwners,
+      unassigned.partitions,
+      minimumQuota,
+      membersWithExtraQuota,
+    );
+    membersWithExtraQuota = quota.membersWithExtraQuota;
+    if (quota.remainingQuota > 0) {
+      unfilledMembers.push({ memberIndex, remainingQuota: quota.remainingQuota });
+    }
+  }
+
+  assignUnassignedHomogeneousPartitions(
+    members,
+    assignments,
+    partitionOwners,
+    unassigned.partitions,
+    unfilledMembers,
+  );
+}
+
+function collectUnassignedConsumerGroupPartitions(
+  topics: readonly ConsumerGroupAssignorTopic[],
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+): {
+  readonly topicsById: ReadonlyMap<string, ConsumerGroupAssignorTopic>;
+  readonly partitions: UnassignedConsumerGroupPartition[];
+  readonly totalPartitionCount: number;
+} {
   const topicsById = new Map(topics.map((topic) => [topic.topicId, topic]));
-  const unassignedPartitions: UnassignedConsumerGroupPartition[] = [];
+  const partitions: UnassignedConsumerGroupPartition[] = [];
   let totalPartitionCount = 0;
   for (const topic of topics) {
     const owners = partitionOwners.get(topic.topicId);
@@ -253,77 +375,118 @@ function assignHomogeneousConsumerGroupTargets(
     totalPartitionCount += topic.partitionCount;
     for (let partition = 0; partition < topic.partitionCount; partition += 1) {
       if (owners[partition] === -1) {
-        unassignedPartitions.push({ topicId: topic.topicId, partition });
+        partitions.push({ topicId: topic.topicId, partition });
       }
     }
   }
-  const minimumQuota = Math.floor(totalPartitionCount / members.length);
-  let membersWithExtraQuota = totalPartitionCount % members.length;
-  const unfilledMembers: Array<{ readonly memberIndex: number; readonly remainingQuota: number }> = [];
+  return { topicsById, partitions, totalPartitionCount };
+}
 
-  for (let memberIndex = 0; memberIndex < members.length; memberIndex += 1) {
-    const member = members[memberIndex];
-    if (!member) {
+function rebalanceHomogeneousConsumerGroupMember(
+  memberIndex: number,
+  members: readonly ConsumerGroupAssignorMember[],
+  topicsById: ReadonlyMap<string, ConsumerGroupAssignorTopic>,
+  assignments: ConsumerGroupMutableAssignment,
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+  unassignedPartitions: UnassignedConsumerGroupPartition[],
+  minimumQuota: number,
+  membersWithExtraQuota: number,
+): { readonly remainingQuota: number; readonly membersWithExtraQuota: number } {
+  const member = members[memberIndex];
+  if (!member) {
+    return { remainingQuota: 0, membersWithExtraQuota };
+  }
+  const memberAssignment = assignments.get(member.metadata.memberId);
+  if (!memberAssignment) {
+    return { remainingQuota: 0, membersWithExtraQuota };
+  }
+  const hasExtraQuota = membersWithExtraQuota > 0;
+  let quota = minimumQuota + Number(hasExtraQuota);
+  quota = retainHomogeneousMemberPartitions(
+    memberAssignment,
+    topicsById,
+    partitionOwners,
+    unassignedPartitions,
+    quota,
+  );
+  const retainExtraQuota = hasExtraQuota && !(quota > 0 &&
+    members.length - memberIndex > membersWithExtraQuota);
+  if (retainExtraQuota) {
+    membersWithExtraQuota -= 1;
+  } else if (quota > 0 && hasExtraQuota) {
+    quota -= 1;
+  }
+  return { remainingQuota: quota, membersWithExtraQuota };
+}
+
+function retainHomogeneousMemberPartitions(
+  memberAssignment: Map<string, Set<number>>,
+  topicsById: ReadonlyMap<string, ConsumerGroupAssignorTopic>,
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+  unassignedPartitions: UnassignedConsumerGroupPartition[],
+  initialQuota: number,
+): number {
+  let quota = initialQuota;
+  const oldTopics = [...memberAssignment]
+    .sort(([leftId], [rightId]) => compareKafkaUuids(leftId, rightId));
+  for (const [topicId, existingPartitions] of oldTopics) {
+    if (!topicsById.has(topicId)) {
+      memberAssignment.delete(topicId);
       continue;
     }
-    const memberId = member.metadata.memberId;
-    const memberAssignment = assignments.get(memberId);
-    if (!memberAssignment) {
+    const partitions = [...existingPartitions].sort((left, right) => left - right);
+    if (partitions.length <= quota) {
+      quota -= partitions.length;
       continue;
     }
-    let quota = minimumQuota;
-    let quotaHasExtraPartition = false;
-    if (membersWithExtraQuota > 0) {
-      quota += 1;
-      quotaHasExtraPartition = true;
-    }
+    quota = retainTopicPartitionsWithinQuota(
+      topicId,
+      partitions,
+      memberAssignment,
+      partitionOwners.get(topicId),
+      unassignedPartitions,
+      quota,
+    );
+  }
+  return quota;
+}
 
-    const oldTopics = [...memberAssignment]
-      .sort(([leftId], [rightId]) => compareKafkaUuids(leftId, rightId));
-    for (const [topicId, existingPartitions] of oldTopics) {
-      const topic = topicsById.get(topicId);
-      if (!topic) {
-        memberAssignment.delete(topicId);
-        continue;
-      }
-      const partitions = [...existingPartitions].sort((left, right) => left - right);
-      if (partitions.length <= quota) {
-        quota -= partitions.length;
-        continue;
-      }
-      const retainedPartitions = new Set<number>();
-      const owners = partitionOwners.get(topicId);
-      for (const partition of partitions) {
-        if (quota > 0) {
-          quota -= 1;
-          retainedPartitions.add(partition);
-        } else {
-          if (owners) {
-            owners[partition] = -1;
-          }
-          unassignedPartitions.push({ topicId, partition });
-        }
-      }
-      if (retainedPartitions.size === 0) {
-        memberAssignment.delete(topicId);
-      } else {
-        memberAssignment.set(topicId, retainedPartitions);
-      }
-    }
-
-    if (quota > 0 && quotaHasExtraPartition &&
-      members.length - memberIndex > membersWithExtraQuota) {
-      quota -= 1;
-      quotaHasExtraPartition = false;
-    }
+function retainTopicPartitionsWithinQuota(
+  topicId: string,
+  partitions: readonly number[],
+  memberAssignment: Map<string, Set<number>>,
+  owners: Int32Array | undefined,
+  unassignedPartitions: UnassignedConsumerGroupPartition[],
+  initialQuota: number,
+): number {
+  let quota = initialQuota;
+  const retainedPartitions = new Set<number>();
+  for (const partition of partitions) {
     if (quota > 0) {
-      unfilledMembers.push({ memberIndex, remainingQuota: quota });
+      quota -= 1;
+      retainedPartitions.add(partition);
+      continue;
     }
-    if (quotaHasExtraPartition) {
-      membersWithExtraQuota -= 1;
+    if (owners) {
+      owners[partition] = -1;
     }
+    unassignedPartitions.push({ topicId, partition });
   }
+  if (retainedPartitions.size === 0) {
+    memberAssignment.delete(topicId);
+  } else {
+    memberAssignment.set(topicId, retainedPartitions);
+  }
+  return quota;
+}
 
+function assignUnassignedHomogeneousPartitions(
+  members: readonly ConsumerGroupAssignorMember[],
+  assignments: ConsumerGroupMutableAssignment,
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+  unassignedPartitions: readonly UnassignedConsumerGroupPartition[],
+  unfilledMembers: readonly { readonly memberIndex: number; readonly remainingQuota: number }[],
+): void {
   let unassignedIndex = 0;
   for (const unfilledMember of unfilledMembers) {
     const member = members[unfilledMember.memberIndex];
@@ -341,20 +504,26 @@ function assignHomogeneousConsumerGroupTargets(
       if (!partition) {
         continue;
       }
-      addConsumerGroupAssignmentPartition(
-        assignments,
-        member.metadata.memberId,
-        partition.topicId,
-        partition.partition,
-      );
-      const owners = partitionOwners.get(partition.topicId);
-      if (owners) {
-        owners[partition.partition] = unfilledMember.memberIndex;
-      }
+      assignUnassignedPartition(assignments, partitionOwners, member.metadata.memberId,
+        unfilledMember.memberIndex, partition);
     }
   }
   if (unassignedIndex < unassignedPartitions.length) {
     throw new KafkaProtocolError('Kafka uniform assignor could not place every subscribed partition');
+  }
+}
+
+function assignUnassignedPartition(
+  assignments: ConsumerGroupMutableAssignment,
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+  memberId: string,
+  memberIndex: number,
+  partition: UnassignedConsumerGroupPartition,
+): void {
+  addConsumerGroupAssignmentPartition(assignments, memberId, partition.topicId, partition.partition);
+  const owners = partitionOwners.get(partition.topicId);
+  if (owners) {
+    owners[partition.partition] = memberIndex;
   }
 }
 
@@ -646,19 +815,29 @@ function compareConsumerGroupRangeMembers(
 }
 
 export function compareKafkaStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
+  return compareOrderedScalars(left, right);
 }
 
 export function compareKafkaUuids(left: string, right: string): number {
-  const leftHex = left.replaceAll('-', '');
-  const rightHex = right.replaceAll('-', '');
-  const leftMostSignificant = BigInt.asIntN(64, BigInt(`0x${leftHex.slice(0, 16)}`));
-  const rightMostSignificant = BigInt.asIntN(64, BigInt(`0x${rightHex.slice(0, 16)}`));
+  const leftBytes = kafkaUuidBytes(left);
+  const rightBytes = kafkaUuidBytes(right);
+  if (!leftBytes || !rightBytes) {
+    return compareKafkaStrings(left, right);
+  }
+  const leftMostSignificant = leftBytes.readBigInt64BE(0);
+  const rightMostSignificant = rightBytes.readBigInt64BE(0);
   if (leftMostSignificant !== rightMostSignificant) {
     return leftMostSignificant < rightMostSignificant ? -1 : 1;
   }
-  const leftLeastSignificant = BigInt.asIntN(64, BigInt(`0x${leftHex.slice(16)}`));
-  const rightLeastSignificant = BigInt.asIntN(64, BigInt(`0x${rightHex.slice(16)}`));
-  return leftLeastSignificant < rightLeastSignificant ? -1 :
-    leftLeastSignificant > rightLeastSignificant ? 1 : 0;
+  const leftLeastSignificant = leftBytes.readBigInt64BE(8);
+  const rightLeastSignificant = rightBytes.readBigInt64BE(8);
+  return compareOrderedScalars(leftLeastSignificant, rightLeastSignificant);
+}
+
+function kafkaUuidBytes(value: string): Buffer | undefined {
+  if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)) {
+    return Buffer.from(value.replaceAll('-', ''), 'hex');
+  }
+  const bytes = Buffer.from(value, 'base64url');
+  return bytes.byteLength === 16 && bytes.toString('base64url') === value ? bytes : undefined;
 }

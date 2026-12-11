@@ -3,6 +3,7 @@ import {
   compareKafkaStrings,
   compileConsumerGroupRegex,
 } from './consumer-group-assignor.js';
+import { computeGroupMetadataHash } from './group-metadata-hash.js';
 import type {
   KafkaStreamsGroupHeartbeatRequest,
   KafkaStreamsGroupHeartbeatResponse,
@@ -300,100 +301,161 @@ export function reconcileStreamsCurrentAssignment(
 ): StreamsGroupMemberAssignment | null {
   const currentEpoch = current?.memberEpoch ?? 0;
   const state = current?.state ?? 1;
-  if (state === 127) {
+  const decision = resolveStreamsReconcileEpoch(current, state, currentEpoch, targetEpoch, ownedTasks);
+  if (decision.kind === 'return-null') {
     return null;
   }
-  let epochForReconcile = currentEpoch;
-  if (state === 2) {
-    if (!current || ownedTasks === null || streamsRevocationHasOwnedTasks(current, ownedTasks)) {
-      return current;
-    }
-    epochForReconcile += 1;
-  } else if (state !== 1 && state !== 3) {
-    return null;
-  } else if (state === 1 && currentEpoch === targetEpoch) {
+  if (decision.kind === 'return-current') {
     return current;
   }
-
-  const currentActive = flattenStreamsTasks(current?.activeTasks ?? [], currentEpoch);
-  const targetActive = flattenStreamsTargetTasks(target.activeTasks);
-  const assignedActive = new Map<string, StreamsTaskEpochPosition>();
-  const pendingActiveRevocation = new Map<string, StreamsTaskEpochPosition>();
-  const pendingActiveAssignment = new Map<string, StreamsTaskEpochPosition>();
-  let hasUnreleasedTasks = false;
-  for (const [key, task] of currentActive) {
-    if (targetActive.has(key)) {
-      assignedActive.set(key, task);
-    } else {
-      pendingActiveRevocation.set(key, task);
-    }
-  }
-  for (const [key, task] of targetActive) {
-    if (assignedActive.has(key)) {
-      continue;
-    }
-    if (activeTaskOwners.has(key)) {
-      hasUnreleasedTasks = true;
-      continue;
-    }
-    pendingActiveAssignment.set(key, { ...task, assignmentEpoch: targetEpoch });
-  }
-
-  const currentStandby = flattenStreamsTargetTasks(current?.standbyTasks ?? []);
-  const targetStandby = flattenStreamsTargetTasks(target.standbyTasks);
-  const assignedStandby = new Map<string, StreamsTaskPosition>();
-  const pendingStandbyRevocation = new Map<string, StreamsTaskPosition>();
-  for (const [key, task] of currentStandby) {
-    if (targetStandby.has(key)) {
-      assignedStandby.set(key, task);
-    } else {
-      pendingStandbyRevocation.set(key, task);
-    }
-  }
-  for (const [key, task] of targetStandby) {
-    if (!assignedStandby.has(key)) {
-      assignedStandby.set(key, task);
-    }
-  }
-
-  const currentWarmup = flattenStreamsTargetTasks(current?.warmupTasks ?? []);
-  const targetWarmup = flattenStreamsTargetTasks(target.warmupTasks);
-  const assignedWarmup = new Map<string, StreamsTaskPosition>();
-  const pendingWarmupRevocation = new Map<string, StreamsTaskPosition>();
-  for (const [key, task] of currentWarmup) {
-    if (targetWarmup.has(key)) {
-      assignedWarmup.set(key, task);
-    } else {
-      pendingWarmupRevocation.set(key, task);
-    }
-  }
-  for (const [key, task] of targetWarmup) {
-    if (!assignedWarmup.has(key)) {
-      assignedWarmup.set(key, task);
-    }
-  }
-
-  const revocationPending = pendingActiveRevocation.size > 0 || pendingStandbyRevocation.size > 0 ||
-    pendingWarmupRevocation.size > 0;
-  const revocationUnacknowledged = revocationPending && (ownedTasks === null ||
-    [...pendingActiveRevocation.keys()].some((key) => ownedTasks.has(`active:${key}`)) ||
-    [...pendingStandbyRevocation.keys()].some((key) => ownedTasks.has(`standby:${key}`)) ||
-    [...pendingWarmupRevocation.keys()].some((key) => ownedTasks.has(`warmup:${key}`)));
-
-  const nextState = revocationUnacknowledged ? 2 : hasUnreleasedTasks ? 3 : 1;
+  const epochForReconcile = decision.epoch;
+  const active = reconcileStreamsActiveTasks(current, target.activeTasks, targetEpoch, currentEpoch, activeTaskOwners);
+  const standby = reconcileStreamsPassiveTasks(current?.standbyTasks ?? [], target.standbyTasks);
+  const warmup = reconcileStreamsPassiveTasks(current?.warmupTasks ?? [], target.warmupTasks);
+  const revocationUnacknowledged = streamsRevocationIsUnacknowledged(
+    active.pendingRevocation,
+    standby.pendingRevocation,
+    warmup.pendingRevocation,
+    ownedTasks,
+  );
+  const nextState = streamsAssignmentState(active.hasUnreleasedTasks, revocationUnacknowledged);
   const memberEpoch = revocationUnacknowledged ? epochForReconcile : targetEpoch;
   return {
     type: 'streams-group-current-assignment',
     memberEpoch,
     previousMemberEpoch: current?.memberEpoch ?? 0,
     state: nextState,
-    activeTasks: groupStreamsTaskEpochs(new Map([...assignedActive, ...pendingActiveAssignment])),
-    standbyTasks: groupStreamsTasks(assignedStandby),
-    warmupTasks: groupStreamsTasks(assignedWarmup),
-    activeTasksPendingRevocation: groupStreamsTaskEpochs(pendingActiveRevocation),
-    standbyTasksPendingRevocation: groupStreamsTasks(pendingStandbyRevocation),
-    warmupTasksPendingRevocation: groupStreamsTasks(pendingWarmupRevocation),
+    activeTasks: groupStreamsTaskEpochs(new Map([...active.assigned, ...active.pendingAssignment])),
+    standbyTasks: groupStreamsTasks(standby.assigned),
+    warmupTasks: groupStreamsTasks(warmup.assigned),
+    activeTasksPendingRevocation: groupStreamsTaskEpochs(active.pendingRevocation),
+    standbyTasksPendingRevocation: groupStreamsTasks(standby.pendingRevocation),
+    warmupTasksPendingRevocation: groupStreamsTasks(warmup.pendingRevocation),
   };
+}
+
+type StreamsReconcileDecision =
+  | { readonly kind: 'return-null' }
+  | { readonly kind: 'return-current' }
+  | { readonly kind: 'reconcile'; readonly epoch: number };
+
+function resolveStreamsReconcileEpoch(
+  current: StreamsGroupMemberAssignment | null,
+  state: number,
+  currentEpoch: number,
+  targetEpoch: number,
+  ownedTasks: ReadonlySet<string> | null,
+): StreamsReconcileDecision {
+  if (state === 127 || (state !== 1 && state !== 2 && state !== 3)) {
+    return { kind: 'return-null' };
+  }
+  if (state === 1 && currentEpoch === targetEpoch) {
+    return { kind: 'return-current' };
+  }
+  if (state !== 2) {
+    return { kind: 'reconcile', epoch: currentEpoch };
+  }
+  if (!current || ownedTasks === null || streamsRevocationHasOwnedTasks(current, ownedTasks)) {
+    return { kind: 'return-current' };
+  }
+  return { kind: 'reconcile', epoch: currentEpoch + 1 };
+}
+
+interface StreamsActiveTaskReconciliation {
+  readonly assigned: Map<string, StreamsTaskEpochPosition>;
+  readonly pendingRevocation: Map<string, StreamsTaskEpochPosition>;
+  readonly pendingAssignment: Map<string, StreamsTaskEpochPosition>;
+  readonly hasUnreleasedTasks: boolean;
+}
+
+function reconcileStreamsActiveTasks(
+  current: StreamsGroupMemberAssignment | null,
+  targetTasks: readonly KafkaStreamsGroupTaskIds[],
+  targetEpoch: number,
+  currentEpoch: number,
+  activeTaskOwners: ReadonlySet<string>,
+): StreamsActiveTaskReconciliation {
+  const currentTasks = flattenStreamsTasks(current?.activeTasks ?? [], currentEpoch);
+  const target = flattenStreamsTargetTasks(targetTasks);
+  const assigned = new Map<string, StreamsTaskEpochPosition>();
+  const pendingRevocation = new Map<string, StreamsTaskEpochPosition>();
+  const pendingAssignment = new Map<string, StreamsTaskEpochPosition>();
+  for (const [key, task] of currentTasks) {
+    (target.has(key) ? assigned : pendingRevocation).set(key, task);
+  }
+  let hasUnreleasedTasks = false;
+  for (const [key, task] of target) {
+    if (assigned.has(key)) {
+      continue;
+    }
+    if (activeTaskOwners.has(key)) {
+      hasUnreleasedTasks = true;
+      continue;
+    }
+    pendingAssignment.set(key, { ...task, assignmentEpoch: targetEpoch });
+  }
+  return { assigned, pendingRevocation, pendingAssignment, hasUnreleasedTasks };
+}
+
+interface StreamsPassiveTaskReconciliation {
+  readonly assigned: Map<string, StreamsTaskPosition>;
+  readonly pendingRevocation: Map<string, StreamsTaskPosition>;
+}
+
+function reconcileStreamsPassiveTasks(
+  currentTasks: readonly KafkaStreamsGroupRecordTaskIds[],
+  targetTasks: readonly KafkaStreamsGroupTaskIds[],
+): StreamsPassiveTaskReconciliation {
+  const current = flattenStreamsTargetTasks(currentTasks);
+  const target = flattenStreamsTargetTasks(targetTasks);
+  const assigned = new Map<string, StreamsTaskPosition>();
+  const pendingRevocation = new Map<string, StreamsTaskPosition>();
+  for (const [key, task] of current) {
+    (target.has(key) ? assigned : pendingRevocation).set(key, task);
+  }
+  for (const [key, task] of target) {
+    if (!assigned.has(key)) {
+      assigned.set(key, task);
+    }
+  }
+  return { assigned, pendingRevocation };
+}
+
+function streamsRevocationIsUnacknowledged(
+  active: ReadonlyMap<string, StreamsTaskEpochPosition>,
+  standby: ReadonlyMap<string, StreamsTaskPosition>,
+  warmup: ReadonlyMap<string, StreamsTaskPosition>,
+  ownedTasks: ReadonlySet<string> | null,
+): boolean {
+  if (active.size + standby.size + warmup.size === 0) {
+    return false;
+  }
+  if (ownedTasks === null) {
+    return true;
+  }
+  return hasOwnedStreamsTasks('active', active, ownedTasks) ||
+    hasOwnedStreamsTasks('standby', standby, ownedTasks) ||
+    hasOwnedStreamsTasks('warmup', warmup, ownedTasks);
+}
+
+function hasOwnedStreamsTasks(
+  role: 'active' | 'standby' | 'warmup',
+  tasks: ReadonlyMap<string, unknown>,
+  ownedTasks: ReadonlySet<string>,
+): boolean {
+  for (const key of tasks.keys()) {
+    if (ownedTasks.has(`${role}:${key}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function streamsAssignmentState(hasUnreleasedTasks: boolean, revocationUnacknowledged: boolean): number {
+  if (revocationUnacknowledged) {
+    return 2;
+  }
+  return hasUnreleasedTasks ? 3 : 1;
 }
 
 function streamsRevocationHasOwnedTasks(
@@ -560,33 +622,50 @@ export function validateStreamsGroupHeartbeatRequest(
   apiVersion: number,
   request: KafkaStreamsGroupHeartbeatRequest,
 ): number {
-  if (!Number.isInteger(apiVersion) || apiVersion < 0 || apiVersion > 1) {
+  if (!isSupportedStreamsHeartbeatVersion(apiVersion)) {
     return unsupportedVersion;
   }
   if (!request.groupId || !request.memberId) {
     return invalidGroupId;
   }
-  if (request.memberEpoch < -2 || request.endpointInformationEpoch < -1 ||
-    request.instanceId === '' || request.rackId === '' || request.rebalanceTimeoutMs < -1) {
-    return invalidRequest;
-  }
-  if (request.memberEpoch === -2 && request.instanceId === null) {
-    return invalidRequest;
-  }
-  if (request.memberEpoch === 0 && (!request.topology || request.rebalanceTimeoutMs <= 0 ||
-    (request.activeTasks?.length ?? 0) > 0 || (request.standbyTasks?.length ?? 0) > 0 ||
-    (request.warmupTasks?.length ?? 0) > 0)) {
-    return invalidRequest;
-  }
-  const ownedTasks = [request.activeTasks, request.standbyTasks, request.warmupTasks];
-  if (ownedTasks.some((tasks) => tasks !== null) && ownedTasks.some((tasks) => tasks === null)) {
-    return invalidRequest;
-  }
-  if (request.taskOffsets?.some(({ subtopologyId, partition }) => !subtopologyId || partition < 0) ||
-    request.taskEndOffsets?.some(({ subtopologyId, partition }) => !subtopologyId || partition < 0)) {
+  if (!hasValidStreamsHeartbeatFields(request) || !hasConsistentOwnedTasks(request) ||
+    !hasValidStreamsHeartbeatOffsets(request)) {
     return invalidRequest;
   }
   return 0;
+}
+
+function isSupportedStreamsHeartbeatVersion(apiVersion: number): boolean {
+  return Number.isInteger(apiVersion) && apiVersion >= 0 && apiVersion <= 1;
+}
+
+function hasValidStreamsHeartbeatFields(request: KafkaStreamsGroupHeartbeatRequest): boolean {
+  if (request.memberEpoch < -2 || request.endpointInformationEpoch < -1 || request.instanceId === '' ||
+    request.rackId === '' || request.rebalanceTimeoutMs < -1) {
+    return false;
+  }
+  if (request.memberEpoch === -2 && request.instanceId === null) {
+    return false;
+  }
+  return request.memberEpoch !== 0 || hasValidInitialStreamsHeartbeat(request);
+}
+
+function hasValidInitialStreamsHeartbeat(request: KafkaStreamsGroupHeartbeatRequest): boolean {
+  return request.topology !== null && request.topology !== undefined && request.rebalanceTimeoutMs > 0 &&
+    (request.activeTasks?.length ?? 0) === 0 && (request.standbyTasks?.length ?? 0) === 0 &&
+    (request.warmupTasks?.length ?? 0) === 0;
+}
+
+function hasConsistentOwnedTasks(request: KafkaStreamsGroupHeartbeatRequest): boolean {
+  const ownedTasks = [request.activeTasks, request.standbyTasks, request.warmupTasks];
+  const hasTasks = ownedTasks.some((tasks) => tasks !== null);
+  const hasMissingTasks = ownedTasks.some((tasks) => tasks === null);
+  return !hasTasks || !hasMissingTasks;
+}
+
+function hasValidStreamsHeartbeatOffsets(request: KafkaStreamsGroupHeartbeatRequest): boolean {
+  return !request.taskOffsets?.some(({ subtopologyId, partition }) => !subtopologyId || partition < 0) &&
+    !request.taskEndOffsets?.some(({ subtopologyId, partition }) => !subtopologyId || partition < 0);
 }
 
 export function validateStreamsGroupTopology(topology: KafkaStreamsGroupTopology): number {
@@ -625,71 +704,16 @@ export function computeStreamsGroupTargetAssignments(
   const tasksByMember = new Map(members.map((memberId) => [memberId, new Map<string, number[]>()]));
   const topology = group.topology;
   let ready = topology !== null;
-  let hash = 0xcbf29ce484222325n;
-  const hashInput = JSON.stringify(topology);
-  for (let index = 0; index < (hashInput?.length ?? 0); index += 1) {
-    hash ^= BigInt(hashInput?.charCodeAt(index) ?? 0);
-    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
-  }
+  const metadataHash = computeGroupMetadataHash(topology?.subtopologies.flatMap((subtopology) => [
+    ...subtopology.sourceTopics,
+    ...subtopology.repartitionSourceTopics.map(({ name }) => name),
+    ...subtopology.stateChangelogTopics.map(({ name }) => name),
+  ]) ?? [], logManager);
   if (topology) {
     const topicNames = logManager.listTopics().map(({ name }) => name);
-    const internalTopics = topology.subtopologies.flatMap((subtopology) => [
-      ...subtopology.stateChangelogTopics,
-      ...subtopology.repartitionSourceTopics,
-    ]);
-    for (const topic of internalTopics) {
-      const count = logManager.getTopicPartitionMetadata(topic.name).length;
-      if (count === 0) {
-        ready = false;
-      }
-      hash ^= BigInt(count);
-      hash = BigInt.asUintN(64, hash * 0x100000001b3n);
-    }
+    ready = streamsInternalTopicsReady(topology, logManager);
     if (ready && members.length > 0) {
-      for (const subtopology of topology.subtopologies) {
-        const sourceNames = new Set(subtopology.sourceTopics);
-        for (const pattern of subtopology.sourceTopicRegex) {
-          const regex = compileConsumerGroupRegex(pattern);
-          if (!regex) {
-            ready = false;
-            break;
-          }
-          for (const topicName of topicNames) {
-            if (regex.matches(topicName)) {
-              sourceNames.add(topicName);
-            }
-          }
-        }
-        for (const topic of subtopology.repartitionSourceTopics) {
-          sourceNames.add(topic.name);
-        }
-        let taskCount = 0;
-        for (const topicName of sourceNames) {
-          const count = logManager.getTopicPartitionMetadata(topicName).length;
-          if (count === 0) {
-            ready = false;
-          }
-          taskCount = Math.max(taskCount, count);
-          hash ^= BigInt(count);
-          hash = BigInt.asUintN(64, hash * 0x100000001b3n);
-        }
-        if (!ready) {
-          break;
-        }
-        for (let partition = 0; partition < taskCount; partition += 1) {
-          const memberId = members[partition % members.length];
-          if (!memberId) {
-            continue;
-          }
-          const tasks = tasksByMember.get(memberId);
-          if (!tasks) {
-            continue;
-          }
-          const partitions = tasks.get(subtopology.subtopologyId) ?? [];
-          partitions.push(partition);
-          tasks.set(subtopology.subtopologyId, partitions);
-        }
-      }
+      ready = assignStreamsGroupTasks(topology, members, topicNames, tasksByMember, logManager);
     }
   }
   if (!ready) {
@@ -713,6 +737,87 @@ export function computeStreamsGroupTargetAssignments(
   return {
     assignments,
     validatedTopologyEpoch: ready && topology ? topology.epoch : -1,
-    metadataHash: BigInt.asIntN(64, hash),
+    metadataHash,
   };
+}
+
+type StreamsGroupTaskBuckets = Map<string, Map<string, number[]>>;
+
+function streamsInternalTopicsReady(
+  topology: KafkaStreamsGroupTopology,
+  logManager: KafkaLogManager,
+): boolean {
+  let ready = true;
+  const internalTopics = topology.subtopologies.flatMap((subtopology) => [
+    ...subtopology.stateChangelogTopics,
+    ...subtopology.repartitionSourceTopics,
+  ]);
+  for (const topic of internalTopics) {
+    if (logManager.getTopicPartitionMetadata(topic.name).length === 0) {
+      ready = false;
+    }
+  }
+  return ready;
+}
+
+function assignStreamsGroupTasks(
+  topology: KafkaStreamsGroupTopology,
+  members: readonly string[],
+  topicNames: readonly string[],
+  tasksByMember: StreamsGroupTaskBuckets,
+  logManager: KafkaLogManager,
+): boolean {
+  for (const subtopology of topology.subtopologies) {
+    const sourceNames = new Set(subtopology.sourceTopics);
+    let ready = true;
+    for (const pattern of subtopology.sourceTopicRegex) {
+      const regex = compileConsumerGroupRegex(pattern);
+      if (!regex) {
+        ready = false;
+        break;
+      }
+      for (const topicName of topicNames) {
+        if (regex.matches(topicName)) {
+          sourceNames.add(topicName);
+        }
+      }
+    }
+    for (const topic of subtopology.repartitionSourceTopics) {
+      sourceNames.add(topic.name);
+    }
+    let taskCount = 0;
+    for (const topicName of sourceNames) {
+      const count = logManager.getTopicPartitionMetadata(topicName).length;
+      if (count === 0) {
+        ready = false;
+      }
+      taskCount = Math.max(taskCount, count);
+    }
+    if (!ready) {
+      return false;
+    }
+    assignSubtopologyTasks(subtopology.subtopologyId, taskCount, members, tasksByMember);
+  }
+  return true;
+}
+
+function assignSubtopologyTasks(
+  subtopologyId: string,
+  taskCount: number,
+  members: readonly string[],
+  tasksByMember: StreamsGroupTaskBuckets,
+): void {
+  for (let partition = 0; partition < taskCount; partition += 1) {
+    const memberId = members[partition % members.length];
+    if (!memberId) {
+      continue;
+    }
+    const tasks = tasksByMember.get(memberId);
+    if (!tasks) {
+      continue;
+    }
+    const partitions = tasks.get(subtopologyId) ?? [];
+    partitions.push(partition);
+    tasks.set(subtopologyId, partitions);
+  }
 }

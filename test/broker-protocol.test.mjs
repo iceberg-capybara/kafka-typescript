@@ -61,13 +61,13 @@ function metadataRequest(version, topics = [{ name: 'orders', topicId }]) {
       } else {
         writeString(output, version, topic.name);
       }
-      if (version >= 9) output.writeTaggedFields();
+      if (version >= 9) {output.writeTaggedFields();}
     });
   }
-  if (version >= 4) encoder.writeBoolean(true);
-  if (version >= 8 && version <= 10) encoder.writeBoolean(true);
-  if (version >= 8) encoder.writeBoolean(true);
-  if (version >= 9) encoder.writeTaggedFields();
+  if (version >= 4) {encoder.writeBoolean(true);}
+  if (version >= 8 && version <= 10) {encoder.writeBoolean(true);}
+  if (version >= 8) {encoder.writeBoolean(true);}
+  if (version >= 9) {encoder.writeTaggedFields();}
   return encoder.toUint8Array();
 }
 
@@ -87,17 +87,17 @@ function createTopicsRequest(version) {
     writeList(output, [{ partitionIndex: 0, brokerIds: [1] }], (assignment, nested) => {
       nested.writeInt32(assignment.partitionIndex);
       writeList(nested, assignment.brokerIds, (brokerId, entry) => entry.writeInt32(brokerId));
-      if (flexible) nested.writeTaggedFields();
+      if (flexible) {nested.writeTaggedFields();}
     });
     writeList(output, [{ name: 'cleanup.policy', value: 'compact' }], (config, nested) => {
       writeName(nested, config.name);
       writeNullable(nested, config.value);
-      if (flexible) nested.writeTaggedFields();
+      if (flexible) {nested.writeTaggedFields();}
     });
-    if (flexible) output.writeTaggedFields();
+    if (flexible) {output.writeTaggedFields();}
   });
   encoder.writeInt32(1000).writeBoolean(false);
-  if (flexible) encoder.writeTaggedFields();
+  if (flexible) {encoder.writeTaggedFields();}
   return encoder.toUint8Array();
 }
 
@@ -105,9 +105,9 @@ function createPartitionsRequest(version) {
   const flexible = version >= 2;
   const encoder = new KafkaEncoder();
   const writeList = (output, values, callback, nullable = false) => {
-    if (flexible) return nullable
+    if (flexible) {return nullable
       ? output.writeCompactNullableArray(values, callback)
-      : output.writeCompactArray(values, callback);
+      : output.writeCompactArray(values, callback);}
     return nullable ? output.writeNullableArray(values, callback) : output.writeArray(values, callback);
   };
   const writeName = (output, value) => flexible ? output.writeCompactString(value) : output.writeString(value);
@@ -116,12 +116,12 @@ function createPartitionsRequest(version) {
     output.writeInt32(topic.count);
     writeList(output, topic.assignments, (assignment, nested) => {
       writeList(nested, assignment.brokerIds, (brokerId, entry) => entry.writeInt32(brokerId));
-      if (flexible) nested.writeTaggedFields();
+      if (flexible) {nested.writeTaggedFields();}
     }, true);
-    if (flexible) output.writeTaggedFields();
+    if (flexible) {output.writeTaggedFields();}
   });
   encoder.writeInt32(1000).writeBoolean(true);
-  if (flexible) encoder.writeTaggedFields();
+  if (flexible) {encoder.writeTaggedFields();}
   return encoder.toUint8Array();
 }
 
@@ -142,7 +142,7 @@ function deleteTopicsRequest(version) {
     }
   });
   encoder.writeInt32(1000);
-  if (flexible) encoder.writeTaggedFields();
+  if (flexible) {encoder.writeTaggedFields();}
   return encoder.toUint8Array();
 }
 
@@ -153,16 +153,16 @@ function deleteRecordsRequest(version) {
     ? output.writeCompactArray(values, callback)
     : output.writeArray(values, callback);
   writeList(encoder, [{ name: 'orders', partitions: [{ partition: 0, offset: 42n }] }], (topic, output) => {
-    if (flexible) output.writeCompactString(topic.name);
-    else output.writeString(topic.name);
+    if (flexible) {output.writeCompactString(topic.name);}
+    else {output.writeString(topic.name);}
     writeList(output, topic.partitions, (partition, nested) => {
       nested.writeInt32(partition.partition).writeInt64(partition.offset);
-      if (flexible) nested.writeTaggedFields();
+      if (flexible) {nested.writeTaggedFields();}
     });
-    if (flexible) output.writeTaggedFields();
+    if (flexible) {output.writeTaggedFields();}
   });
   encoder.writeInt32(1000);
-  if (flexible) encoder.writeTaggedFields();
+  if (flexible) {encoder.writeTaggedFields();}
   return encoder.toUint8Array();
 }
 
@@ -180,7 +180,7 @@ test('broker request frames decode classic and flexible headers', () => {
   const body = Uint8Array.of(4, 5, 6);
   for (const flexibleHeader of [false, true]) {
     const header = new KafkaEncoder().writeInt32(18);
-    if (flexibleHeader) header.writeTaggedFields();
+    if (flexibleHeader) {header.writeTaggedFields();}
     const encodedHeader = header.toUint8Array();
     const expected = new Uint8Array(4 + encodedHeader.byteLength + body.byteLength);
     const view = new DataView(expected.buffer);
@@ -199,7 +199,7 @@ test('ApiVersions request schemas validate client identity fields', () => {
   }
   for (const version of [3, 4, 5]) {
     const encoder = new KafkaEncoder().writeCompactString('client.name').writeCompactString('1.2.3');
-    if (version >= 5) encoder.writeCompactNullableString('cluster-a').writeInt32(2);
+    if (version >= 5) {encoder.writeCompactNullableString('cluster-a').writeInt32(2);}
     encoder.writeTaggedFields();
     assert.deepEqual(decodeApiVersionsRequest(version, encoder.toUint8Array()), {
       clusterId: version >= 5 ? 'cluster-a' : null,
@@ -230,7 +230,7 @@ test('ApiVersions responses encode every supported schema and feature filters', 
   assert.ok(encodeApiVersionsResponse(4, 0, [], {
     supportedFeatures: [], finalizedFeatures: [], finalizedFeaturesEpoch: -1n, zkMigrationReady: false,
   }).byteLength > 0);
-  for (const version of [-1, 6, 1.2]) assert.throws(() => encodeApiVersionsResponse(version), /not supported/);
+  for (const version of [-1, 6, 1.2]) {assert.throws(() => encodeApiVersionsResponse(version), /not supported/);}
 });
 
 test('Metadata request decoder covers classic, flexible, null, and topic ID schemas', () => {
@@ -238,14 +238,14 @@ test('Metadata request decoder covers classic, flexible, null, and topic ID sche
     const decoded = decodeMetadataRequest(version, metadataRequest(version));
     assert.equal(decoded.topics?.length, 1);
     assert.equal(decoded.topics?.[0]?.name, 'orders');
-    if (version >= 10) assert.equal(decoded.topics?.[0]?.topicId, topicId);
+    if (version >= 10) {assert.equal(decoded.topics?.[0]?.topicId, topicId);}
     assert.equal(decoded.allowAutoTopicCreation, true);
     assert.equal(decoded.includeTopicAuthorizedOperations, version >= 8);
     assert.equal(decoded.includeClusterAuthorizedOperations, version >= 8 && version <= 10);
   }
   assert.equal(decodeMetadataRequest(0, metadataRequest(0, [])).topics, null);
-  for (const version of [1, 4, 9, 12]) assert.equal(decodeMetadataRequest(version, metadataRequest(version, null)).topics, null);
-  for (const version of [-1, 14, 1.5]) assert.throws(() => decodeMetadataRequest(version, new Uint8Array()), /not supported/);
+  for (const version of [1, 4, 9, 12]) {assert.equal(decodeMetadataRequest(version, metadataRequest(version, null)).topics, null);}
+  for (const version of [-1, 14, 1.5]) {assert.throws(() => decodeMetadataRequest(version, new Uint8Array()), /not supported/);}
   assert.throws(() => decodeMetadataRequest(8, new Uint8Array()), /field was complete/);
 });
 
@@ -260,7 +260,7 @@ test('Metadata response encoder covers all versioned fields', () => {
     assert.ok(encodeMetadataResponse(version, brokers, topics, 1, 'cluster-a', 3, 4).byteLength > 0);
   }
   assert.throws(() => encodeMetadataResponse(0, brokers, [{ errorCode: 0, name: null, partitions: [] }], 1, 'c'), /null topic name/);
-  for (const version of [-1, 14, 1.5]) assert.throws(() => encodeMetadataResponse(version, [], [], -1, ''), /not supported/);
+  for (const version of [-1, 14, 1.5]) {assert.throws(() => encodeMetadataResponse(version, [], [], -1, ''), /not supported/);}
 });
 
 test('CreateTopics requests and responses cover classic and flexible versions', () => {
@@ -283,7 +283,7 @@ test('CreateTopics requests and responses cover classic and flexible versions', 
       assert.equal(response.readInt32(), 0);
       const topicConfigs = response.readCompactArray((topic) => {
         topic.readCompactString();
-        if (version >= 7) topic.readRawBytes(16);
+        if (version >= 7) {topic.readRawBytes(16);}
         topic.readInt16();
         topic.readCompactNullableString();
         topic.readInt32();
@@ -338,7 +338,7 @@ test('DeleteTopics request and response codecs cover name and topic ID variants'
     const result = decodeDeleteTopicsRequest(version, deleteTopicsRequest(version));
     assert.equal(result.topics.length, 1);
     assert.equal(result.topics[0].name, 'orders');
-    if (version >= 6) assert.equal(result.topics[0].topicId, topicId);
+    if (version >= 6) {assert.equal(result.topics[0].topicId, topicId);}
     assert.equal(result.timeoutMs, 1000);
     assert.ok(encodeDeleteTopicsResponse(version, [{
       name: version >= 6 ? null : 'orders', topicId, errorCode: 3, errorMessage: 'unknown',

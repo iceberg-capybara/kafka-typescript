@@ -4,7 +4,6 @@ import {
   fencedMemberEpoch,
   groupIdNotFound,
   groupMaxSizeReached,
-  inconsistentGroupProtocol,
   invalidGroupId,
   invalidRequest,
   policyViolation,
@@ -73,6 +72,247 @@ const storedDescriptionTopologyEpochUncertain = -2;
 const topologyDescriptionInitialRetryMs = 30_000;
 const topologyDescriptionMaxRetryMs = 60 * 60 * 1_000;
 
+function validateStreamsGroupMemberIdentity(
+  request: KafkaStreamsGroupHeartbeatRequest,
+  previous: StreamsGroupState | undefined,
+  previousMember: StreamsGroupMemberState | undefined,
+  staticReplacement: [string, StreamsGroupMemberState] | undefined,
+  joining: boolean,
+  maxSize: number,
+): number | null {
+  if (!joining && (!previousMember || !previousMember.metadata)) {
+    return previous ? unknownMemberId : groupIdNotFound;
+  }
+  if (joining && previousMember?.metadata && previousMember.metadata.instanceId !== request.instanceId) {
+    return fencedMemberEpoch;
+  }
+  if (joining && request.instanceId !== null && previousMember?.metadata?.instanceId === request.instanceId &&
+    previousMember.currentAssignment?.memberEpoch !== -2) {
+    return unreleasedInstanceId;
+  }
+  if (staticReplacement && staticReplacement[1].currentAssignment?.memberEpoch !== -2) {
+    return unreleasedInstanceId;
+  }
+  if (!previousMember && !staticReplacement && (previous?.members.size ?? 0) >= maxSize) {
+    return groupMaxSizeReached;
+  }
+  return null;
+}
+
+function validateStreamsGroupStaticInstance(
+  request: KafkaStreamsGroupHeartbeatRequest,
+  previous: StreamsGroupState | undefined,
+  joining: boolean,
+): number | null {
+  if (request.instanceId === null) {
+    return null;
+  }
+  const staticMember = [...(previous?.members.values() ?? [])]
+    .find((member) => member.metadata?.instanceId === request.instanceId);
+  if (staticMember && staticMember.metadata?.memberId !== request.memberId && !joining) {
+    return fencedInstanceId;
+  }
+  return null;
+}
+
+function validateStreamsGroupMemberEpoch(
+  request: KafkaStreamsGroupHeartbeatRequest,
+  previousMember: StreamsGroupMemberState | undefined,
+  joining: boolean,
+): number | null {
+  const previousEpoch = previousMember?.currentAssignment?.memberEpoch ?? 0;
+  if (!joining && request.memberEpoch > previousEpoch) {
+    return fencedMemberEpoch;
+  }
+  if (!joining && request.memberEpoch < previousEpoch &&
+    (request.memberEpoch !== previousMember?.currentAssignment?.previousMemberEpoch ||
+      !previousMember?.currentAssignment || !streamsOwnedTasksFitAssignment(request, previousMember.currentAssignment))) {
+    return fencedMemberEpoch;
+  }
+  return null;
+}
+
+function validateExistingStreamsGroupMemberHeartbeat(
+  request: KafkaStreamsGroupHeartbeatRequest,
+  previous: StreamsGroupState | undefined,
+  previousMember: StreamsGroupMemberState | undefined,
+  joining: boolean,
+  staticReplacement: [string, StreamsGroupMemberState] | undefined,
+  maxSize: number,
+): number | null {
+  return validateStreamsGroupMemberIdentity(request, previous, previousMember, staticReplacement, joining, maxSize) ??
+    validateStreamsGroupStaticInstance(request, previous, joining) ??
+    validateStreamsGroupMemberEpoch(request, previousMember, joining);
+}
+
+type StreamsGroupHeartbeatTarget = ReturnType<typeof computeStreamsGroupTargetAssignments>;
+type StreamsGroupHeartbeatUpdatePlan =
+  | { readonly errorCode: number; readonly writes?: never; readonly previousCurrentAssignment?: never }
+  | {
+    readonly errorCode: null;
+    readonly writes: StreamsGroupRecordWrite[];
+    readonly previousCurrentAssignment: StreamsGroupMemberAssignment | null | undefined;
+  };
+
+function applyStreamsGroupHeartbeatTopology(
+  request: KafkaStreamsGroupHeartbeatRequest,
+  joining: boolean,
+  next: StreamsGroupState,
+): number | null {
+  const existingTopology = next.topology;
+  if (request.topology) {
+    const topologyError = validateStreamsGroupTopology(request.topology);
+    if (topologyError !== 0) {
+      return topologyError;
+    }
+    if (existingTopology && request.topology.epoch < existingTopology.epoch) {
+      return fencedMemberEpoch;
+    }
+    if (existingTopology && request.topology.epoch === existingTopology.epoch &&
+      !streamsTopologyEqual(existingTopology, request.topology)) {
+      return invalidRequest;
+    }
+    next.topology = request.topology;
+  } else if (joining && !existingTopology) {
+    return invalidRequest;
+  }
+  return null;
+}
+
+function createStreamsGroupHeartbeatMemberMetadata(
+  request: KafkaStreamsGroupHeartbeatRequest,
+  clientId: string,
+  clientHost: string,
+  priorMetadata: KafkaStreamsGroupMemberMetadataRecord | null | undefined,
+  existingTopology: StreamsGroupState['topology'],
+): KafkaStreamsGroupMemberMetadataRecord {
+  let userEndpoint = priorMetadata?.userEndpoint ? { ...priorMetadata.userEndpoint } : null;
+  if (request.userEndpoint) {
+    userEndpoint = { ...request.userEndpoint };
+  }
+  return {
+    type: 'streams-group-member-metadata',
+    groupId: request.groupId,
+    memberId: request.memberId,
+    instanceId: request.instanceId ?? priorMetadata?.instanceId ?? null,
+    rackId: request.rackId ?? priorMetadata?.rackId ?? null,
+    clientId,
+    clientHost,
+    rebalanceTimeoutMs: request.rebalanceTimeoutMs === -1
+      ? priorMetadata?.rebalanceTimeoutMs ?? -1
+      : request.rebalanceTimeoutMs,
+    topologyEpoch: request.topology?.epoch ?? priorMetadata?.topologyEpoch ?? existingTopology?.epoch ?? -1,
+    processId: request.processId ?? priorMetadata?.processId ?? '',
+    userEndpoint,
+    clientTags: request.clientTags ? [...request.clientTags] : [...(priorMetadata?.clientTags ?? [])],
+  };
+}
+
+function hasStreamsGroupHeartbeatChanges(
+  next: StreamsGroupState,
+  target: StreamsGroupHeartbeatTarget,
+  memberAdded: boolean,
+  metadataChanged: boolean,
+  topologyChanged: boolean,
+  assignmentsChanged: boolean,
+): boolean {
+  return memberAdded || metadataChanged || topologyChanged || assignmentsChanged ||
+    next.validatedTopologyEpoch !== target.validatedTopologyEpoch || next.metadataHash !== target.metadataHash ||
+    next.groupEpoch > next.assignmentEpoch;
+}
+
+function applyStreamsGroupHeartbeatTarget(
+  next: StreamsGroupState,
+  previous: StreamsGroupState | undefined,
+  target: StreamsGroupHeartbeatTarget,
+  groupChanged: boolean,
+): number {
+  const targetAssignmentEpoch = groupChanged ? (previous?.groupEpoch ?? 0) + 1 : next.assignmentEpoch;
+  if (!groupChanged) {
+    return targetAssignmentEpoch;
+  }
+  next.groupEpoch = targetAssignmentEpoch;
+  next.assignmentEpoch = targetAssignmentEpoch;
+  next.assignmentTimestamp = BigInt(Date.now());
+  next.metadataHash = target.metadataHash;
+  next.validatedTopologyEpoch = target.validatedTopologyEpoch;
+  next.lastAssignmentConfigs = [{ key: 'streams.assignor.name', value: 'round-robin' }];
+  next.targetAssignments.clear();
+  for (const [memberId, assignment] of target.assignments) {
+    next.targetAssignments.set(memberId, {
+      type: 'streams-group-target-assignment',
+      ...assignment,
+    });
+  }
+  return targetAssignmentEpoch;
+}
+
+function createStreamsGroupHeartbeatRecordWrites(
+  request: KafkaStreamsGroupHeartbeatRequest,
+  next: StreamsGroupState,
+  target: StreamsGroupHeartbeatTarget,
+  memberMetadata: KafkaStreamsGroupMemberMetadataRecord,
+  updatedCurrentAssignment: StreamsGroupMemberAssignment,
+  staticReplacement: [string, StreamsGroupMemberState] | undefined,
+  groupChanged: boolean,
+  topologyChanged: boolean,
+  memberMetadataChanged: boolean,
+  currentAssignmentChanged: boolean,
+): StreamsGroupRecordWrite[] {
+  const writes: StreamsGroupRecordWrite[] = [];
+  if (staticReplacement) {
+    writes.push(
+      { key: { type: 'streams-group-member-metadata', groupId: request.groupId, memberId: staticReplacement[0] }, value: null },
+      { key: { type: 'streams-group-current-assignment', groupId: request.groupId, memberId: staticReplacement[0] }, value: null },
+      { key: { type: 'streams-group-target-assignment', groupId: request.groupId, memberId: staticReplacement[0] }, value: null },
+    );
+  }
+  if (groupChanged) {
+    writes.push({
+      key: { type: 'streams-group-metadata', groupId: request.groupId },
+      value: {
+        type: 'streams-group-metadata',
+        groupEpoch: next.groupEpoch,
+        metadataHash: next.metadataHash,
+        validatedTopologyEpoch: next.validatedTopologyEpoch,
+        lastAssignmentConfigs: next.lastAssignmentConfigs,
+        storedDescriptionTopologyEpoch: next.storedDescriptionTopologyEpoch,
+        failedDescriptionTopologyEpoch: next.failedDescriptionTopologyEpoch,
+      },
+    });
+    if (topologyChanged && next.topology) {
+      writes.push({
+        key: { type: 'streams-group-topology', groupId: request.groupId },
+        value: { type: 'streams-group-topology', topology: next.topology },
+      });
+    }
+  }
+  if (memberMetadataChanged) {
+    writes.push({
+      key: { type: 'streams-group-member-metadata', groupId: request.groupId, memberId: request.memberId },
+      value: memberMetadata,
+    });
+  }
+  if (groupChanged) {
+    writes.push({
+      key: { type: 'streams-group-target-assignment-metadata', groupId: request.groupId },
+      value: {
+        type: 'streams-group-target-assignment-metadata',
+        assignmentEpoch: next.assignmentEpoch,
+        assignmentTimestamp: next.assignmentTimestamp,
+      },
+    });
+    writes.push(...targetAssignmentRecordWrites(request.groupId, target.assignments));
+  }
+  if (currentAssignmentChanged) {
+    writes.push({
+      key: { type: 'streams-group-current-assignment', groupId: request.groupId, memberId: request.memberId },
+      value: updatedCurrentAssignment,
+    });
+  }
+  return writes;
+}
+
 export interface KafkaStreamsGroupCoordinatorContext {
   readonly logManager: KafkaLogManager;
   readonly streamsGroups: Map<string, StreamsGroupState>;
@@ -84,6 +324,7 @@ export interface KafkaStreamsGroupCoordinatorContext {
   readonly streamsGroupTopologyDescriptionPlugin: KafkaStreamsGroupTopologyDescriptionPlugin | undefined;
   readonly offsetsPartitions: () => readonly (KafkaPartitionLog | undefined)[];
   readonly hasConflictingGroupProtocol: (groupId: string) => boolean;
+  readonly emptyClassicGroupMetadataTombstone: (groupId: string) => Uint8Array | undefined;
   readonly isCoordinatorAvailable: (groupId: string) => boolean;
   readonly partitionFor: (groupId: string) => number;
   readonly withOffsetPartitionMutation: <T>(partition: number, operation: () => Promise<T>) => Promise<T>;
@@ -104,6 +345,98 @@ export interface KafkaStreamsGroupCoordinatorContext {
     retryDelayMs?: number,
   ) => void;
   readonly isPermanentTopologyDescriptionFailure: (cause: unknown) => boolean;
+}
+
+function assertStreamsGroupRecordType<K extends KafkaStreamsGroupRecordKey['type']>(
+  key: Extract<KafkaStreamsGroupRecordKey, { type: K }>,
+  value: ReturnType<typeof decodeStreamsGroupRecordValue>,
+): asserts value is Extract<ReturnType<typeof decodeStreamsGroupRecordValue>, { type: K }> {
+  if (value.type !== key.type) {
+    throw new KafkaProtocolError('Kafka streams group record value type does not match its key');
+  }
+}
+
+function deleteStreamsGroupRecordValue(key: KafkaStreamsGroupRecordKey, group: StreamsGroupState): void {
+  switch (key.type) {
+    case 'streams-group-member-metadata': {
+      const member = group.members.get(key.memberId);
+      if (member?.heartbeatTimer) {
+        clearTimeout(member.heartbeatTimer);
+      }
+      group.members.delete(key.memberId);
+      return;
+    }
+    case 'streams-group-current-assignment': {
+      const member = group.members.get(key.memberId);
+      if (member) {
+        member.currentAssignment = null;
+      }
+      return;
+    }
+    case 'streams-group-target-assignment':
+      group.targetAssignments.delete(key.memberId);
+      return;
+    case 'streams-group-target-assignment-metadata':
+      group.assignmentEpoch = 0;
+      group.assignmentTimestamp = 0n;
+      return;
+    case 'streams-group-topology':
+      group.topology = null;
+      return;
+    case 'streams-group-metadata':
+      group.groupEpoch = 0;
+      group.metadataHash = 0n;
+      group.validatedTopologyEpoch = -1;
+      group.lastAssignmentConfigs = null;
+      group.storedDescriptionTopologyEpoch = -1;
+      group.failedDescriptionTopologyEpoch = -1;
+      return;
+  }
+}
+
+function applyStreamsGroupRecordValue(
+  key: KafkaStreamsGroupRecordKey,
+  value: ReturnType<typeof decodeStreamsGroupRecordValue>,
+  group: StreamsGroupState,
+): void {
+  switch (key.type) {
+    case 'streams-group-metadata':
+      assertStreamsGroupRecordType(key, value);
+      group.groupEpoch = value.groupEpoch;
+      group.metadataHash = value.metadataHash;
+      group.validatedTopologyEpoch = value.validatedTopologyEpoch;
+      group.lastAssignmentConfigs = value.lastAssignmentConfigs;
+      group.storedDescriptionTopologyEpoch = value.storedDescriptionTopologyEpoch;
+      group.failedDescriptionTopologyEpoch = value.failedDescriptionTopologyEpoch;
+      return;
+    case 'streams-group-member-metadata': {
+      assertStreamsGroupRecordType(key, value);
+      const member = group.members.get(key.memberId) ?? newStreamsGroupMemberState();
+      member.metadata = value;
+      group.members.set(key.memberId, member);
+      return;
+    }
+    case 'streams-group-current-assignment': {
+      assertStreamsGroupRecordType(key, value);
+      const member = group.members.get(key.memberId) ?? newStreamsGroupMemberState();
+      member.currentAssignment = value;
+      group.members.set(key.memberId, member);
+      return;
+    }
+    case 'streams-group-target-assignment':
+      assertStreamsGroupRecordType(key, value);
+      group.targetAssignments.set(key.memberId, value);
+      return;
+    case 'streams-group-target-assignment-metadata':
+      assertStreamsGroupRecordType(key, value);
+      group.assignmentEpoch = value.assignmentEpoch;
+      group.assignmentTimestamp = value.assignmentTimestamp;
+      return;
+    case 'streams-group-topology':
+      assertStreamsGroupRecordType(key, value);
+      group.topology = value.topology;
+      return;
+  }
 }
 
 export class KafkaStreamsGroupCoordinator {
@@ -217,7 +550,7 @@ export class KafkaStreamsGroupCoordinator {
         return streamsHeartbeatError(coordinatorNotAvailable, request.memberId, request.memberEpoch);
       }
       if (this.context.hasConflictingGroupProtocol(request.groupId)) {
-        return streamsHeartbeatError(inconsistentGroupProtocol, request.memberId, request.memberEpoch);
+        return streamsHeartbeatError(groupIdNotFound, request.memberId, request.memberEpoch);
       }
       if (request.memberEpoch === -1 || request.memberEpoch === -2) {
         return this.leaveStreamsGroupHeartbeat(apiVersion, request, partition);
@@ -415,6 +748,99 @@ export class KafkaStreamsGroupCoordinator {
     };
   }
 
+  private async computeStreamsGroupHeartbeatTarget(
+    next: StreamsGroupState,
+  ): Promise<StreamsGroupHeartbeatTarget | number> {
+    const internalTopicsResult = next.topology
+      ? await this.configureStreamsInternalTopics(next.topology)
+      : 'pending';
+    if (internalTopicsResult === 'too-many') {
+      return policyViolation;
+    }
+    const computedTarget = computeStreamsGroupTargetAssignments(next, this.logManager);
+    if (internalTopicsResult === 'ready') {
+      return computedTarget;
+    }
+    return {
+      ...computedTarget,
+      assignments: new Map([...next.members]
+        .filter(([, streamMember]) => streamMember.metadata !== null)
+        .map(([memberId]) => [memberId, { activeTasks: [], standbyTasks: [], warmupTasks: [] }])),
+      validatedTopologyEpoch: -1,
+    };
+  }
+
+  private async prepareStreamsGroupHeartbeatUpdate(
+    request: KafkaStreamsGroupHeartbeatRequest,
+    clientId: string,
+    clientHost: string,
+    previous: StreamsGroupState | undefined,
+    previousMember: StreamsGroupMemberState | undefined,
+    staticReplacement: [string, StreamsGroupMemberState] | undefined,
+    next: StreamsGroupState,
+    existingTopology: StreamsGroupState['topology'],
+  ): Promise<StreamsGroupHeartbeatUpdatePlan> {
+    const priorMetadata = previousMember?.metadata ?? staticReplacement?.[1].metadata;
+    const memberMetadata = createStreamsGroupHeartbeatMemberMetadata(
+      request,
+      clientId,
+      clientHost,
+      priorMetadata,
+      existingTopology,
+    );
+    const member = next.members.get(request.memberId) ?? newStreamsGroupMemberState();
+    const memberMetadataChanged = !member.metadata || !streamsMemberMetadataEqual(member.metadata, memberMetadata);
+    member.metadata = memberMetadata;
+    next.members.set(request.memberId, member);
+
+    const targetResult = await this.computeStreamsGroupHeartbeatTarget(next);
+    if (typeof targetResult === 'number') {
+      return { errorCode: targetResult };
+    }
+    const target = targetResult;
+    const assignmentsChanged = !streamsTargetAssignmentsEqual(next.targetAssignments, target.assignments);
+    const topologyChanged = !streamsTopologyEqual(existingTopology, next.topology);
+    const memberAdded = !previousMember?.metadata;
+    const metadataChanged = memberMetadataChanged || memberAdded;
+    const groupChanged = hasStreamsGroupHeartbeatChanges(
+      next,
+      target,
+      memberAdded,
+      metadataChanged,
+      topologyChanged,
+      assignmentsChanged,
+    );
+    const previousCurrentAssignment = previousMember?.currentAssignment ?? staticReplacement?.[1].currentAssignment;
+    const targetAssignmentEpoch = applyStreamsGroupHeartbeatTarget(next, previous, target, groupChanged);
+    const updatedCurrentAssignment = reconcileStreamsCurrentAssignment(
+      next.members.get(request.memberId)?.currentAssignment ?? null,
+      target.assignments.get(request.memberId) ?? emptyStreamsGroupTargetAssignment(),
+      targetAssignmentEpoch,
+      collectStreamsCurrentActiveTaskOwners(next),
+      streamsOwnedTasksFromHeartbeat(request),
+    );
+    if (!updatedCurrentAssignment) {
+      return { errorCode: fencedMemberEpoch };
+    }
+    const currentAssignmentChanged = !streamsCurrentAssignmentsEqual(
+      next.members.get(request.memberId)?.currentAssignment,
+      updatedCurrentAssignment,
+    );
+    const writes = createStreamsGroupHeartbeatRecordWrites(
+      request,
+      next,
+      target,
+      memberMetadata,
+      updatedCurrentAssignment,
+      staticReplacement,
+      groupChanged,
+      topologyChanged,
+      memberMetadataChanged,
+      currentAssignmentChanged,
+    );
+    return { errorCode: null, writes, previousCurrentAssignment };
+  }
+
   async updateStreamsGroupHeartbeat(
     apiVersion: number,
     request: KafkaStreamsGroupHeartbeatRequest,
@@ -425,41 +851,20 @@ export class KafkaStreamsGroupCoordinator {
     const previous = this.streamsGroups.get(request.groupId);
     const previousMember = previous?.members.get(request.memberId);
     const joining = request.memberEpoch === 0;
-    if (!joining && (!previousMember || !previousMember.metadata)) {
-      return streamsHeartbeatError(previous ? unknownMemberId : groupIdNotFound, request.memberId, request.memberEpoch);
-    }
-    if (joining && previousMember?.metadata && previousMember.metadata.instanceId !== request.instanceId) {
-      return streamsHeartbeatError(fencedMemberEpoch, request.memberId, request.memberEpoch);
-    }
-    if (joining && request.instanceId !== null && previousMember?.metadata?.instanceId === request.instanceId &&
-      previousMember.currentAssignment?.memberEpoch !== -2) {
-      return streamsHeartbeatError(unreleasedInstanceId, request.memberId, request.memberEpoch);
-    }
     const staticReplacement = joining && request.instanceId !== null
       ? [...(previous?.members.entries() ?? [])].find(([memberId, member]) =>
         memberId !== request.memberId && member.metadata?.instanceId === request.instanceId)
       : undefined;
-    if (staticReplacement && staticReplacement[1].currentAssignment?.memberEpoch !== -2) {
-      return streamsHeartbeatError(unreleasedInstanceId, request.memberId, request.memberEpoch);
-    }
-    if (!previousMember && !staticReplacement && (previous?.members.size ?? 0) >= this.streamsGroupMaxSize) {
-      return streamsHeartbeatError(groupMaxSizeReached, request.memberId, request.memberEpoch);
-    }
-    if (request.instanceId !== null) {
-      const staticMember = [...(previous?.members.values() ?? [])]
-        .find((member) => member.metadata?.instanceId === request.instanceId);
-      if (staticMember && staticMember.metadata?.memberId !== request.memberId && !joining) {
-        return streamsHeartbeatError(fencedInstanceId, request.memberId, request.memberEpoch);
-      }
-    }
-    const previousEpoch = previousMember?.currentAssignment?.memberEpoch ?? 0;
-    if (!joining && request.memberEpoch > previousEpoch) {
-      return streamsHeartbeatError(fencedMemberEpoch, request.memberId, request.memberEpoch);
-    }
-    if (!joining && request.memberEpoch < previousEpoch &&
-      (request.memberEpoch !== previousMember?.currentAssignment?.previousMemberEpoch ||
-        !previousMember?.currentAssignment || !streamsOwnedTasksFitAssignment(request, previousMember.currentAssignment))) {
-      return streamsHeartbeatError(fencedMemberEpoch, request.memberId, request.memberEpoch);
+    const validationError = validateExistingStreamsGroupMemberHeartbeat(
+      request,
+      previous,
+      previousMember,
+      joining,
+      staticReplacement,
+      this.streamsGroupMaxSize,
+    );
+    if (validationError !== null) {
+      return streamsHeartbeatError(validationError, request.memberId, request.memberEpoch);
     }
 
     const next = previous ? cloneStreamsGroupState(previous) : newStreamsGroupState(request.groupId);
@@ -475,158 +880,25 @@ export class KafkaStreamsGroupCoordinator {
       });
     }
     const existingTopology = next.topology;
-    if (request.topology) {
-      const topologyError = validateStreamsGroupTopology(request.topology);
-      if (topologyError !== 0) {
-        return streamsHeartbeatError(topologyError, request.memberId, request.memberEpoch);
-      }
-      if (existingTopology && request.topology.epoch < existingTopology.epoch) {
-        return streamsHeartbeatError(fencedMemberEpoch, request.memberId, request.memberEpoch);
-      }
-      if (existingTopology && request.topology.epoch === existingTopology.epoch &&
-        !streamsTopologyEqual(existingTopology, request.topology)) {
-        return streamsHeartbeatError(invalidRequest, request.memberId, request.memberEpoch);
-      }
-      next.topology = request.topology;
-    } else if (joining && !existingTopology) {
-      return streamsHeartbeatError(invalidRequest, request.memberId, request.memberEpoch);
+    const topologyError = applyStreamsGroupHeartbeatTopology(request, joining, next);
+    if (topologyError !== null) {
+      return streamsHeartbeatError(topologyError, request.memberId, request.memberEpoch);
     }
 
-    const priorMetadata = previousMember?.metadata ?? staticReplacement?.[1].metadata;
-    const memberMetadata: KafkaStreamsGroupMemberMetadataRecord = {
-      type: 'streams-group-member-metadata',
-      groupId: request.groupId,
-      memberId: request.memberId,
-      instanceId: request.instanceId ?? priorMetadata?.instanceId ?? null,
-      rackId: request.rackId ?? priorMetadata?.rackId ?? null,
+    const updatePlan = await this.prepareStreamsGroupHeartbeatUpdate(
+      request,
       clientId,
       clientHost,
-      rebalanceTimeoutMs: request.rebalanceTimeoutMs === -1
-        ? priorMetadata?.rebalanceTimeoutMs ?? -1
-        : request.rebalanceTimeoutMs,
-      topologyEpoch: request.topology?.epoch ?? priorMetadata?.topologyEpoch ?? existingTopology?.epoch ?? -1,
-      processId: request.processId ?? priorMetadata?.processId ?? '',
-      userEndpoint: request.userEndpoint
-        ? { ...request.userEndpoint }
-        : priorMetadata?.userEndpoint ? { ...priorMetadata.userEndpoint } : null,
-      clientTags: request.clientTags ? [...request.clientTags] : [...(priorMetadata?.clientTags ?? [])],
-    };
-    const member = next.members.get(request.memberId) ?? newStreamsGroupMemberState();
-    const memberMetadataChanged = !member.metadata || !streamsMemberMetadataEqual(member.metadata, memberMetadata);
-    member.metadata = memberMetadata;
-    next.members.set(request.memberId, member);
-
-    const internalTopicsResult = next.topology
-      ? await this.configureStreamsInternalTopics(next.topology)
-      : 'pending';
-    if (internalTopicsResult === 'too-many') {
-      return streamsHeartbeatError(policyViolation, request.memberId, request.memberEpoch);
-    }
-    const internalTopicsReady = internalTopicsResult === 'ready';
-    const computedTarget = computeStreamsGroupTargetAssignments(next, this.logManager);
-    const target = internalTopicsReady
-      ? computedTarget
-      : {
-        ...computedTarget,
-        assignments: new Map([...next.members]
-          .filter(([, streamMember]) => streamMember.metadata !== null)
-          .map(([memberId]) => [memberId, { activeTasks: [], standbyTasks: [], warmupTasks: [] }])),
-        validatedTopologyEpoch: -1,
-      };
-    const assignmentsChanged = !streamsTargetAssignmentsEqual(next.targetAssignments, target.assignments);
-    const topologyChanged = !streamsTopologyEqual(existingTopology, next.topology);
-    const memberAdded = !previousMember?.metadata;
-    const metadataChanged = memberMetadataChanged || memberAdded;
-    const groupChanged = memberAdded || metadataChanged || topologyChanged || assignmentsChanged ||
-      next.validatedTopologyEpoch !== target.validatedTopologyEpoch || next.metadataHash !== target.metadataHash ||
-      next.groupEpoch > next.assignmentEpoch;
-    const previousCurrentAssignment = previousMember?.currentAssignment ?? staticReplacement?.[1].currentAssignment;
-    const targetAssignmentEpoch = groupChanged ? (previous?.groupEpoch ?? 0) + 1 : next.assignmentEpoch;
-    if (groupChanged) {
-      next.groupEpoch = targetAssignmentEpoch;
-      next.assignmentEpoch = targetAssignmentEpoch;
-      next.assignmentTimestamp = BigInt(Date.now());
-      next.metadataHash = target.metadataHash;
-      next.validatedTopologyEpoch = target.validatedTopologyEpoch;
-      next.lastAssignmentConfigs = [{ key: 'streams.assignor.name', value: 'round-robin' }];
-      next.targetAssignments.clear();
-      for (const [memberId, assignment] of target.assignments) {
-        next.targetAssignments.set(memberId, {
-          type: 'streams-group-target-assignment',
-          ...assignment,
-        });
-      }
-    }
-
-    const currentOwners = collectStreamsCurrentActiveTaskOwners(next);
-    const ownedTasks = streamsOwnedTasksFromHeartbeat(request);
-    const updatedCurrentAssignment = reconcileStreamsCurrentAssignment(
-      next.members.get(request.memberId)?.currentAssignment ?? null,
-      target.assignments.get(request.memberId) ?? emptyStreamsGroupTargetAssignment(),
-      targetAssignmentEpoch,
-      currentOwners,
-      ownedTasks,
+      previous,
+      previousMember,
+      staticReplacement,
+      next,
+      existingTopology,
     );
-    if (!updatedCurrentAssignment) {
-      return streamsHeartbeatError(fencedMemberEpoch, request.memberId, request.memberEpoch);
+    if (updatePlan.errorCode !== null) {
+      return streamsHeartbeatError(updatePlan.errorCode, request.memberId, request.memberEpoch);
     }
-    const currentAssignmentChanged = !streamsCurrentAssignmentsEqual(
-      next.members.get(request.memberId)?.currentAssignment,
-      updatedCurrentAssignment,
-    );
-    const writes: StreamsGroupRecordWrite[] = [];
-    if (staticReplacement) {
-      writes.push(
-        { key: { type: 'streams-group-member-metadata', groupId: request.groupId, memberId: staticReplacement[0] }, value: null },
-        { key: { type: 'streams-group-current-assignment', groupId: request.groupId, memberId: staticReplacement[0] }, value: null },
-        { key: { type: 'streams-group-target-assignment', groupId: request.groupId, memberId: staticReplacement[0] }, value: null },
-      );
-    }
-    if (groupChanged) {
-      writes.push({
-        key: { type: 'streams-group-metadata', groupId: request.groupId },
-        value: {
-          type: 'streams-group-metadata',
-          groupEpoch: next.groupEpoch,
-          metadataHash: next.metadataHash,
-          validatedTopologyEpoch: next.validatedTopologyEpoch,
-          lastAssignmentConfigs: next.lastAssignmentConfigs,
-          storedDescriptionTopologyEpoch: next.storedDescriptionTopologyEpoch,
-          failedDescriptionTopologyEpoch: next.failedDescriptionTopologyEpoch,
-        },
-      });
-      if (topologyChanged && next.topology) {
-        writes.push({
-          key: { type: 'streams-group-topology', groupId: request.groupId },
-          value: { type: 'streams-group-topology', topology: next.topology },
-        });
-      }
-    }
-    if (memberMetadataChanged) {
-      writes.push({
-        key: { type: 'streams-group-member-metadata', groupId: request.groupId, memberId: request.memberId },
-        value: memberMetadata,
-      });
-    }
-    if (groupChanged) {
-      writes.push({
-        key: { type: 'streams-group-target-assignment-metadata', groupId: request.groupId },
-        value: {
-          type: 'streams-group-target-assignment-metadata',
-          assignmentEpoch: next.assignmentEpoch,
-          assignmentTimestamp: next.assignmentTimestamp,
-        },
-      });
-      for (const write of targetAssignmentRecordWrites(request.groupId, target.assignments)) {
-        writes.push(write);
-      }
-    }
-    if (currentAssignmentChanged) {
-      writes.push({
-        key: { type: 'streams-group-current-assignment', groupId: request.groupId, memberId: request.memberId },
-        value: updatedCurrentAssignment,
-      });
-    }
+    const { writes, previousCurrentAssignment } = updatePlan;
     if (writes.length === 0) {
       const existingMember = this.streamsGroups.get(request.groupId)?.members.get(request.memberId);
       if (existingMember) {
@@ -764,11 +1036,20 @@ export class KafkaStreamsGroupCoordinator {
     }
     try {
       const timestamp = Date.now();
-      const batch = encodeRecordBatch(writes.map(({ key, value }) => ({
-        key: encodeStreamsGroupRecordKey(key),
-        value: value === null ? null : encodeStreamsGroupRecordValue(value),
-        timestamp,
-      })), this.logManager.maxBatchBytes);
+      const joiningGroupIds = new Set(writes.flatMap(({ key, value }) =>
+        key.type === 'streams-group-member-metadata' && value !== null ? [key.groupId] : []));
+      const classicGroupTombstones = [...joiningGroupIds].flatMap((groupId) => {
+        const key = this.context.emptyClassicGroupMetadataTombstone(groupId);
+        return key ? [{ key, value: null, timestamp }] : [];
+      });
+      const batch = encodeRecordBatch([
+        ...classicGroupTombstones,
+        ...writes.map(({ key, value }) => ({
+          key: encodeStreamsGroupRecordKey(key),
+          value: value === null ? null : encodeStreamsGroupRecordValue(value),
+          timestamp,
+        })),
+      ], this.logManager.maxBatchBytes);
       await this.appendOffsetLogBatch(partition, offsetLog, batch);
       await this.refreshOffsetLogPartition(partition);
       return true;
@@ -1029,16 +1310,19 @@ export class KafkaStreamsGroupCoordinator {
           .filter((member): member is StreamsGroupMemberState & { metadata: KafkaStreamsGroupMemberMetadataRecord } =>
             member.metadata !== null)
           .sort((left, right) => compareKafkaStrings(left.metadata.memberId, right.metadata.memberId));
-        const groupState = members.length === 0
-          ? 'Empty'
-          : group.topology === null || group.topology.epoch !== group.validatedTopologyEpoch
-            ? 'NotReady'
-            : group.groupEpoch > group.assignmentEpoch
-              ? 'Assigning'
-              : members.some((member) => member.currentAssignment?.state !== 1 ||
-                member.currentAssignment.memberEpoch !== group.assignmentEpoch)
-                ? 'Reconciling'
-                : 'Stable';
+        let groupState: string;
+        if (members.length === 0) {
+          groupState = 'Empty';
+        } else if (group.topology === null || group.topology.epoch !== group.validatedTopologyEpoch) {
+          groupState = 'NotReady';
+        } else if (group.groupEpoch > group.assignmentEpoch) {
+          groupState = 'Assigning';
+        } else if (members.some((member) => member.currentAssignment?.state !== 1 ||
+          member.currentAssignment.memberEpoch !== group.assignmentEpoch)) {
+          groupState = 'Reconciling';
+        } else {
+          groupState = 'Stable';
+        }
         const assignorName = group.lastAssignmentConfigs?.find(({ key }) => key === 'streams.assignor.name')?.value ??
           'round-robin';
         return {
@@ -1115,94 +1399,10 @@ export class KafkaStreamsGroupCoordinator {
       this.streamsGroups.set(key.groupId, group);
     }
     if (bytes === null) {
-      switch (key.type) {
-        case 'streams-group-member-metadata': {
-          const member = group.members.get(key.memberId);
-          if (member?.heartbeatTimer) {
-            clearTimeout(member.heartbeatTimer);
-          }
-          group.members.delete(key.memberId);
-          break;
-        }
-        case 'streams-group-current-assignment': {
-          const member = group.members.get(key.memberId);
-          if (member) {
-            member.currentAssignment = null;
-          }
-          break;
-        }
-        case 'streams-group-target-assignment':
-          group.targetAssignments.delete(key.memberId);
-          break;
-        case 'streams-group-target-assignment-metadata':
-          group.assignmentEpoch = 0;
-          group.assignmentTimestamp = 0n;
-          break;
-        case 'streams-group-topology':
-          group.topology = null;
-          break;
-        case 'streams-group-metadata':
-          group.groupEpoch = 0;
-          group.metadataHash = 0n;
-          group.validatedTopologyEpoch = -1;
-          group.lastAssignmentConfigs = null;
-          group.storedDescriptionTopologyEpoch = -1;
-          group.failedDescriptionTopologyEpoch = -1;
-          break;
-      }
+      deleteStreamsGroupRecordValue(key, group);
       return;
     }
-    const value = decodeStreamsGroupRecordValue(key, bytes);
-    switch (key.type) {
-      case 'streams-group-metadata':
-        if (value.type !== key.type) {
-          throw new KafkaProtocolError('Kafka streams group record value type does not match its key');
-        }
-        group.groupEpoch = value.groupEpoch;
-        group.metadataHash = value.metadataHash;
-        group.validatedTopologyEpoch = value.validatedTopologyEpoch;
-        group.lastAssignmentConfigs = value.lastAssignmentConfigs;
-        group.storedDescriptionTopologyEpoch = value.storedDescriptionTopologyEpoch;
-        group.failedDescriptionTopologyEpoch = value.failedDescriptionTopologyEpoch;
-        break;
-      case 'streams-group-member-metadata': {
-        if (value.type !== key.type) {
-          throw new KafkaProtocolError('Kafka streams group record value type does not match its key');
-        }
-        const member = group.members.get(key.memberId) ?? newStreamsGroupMemberState();
-        member.metadata = value;
-        group.members.set(key.memberId, member);
-        break;
-      }
-      case 'streams-group-current-assignment': {
-        if (value.type !== key.type) {
-          throw new KafkaProtocolError('Kafka streams group record value type does not match its key');
-        }
-        const member = group.members.get(key.memberId) ?? newStreamsGroupMemberState();
-        member.currentAssignment = value;
-        group.members.set(key.memberId, member);
-        break;
-      }
-      case 'streams-group-target-assignment':
-        if (value.type !== key.type) {
-          throw new KafkaProtocolError('Kafka streams group record value type does not match its key');
-        }
-        group.targetAssignments.set(key.memberId, value);
-        break;
-      case 'streams-group-target-assignment-metadata':
-        if (value.type !== key.type) {
-          throw new KafkaProtocolError('Kafka streams group record value type does not match its key');
-        }
-        group.assignmentEpoch = value.assignmentEpoch;
-        group.assignmentTimestamp = value.assignmentTimestamp;
-        break;
-      case 'streams-group-topology':
-        if (value.type !== key.type) {
-          throw new KafkaProtocolError('Kafka streams group record value type does not match its key');
-        }
-        group.topology = value.topology;
-        break;
-    }
+    applyStreamsGroupRecordValue(key, decodeStreamsGroupRecordValue(key, bytes), group);
   }
 
   private hasConflictingGroupProtocol(groupId: string): boolean {

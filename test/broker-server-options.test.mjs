@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { TLSSocket } from 'node:tls';
 import test from 'node:test';
-import { KafkaBrokerServer } from '../dist/broker/server.js';
+import { createTestBrokerServer } from './fixtures/broker-test-harness.mjs';
 import { KafkaBrokerError } from '../dist/errors.js';
 import { createKafkaSaslSession } from '../dist/broker/scram-authenticator.js';
 import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
@@ -160,21 +160,21 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
   ];
 
   for (const [options, message] of invalidOptions) {
-    assert.throws(() => new KafkaBrokerServer({ ...base, ...options }), message);
+    assert.throws(() => createTestBrokerServer({ ...base, ...options }), message);
   }
 });
 
 test('broker derives per-IP buffer budgets to fit a maximum request and response', () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   assert.equal(server.maxBufferedRequestBytesPerIp, (100 * 1024 * 1024 + 4) * 2 + 2_048);
   assert.equal(server.maxBufferedResponseBytesPerIp, 200 * 1024 * 1024);
 });
 
 test('broker server defaults to loopback and allows authenticated remote listeners', () => {
-  const local = new KafkaBrokerServer(base);
+  const local = createTestBrokerServer(base);
   assert.equal(local.host, '127.0.0.1');
 
-  const remote = new KafkaBrokerServer({
+  const remote = createTestBrokerServer({
     ...base,
     host: '0.0.0.0',
     saslMechanisms: ['SCRAM-SHA-256'],
@@ -184,7 +184,7 @@ test('broker server defaults to loopback and allows authenticated remote listene
   });
   assert.equal(remote.host, '0.0.0.0');
 
-  const mutualTls = new KafkaBrokerServer({
+  const mutualTls = createTestBrokerServer({
     ...base,
     host: '::',
     tls: {
@@ -199,13 +199,13 @@ test('broker server defaults to loopback and allows authenticated remote listene
 });
 
 test('broker startup requires controller mutual TLS on loopback', async () => {
-  const broker = new KafkaBrokerServer(base);
+  const broker = createTestBrokerServer(base);
   await assert.rejects(broker.start(), /controller listeners require mutual TLS with a trusted CA/u);
   await broker.close();
 });
 
 test('broker server accepts PLAIN with a callback and broker TLS', () => {
-  const server = new KafkaBrokerServer({
+  const server = createTestBrokerServer({
     ...base,
     tls: { key: 'test-private-key', cert: 'test-certificate' },
     controllerTls: {
@@ -219,7 +219,7 @@ test('broker server accepts PLAIN with a callback and broker TLS', () => {
 });
 
 test('broker server accepts OAUTHBEARER with a validator and broker TLS', () => {
-  const server = new KafkaBrokerServer({
+  const server = createTestBrokerServer({
     ...base,
     tls: { key: 'test-private-key', cert: 'test-certificate' },
     controllerTls: {
@@ -234,7 +234,7 @@ test('broker server accepts OAUTHBEARER with a validator and broker TLS', () => 
 });
 
 test('broker server requires trusted controller certificates when broker authentication is enabled', () => {
-  const server = new KafkaBrokerServer({
+  const server = createTestBrokerServer({
     ...base,
     saslMechanisms: ['SCRAM-SHA-256'],
     controllerTls: {
@@ -245,7 +245,7 @@ test('broker server requires trusted controller certificates when broker authent
 });
 
 test('broker server accepts verified TLS client certificates with a principal mapper', () => {
-  const server = new KafkaBrokerServer({
+  const server = createTestBrokerServer({
     ...base,
     tls: { key: 'test-private-key', cert: 'test-certificate', ca: 'client-ca', requestCert: true },
     tlsClientPrincipalMapper: ({ subject }) => `User:${subject.CN}`,
@@ -255,7 +255,7 @@ test('broker server accepts verified TLS client certificates with a principal ma
 
 test('broker maps an authorized TLS client certificate to its Kafka principal', async () => {
   let mapped;
-  const server = new KafkaBrokerServer({
+  const server = createTestBrokerServer({
     ...base,
     tls: { key: 'test-private-key', cert: 'test-certificate', ca: 'client-ca', requestCert: true },
     tlsClientPrincipalMapper: async (certificate, clientHost) => {
@@ -284,20 +284,20 @@ test('broker maps an authorized TLS client certificate to its Kafka principal', 
 });
 
 test('broker server shares an in-flight close operation', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const firstClose = server.close();
   assert.equal(server.close(), firstClose);
   await firstClose;
 });
 
 test('broker server refuses to start after shutdown begins', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   server.closing = true;
   await assert.rejects(server.startServer(), /already started/u);
 });
 
 test('broker server response writes settle across socket lifecycle outcomes', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const frame = Buffer.from([1, 2, 3]);
   await server.writeResponse({ destroyed: true }, frame);
 
@@ -341,7 +341,7 @@ test('broker server response writes settle across socket lifecycle outcomes', as
   thrown.write = () => { throw expectedError; };
   await assert.rejects(server.writeResponse(thrown, frame), expectedError);
 
-  const timeoutServer = new KafkaBrokerServer({ ...base, responseWriteTimeoutMs: 10 });
+  const timeoutServer = createTestBrokerServer({ ...base, responseWriteTimeoutMs: 10 });
   const stalled = new EventEmitter();
   stalled.destroyed = false;
   stalled.write = () => false;
@@ -354,7 +354,7 @@ test('broker server response writes settle across socket lifecycle outcomes', as
 });
 
 test('broker server omits ACL operations and token HMAC when those features are disabled', () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   assert.equal(server.clusterAuthorizedOperations('User:alice', '127.0.0.1'), -0x8000_0000);
   assert.equal(server.groupAuthorizedOperations('User:alice', '127.0.0.1', 'orders'), -0x8000_0000);
   assert.equal(server.isAuthorizedByResourceType('User:alice', '127.0.0.1', kafkaAclResourceTypes.cluster,
@@ -363,7 +363,7 @@ test('broker server omits ACL operations and token HMAC when those features are 
 });
 
 test('broker lifecycle endpoint discovery skips missing controller endpoints', () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const logManager = {
     storageIdentity: {
       controllerEndpoint: { name: 'CONTROLLER' },
@@ -374,7 +374,7 @@ test('broker lifecycle endpoint discovery skips missing controller endpoints', (
 });
 
 test('broker dispatch rejects unsupported APIs, versions, listeners, and unauthenticated requests', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const run = (apiKey, apiVersion = 0, listener = 'broker', session = createKafkaSaslSession()) =>
     server.dispatch({
       apiKey,
@@ -403,7 +403,7 @@ test('broker dispatch rejects unsupported APIs, versions, listeners, and unauthe
 });
 
 test('ApiVersions dispatch validates client identity and v5 rebootstrap coordinates', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const logManager = {
     clusterId: 'cluster-a',
     getApiVersionsFeatureState: () => undefined,
@@ -411,9 +411,9 @@ test('ApiVersions dispatch validates client identity and v5 rebootstrap coordina
   Object.defineProperty(server, 'requireLogManager', { value: () => logManager });
 
   const requestBody = (version, { name = 'test-client', softwareVersion = '1.0', clusterId = null, nodeId = -1 } = {}) => {
-    if (version < 3) return new Uint8Array();
+    if (version < 3) {return new Uint8Array();}
     const encoder = new KafkaEncoder().writeCompactString(name).writeCompactString(softwareVersion);
-    if (version >= 5) encoder.writeCompactNullableString(clusterId).writeInt32(nodeId);
+    if (version >= 5) {encoder.writeCompactNullableString(clusterId).writeInt32(nodeId);}
     return encoder.writeTaggedFields().toUint8Array();
   };
   const dispatch = async (version, identity) => {
@@ -439,7 +439,7 @@ test('ApiVersions dispatch validates client identity and v5 rebootstrap coordina
 });
 
 test('controller dispatch forwards leader election and partition reassignment requests', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const calls = [];
   Object.defineProperty(server, 'controller', {
     value: {
@@ -477,7 +477,7 @@ test('controller dispatch forwards leader election and partition reassignment re
 
 test('broker dispatch returns authorization and controller errors before group or ACL work', async () => {
   const session = createKafkaSaslSession();
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   Object.defineProperty(server, 'isAuthorized', { configurable: true, value: () => false });
   const dispatch = (apiKey, apiVersion, body, listener = 'broker') => server.dispatch({
     apiKey,
@@ -524,7 +524,7 @@ test('broker dispatch returns authorization and controller errors before group o
 });
 
 test('DescribeLogDirs filters requested partitions against log directory views', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   Object.defineProperty(server, 'requireLogManager', {
     value: () => ({
       getLogDirectoryViews: () => [{
@@ -559,7 +559,7 @@ test('DescribeLogDirs filters requested partitions against log directory views',
 });
 
 test('Produce rejects auto-creation when the client can write but cannot create topics', async () => {
-  const server = new KafkaBrokerServer({ ...base, autoCreateTopics: true });
+  const server = createTestBrokerServer({ ...base, autoCreateTopics: true });
   Object.defineProperty(server, 'requireLogManager', {
     value: () => ({
       getTopicId: () => undefined,
@@ -590,7 +590,7 @@ test('Produce rejects auto-creation when the client can write but cannot create 
 });
 
 test('topic authorized operations reports only granted topic permissions', () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   assert.equal(server.topicAuthorizedOperations('User:test', '127.0.0.1', 'orders', []), -0x8000_0000);
   const checked = [];
   Object.defineProperty(server, 'aclAuthorizer', {
@@ -611,7 +611,7 @@ test('topic authorized operations reports only granted topic permissions', () =>
 });
 
 test('OffsetFetch fills requested partitions missing from the coordinator result', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const calls = [];
   Object.defineProperty(server, 'requireLogManager', { value: () => ({}) });
   Object.defineProperty(server, 'requireGroupCoordinator', {
@@ -660,7 +660,7 @@ test('OffsetFetch fills requested partitions missing from the coordinator result
 });
 
 test('group authorization denials short-circuit Heartbeat and streams topology updates', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   Object.defineProperty(server, 'isAuthorized', { value: () => false });
   Object.defineProperty(server, 'requireGroupCoordinator', {
     value: () => { throw new Error('authorization failure must return before coordinator access'); },
@@ -691,7 +691,7 @@ test('group authorization denials short-circuit Heartbeat and streams topology u
 });
 
 test('broker quota and ACL administration forwards requests to the controller endpoint', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const calls = [];
   Object.defineProperty(server, 'isAuthorized', { value: () => true });
   Object.defineProperty(server, 'controller', {
@@ -756,7 +756,7 @@ test('broker quota and ACL administration forwards requests to the controller en
 });
 
 test('AlterClientQuotas validates DNS entities, duplicate keys, and quota values', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   Object.defineProperty(server, 'isAuthorized', { value: () => true });
   Object.defineProperty(server, 'controller', {
     value: { isLeader: true, leaderId: 1, hasCurrentMetadataLeader: true },
@@ -834,18 +834,18 @@ test('AlterClientQuotas reports authorization, controller, timeout, and storage 
   createKafkaSaslSession(), { throttleTimeMs: 0, awaitedWaitMs: 0 });
   const responseFor = async (server) => decodeAlterClientQuotasResponse(1, await dispatch(server));
 
-  const denied = new KafkaBrokerServer(base);
+  const denied = createTestBrokerServer(base);
   Object.defineProperty(denied, 'isAuthorized', { value: () => false });
   assert.equal((await responseFor(denied)).entries[0]?.errorCode, 31);
 
-  const notController = new KafkaBrokerServer(base);
+  const notController = createTestBrokerServer(base);
   Object.defineProperty(notController, 'isAuthorized', { value: () => true });
   Object.defineProperty(notController, 'controller', {
     value: { isLeader: false, leaderId: -1, hasCurrentMetadataLeader: false },
   });
   assert.equal((await responseFor(notController)).entries[0]?.errorCode, 41);
 
-  const timeout = new KafkaBrokerServer(base);
+  const timeout = createTestBrokerServer(base);
   Object.defineProperty(timeout, 'isAuthorized', { value: () => true });
   Object.defineProperty(timeout, 'controller', {
     value: { isLeader: true, leaderId: 1, hasCurrentMetadataLeader: true },
@@ -857,7 +857,7 @@ test('AlterClientQuotas reports authorization, controller, timeout, and storage 
   assert.equal(timedOut?.errorCode, 7);
   assert.match(timedOut?.errorMessage ?? '', /Timed out/u);
 
-  const storageFailure = new KafkaBrokerServer(base);
+  const storageFailure = createTestBrokerServer(base);
   Object.defineProperty(storageFailure, 'isAuthorized', { value: () => true });
   Object.defineProperty(storageFailure, 'controller', {
     value: { isLeader: true, leaderId: 1, hasCurrentMetadataLeader: true },
@@ -881,7 +881,7 @@ test('broker heartbeat lifecycle handles retry, fencing, timeout, and shutdown s
       metadataLogHighWatermark: 1n,
       getBrokerRegistrationRecordOffset: () => 0n,
     };
-    const timeoutServer = new KafkaBrokerServer(base);
+    const timeoutServer = createTestBrokerServer(base);
     Object.defineProperty(timeoutServer, 'sendBrokerHeartbeat', {
       value: async () => {
         timeoutServer.closing = true;
@@ -891,7 +891,7 @@ test('broker heartbeat lifecycle handles retry, fencing, timeout, and shutdown s
     await assert.rejects(timeoutServer.waitForBrokerUnfenced(logManager, {}), (error) =>
       /Timed out waiting for broker/u.test(error.message) && error.cause?.message === 'heartbeat unavailable');
 
-    const staleServer = new KafkaBrokerServer(base);
+    const staleServer = createTestBrokerServer(base);
     staleServer.brokerFenced = false;
     let destroyedSockets = 0;
     staleServer.brokerSockets.add({ destroy() { destroyedSockets += 1; } });
@@ -904,7 +904,7 @@ test('broker heartbeat lifecycle handles retry, fencing, timeout, and shutdown s
     staleServer.setBrokerFenced(true);
     assert.equal(destroyedSockets, 1);
 
-    const loopServer = new KafkaBrokerServer(base);
+    const loopServer = createTestBrokerServer(base);
     loopServer.brokerHeartbeatStopRequested = false;
     let attempts = 0;
     Object.defineProperty(loopServer, 'sendBrokerHeartbeat', {
@@ -916,7 +916,7 @@ test('broker heartbeat lifecycle handles retry, fencing, timeout, and shutdown s
     await loopServer.runBrokerHeartbeats(logManager, {});
     assert.equal(attempts, 2);
 
-    const unavailableServer = new KafkaBrokerServer(base);
+    const unavailableServer = createTestBrokerServer(base);
     unavailableServer.brokerLastSuccessfulHeartbeatAt = 0;
     unavailableServer.brokerHeartbeatStopRequested = false;
     Object.defineProperty(unavailableServer, 'sendBrokerHeartbeat', {
@@ -928,7 +928,7 @@ test('broker heartbeat lifecycle handles retry, fencing, timeout, and shutdown s
     await unavailableServer.runBrokerHeartbeats(logManager, {});
     assert.equal(unavailableServer.brokerFenced, true);
 
-    const failedServer = new KafkaBrokerServer(base);
+    const failedServer = createTestBrokerServer(base);
     failedServer.brokerLastSuccessfulHeartbeatAt = 0;
     failedServer.brokerHeartbeatStopRequested = false;
     Object.defineProperty(failedServer, 'sendBrokerHeartbeat', {
@@ -940,7 +940,7 @@ test('broker heartbeat lifecycle handles retry, fencing, timeout, and shutdown s
     await failedServer.runBrokerHeartbeats(logManager, {});
     assert.equal(failedServer.brokerFenced, true);
 
-    const startedServer = new KafkaBrokerServer(base);
+    const startedServer = createTestBrokerServer(base);
     Object.defineProperty(startedServer, 'sendBrokerHeartbeat', {
       value: async () => ({ isFenced: false, shouldShutDown: true }),
     });
@@ -953,7 +953,7 @@ test('broker heartbeat lifecycle handles retry, fencing, timeout, and shutdown s
 });
 
 test('broker dispatch rejects unsupported versions across its supported API set', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const controllerKeys = new Set([
     1, 20, 29, 30, 31, 37, 43, 45, 46, 49, 50, 51, 55, 57, 59, 60,
     62, 63, 64, 67, 70, 73, 80, 81, 82, 94,
@@ -1007,7 +1007,7 @@ test('broker dispatch rejects unsupported versions across its supported API set'
 });
 
 test('broker dispatch routes each advertised API to its request handler', async () => {
-  const server = new KafkaBrokerServer(base);
+  const server = createTestBrokerServer(base);
   const requests = [
     ...server.apiVersionsForListener('broker').map((version) => ({ ...version, listener: 'broker' })),
     ...server.apiVersionsForListener('controller').map((version) => ({ ...version, listener: 'controller' })),

@@ -25,7 +25,7 @@ import { metadataApiKey } from '../protocol/metadata.js';
 import { describeTopicPartitionsApiKey } from '../protocol/topic-partitions.js';
 import type { KafkaRequestQuotaContext } from './connection-manager.js';
 import type { KafkaSaslSession } from './scram-authenticator.js';
-import { decodeBrokerRequest } from './protocol.js';
+import { type decodeBrokerRequest } from './protocol.js';
 
 type MaybePromise<Value> = Value | Promise<Value>;
 
@@ -100,6 +100,89 @@ export interface KafkaTopicAdministrationApiHandlerContext {
   ) => MaybePromise<Uint8Array>;
 }
 
+type TopicAdministrationRequest = ReturnType<typeof decodeBrokerRequest>;
+type TopicAdministrationRequestHandler = (
+  context: KafkaTopicAdministrationApiHandlerContext,
+  request: TopicAdministrationRequest,
+  signal: AbortSignal,
+  clientHost: string,
+  saslSession: KafkaSaslSession,
+  quotaContext: KafkaRequestQuotaContext,
+) => MaybePromise<Uint8Array | null>;
+
+interface TopicAdministrationApiRoute {
+  readonly name: string;
+  readonly minimumVersion: number;
+  readonly maximumVersion: number;
+  readonly handle: TopicAdministrationRequestHandler;
+}
+
+const topicAdministrationApiRoutes: ReadonlyMap<number, TopicAdministrationApiRoute> = new Map([
+  [createTopicsApiKey, {
+    name: 'CreateTopics', minimumVersion: 2, maximumVersion: 7,
+    handle: (context, request, _signal, clientHost, saslSession, quotaContext) => context.createTopicsResponse(
+      request.apiVersion, request.body, saslSession.principal, clientHost, request.clientId, quotaContext,
+    ),
+  }],
+  [deleteTopicsApiKey, {
+    name: 'DeleteTopics', minimumVersion: 1, maximumVersion: 6,
+    handle: (context, request, _signal, clientHost, saslSession, _quotaContext) => context.deleteTopicsResponse(
+      request.apiVersion, request.body, saslSession.principal, clientHost, request.clientId,
+      _quotaContext,
+    ),
+  }],
+  [deleteRecordsApiKey, {
+    name: 'DeleteRecords', minimumVersion: 0, maximumVersion: 2,
+    handle: (context, request, signal, clientHost, saslSession) => context.deleteRecordsResponse(
+      request.apiVersion, request.body, signal, saslSession.principal, clientHost,
+    ),
+  }],
+  [describeConfigsApiKey, {
+    name: 'DescribeConfigs', minimumVersion: describeConfigsMinVersion, maximumVersion: describeConfigsMaxVersion,
+    handle: (context, request, _signal, clientHost, saslSession) => context.describeConfigsResponse(
+      request.apiVersion, request.body, saslSession.principal, clientHost,
+    ),
+  }],
+  [listConfigResourcesApiKey, {
+    name: 'ListConfigResources', minimumVersion: listConfigResourcesMinVersion,
+    maximumVersion: listConfigResourcesMaxVersion,
+    handle: (context, request, _signal, clientHost, saslSession) => context.listConfigResourcesResponse(
+      request.apiVersion, request.body, saslSession.principal, clientHost,
+    ),
+  }],
+  [alterConfigsApiKey, {
+    name: 'AlterConfigs', minimumVersion: alterConfigsMinVersion, maximumVersion: alterConfigsMaxVersion,
+    handle: (context, request, _signal, clientHost, saslSession) => context.alterConfigsResponse(
+      request.apiVersion, request.body, saslSession.principal, clientHost,
+    ),
+  }],
+  [incrementalAlterConfigsApiKey, {
+    name: 'IncrementalAlterConfigs', minimumVersion: incrementalAlterConfigsMinVersion,
+    maximumVersion: incrementalAlterConfigsMaxVersion,
+    handle: (context, request, _signal, clientHost, saslSession) => context.incrementalAlterConfigsResponse(
+      request.apiVersion, request.body, saslSession.principal, clientHost,
+    ),
+  }],
+  [createPartitionsApiKey, {
+    name: 'CreatePartitions', minimumVersion: 0, maximumVersion: 3,
+    handle: (context, request, _signal, clientHost, saslSession, quotaContext) => context.createPartitionsResponse(
+      request.apiVersion, request.body, saslSession.principal, clientHost, request.clientId, quotaContext,
+    ),
+  }],
+  [metadataApiKey, {
+    name: 'Metadata', minimumVersion: 0, maximumVersion: 13,
+    handle: (context, request, _signal, clientHost, saslSession, quotaContext) => context.metadataResponse(
+      request.apiVersion, request.body, saslSession.principal, clientHost, request.clientId, quotaContext,
+    ),
+  }],
+  [describeTopicPartitionsApiKey, {
+    name: 'DescribeTopicPartitions', minimumVersion: 0, maximumVersion: 0,
+    handle: (context, request, _signal, clientHost, saslSession) => context.describeTopicPartitionsResponse(
+      request.body, saslSession.principal, clientHost,
+    ),
+  }],
+]);
+
 export async function dispatchTopicAdministrationApiRequest(
   context: KafkaTopicAdministrationApiHandlerContext,
   request: ReturnType<typeof decodeBrokerRequest>,
@@ -108,114 +191,12 @@ export async function dispatchTopicAdministrationApiRequest(
   saslSession: KafkaSaslSession,
   quotaContext: KafkaRequestQuotaContext,
 ): Promise<Uint8Array | null> {
-  switch (request.apiKey) {
-    case createTopicsApiKey:
-      if (request.apiVersion < 2 || request.apiVersion > 7) {
-        throw new KafkaProtocolError(`CreateTopics API version ${request.apiVersion} is not supported`);
-      }
-      return context.createTopicsResponse(
-        request.apiVersion,
-        request.body,
-        saslSession.principal,
-        clientHost,
-        request.clientId,
-        quotaContext,
-      );
-    case deleteTopicsApiKey:
-      if (request.apiVersion < 1 || request.apiVersion > 6) {
-        throw new KafkaProtocolError(`DeleteTopics API version ${request.apiVersion} is not supported`);
-      }
-      return context.deleteTopicsResponse(
-        request.apiVersion,
-        request.body,
-        saslSession.principal,
-        clientHost,
-        request.clientId,
-        quotaContext,
-      );
-    case deleteRecordsApiKey:
-      if (request.apiVersion < 0 || request.apiVersion > 2) {
-        throw new KafkaProtocolError(`DeleteRecords API version ${request.apiVersion} is not supported`);
-      }
-      return context.deleteRecordsResponse(
-        request.apiVersion,
-        request.body,
-        signal,
-        saslSession.principal,
-        clientHost,
-      );
-    case describeConfigsApiKey:
-      if (request.apiVersion < describeConfigsMinVersion || request.apiVersion > describeConfigsMaxVersion) {
-        throw new KafkaProtocolError(`DescribeConfigs API version ${request.apiVersion} is not supported`);
-      }
-      return context.describeConfigsResponse(
-        request.apiVersion,
-        request.body,
-        saslSession.principal,
-        clientHost,
-      );
-    case listConfigResourcesApiKey:
-      if (request.apiVersion < listConfigResourcesMinVersion ||
-        request.apiVersion > listConfigResourcesMaxVersion) {
-        throw new KafkaProtocolError(`ListConfigResources API version ${request.apiVersion} is not supported`);
-      }
-      return context.listConfigResourcesResponse(
-        request.apiVersion,
-        request.body,
-        saslSession.principal,
-        clientHost,
-      );
-    case alterConfigsApiKey:
-      if (request.apiVersion < alterConfigsMinVersion || request.apiVersion > alterConfigsMaxVersion) {
-        throw new KafkaProtocolError(`AlterConfigs API version ${request.apiVersion} is not supported`);
-      }
-      return context.alterConfigsResponse(
-        request.apiVersion,
-        request.body,
-        saslSession.principal,
-        clientHost,
-      );
-    case incrementalAlterConfigsApiKey:
-      if (request.apiVersion < incrementalAlterConfigsMinVersion ||
-        request.apiVersion > incrementalAlterConfigsMaxVersion) {
-        throw new KafkaProtocolError(`IncrementalAlterConfigs API version ${request.apiVersion} is not supported`);
-      }
-      return context.incrementalAlterConfigsResponse(
-        request.apiVersion,
-        request.body,
-        saslSession.principal,
-        clientHost,
-      );
-    case createPartitionsApiKey:
-      if (request.apiVersion < 0 || request.apiVersion > 3) {
-        throw new KafkaProtocolError(`CreatePartitions API version ${request.apiVersion} is not supported`);
-      }
-      return context.createPartitionsResponse(
-        request.apiVersion,
-        request.body,
-        saslSession.principal,
-        clientHost,
-        request.clientId,
-        quotaContext,
-      );
-    case metadataApiKey:
-      if (request.apiVersion < 0 || request.apiVersion > 13) {
-        throw new KafkaProtocolError(`Metadata API version ${request.apiVersion} is not supported`);
-      }
-      return context.metadataResponse(
-        request.apiVersion,
-        request.body,
-        saslSession.principal,
-        clientHost,
-        request.clientId,
-        quotaContext,
-      );
-    case describeTopicPartitionsApiKey:
-      if (request.apiVersion !== 0) {
-        throw new KafkaProtocolError(`DescribeTopicPartitions API version ${request.apiVersion} is not supported`);
-      }
-      return context.describeTopicPartitionsResponse(request.body, saslSession.principal, clientHost);
-    default:
-      throw new KafkaProtocolError('Kafka topic administration API handler did not match the request');
+  const route = topicAdministrationApiRoutes.get(request.apiKey);
+  if (!route) {
+    throw new KafkaProtocolError('Kafka topic administration API handler did not match the request');
   }
+  if (request.apiVersion < route.minimumVersion || request.apiVersion > route.maximumVersion) {
+    throw new KafkaProtocolError(`${route.name} API version ${request.apiVersion} is not supported`);
+  }
+  return route.handle(context, request, signal, clientHost, saslSession, quotaContext);
 }

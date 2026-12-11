@@ -104,7 +104,7 @@ export class KafkaClientTelemetryManager {
   }
 
   updateSubscriptions(subscriptions: readonly KafkaClientMetricsSubscription[]): void {
-    const nextKey = JSON.stringify(subscriptions.map(({ name, configs }) => [name, ...[...configs]]));
+    const nextKey = JSON.stringify(subscriptions.map(({ name, configs }) => [name, ...configs]));
     if (nextKey === this.subscriptionsKey) {
       return;
     }
@@ -195,7 +195,8 @@ export class KafkaClientTelemetryManager {
     if (!clientInstanceIds) {
       return;
     }
-    for (const clientInstanceId of [...clientInstanceIds]) {
+    const clientInstanceIdSnapshot = Array.from(clientInstanceIds);
+    for (const clientInstanceId of clientInstanceIdSnapshot) {
       this.removeClientInstance(clientInstanceId);
     }
   }
@@ -345,11 +346,14 @@ function parseSubscription(subscription: KafkaClientMetricsSubscription): Parsed
     }
   }
   const metricsValue = subscription.configs.get('metrics');
-  const metrics = metricsValue === undefined
-    ? []
-    : metricsValue.trim() === ''
-      ? ['*']
-        : metricsValue.split(',').map((metric) => metric.trim()).filter(Boolean);
+  let metrics: string[];
+  if (metricsValue === undefined) {
+    metrics = [];
+  } else if (metricsValue.trim() === '') {
+    metrics = ['*'];
+  } else {
+    metrics = metricsValue.split(',').map((metric) => metric.trim()).filter(Boolean);
+  }
   const intervalText = subscription.configs.get('interval.ms');
   const intervalMs = intervalText === undefined ? clientMetricsDefaultIntervalMs : Number(intervalText);
   if ((intervalText !== undefined && !/^\d+$/u.test(intervalText)) || !Number.isSafeInteger(intervalMs) ||

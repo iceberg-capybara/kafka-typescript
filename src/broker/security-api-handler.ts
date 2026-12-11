@@ -4,6 +4,7 @@ import {
   kafkaStorageError,
   notController,
   requestTimedOut,
+  unknownServerError,
   unsupportedVersion,
 } from '../protocol/error-codes.js';
 import { isIP } from 'node:net';
@@ -14,21 +15,32 @@ import { KafkaScramCredentialsApiHandler } from './scram-credentials-api-handler
 import { clusterResourceName } from './security-constants.js';
 import { decodeEnvelopeClientHostAddress, decodeEnvelopePrincipal, decodeEnvelopeRequest, encodeEnvelopeEmbeddedResponse, encodeEnvelopeResponse, envelopeApiKey } from '../protocol/envelope.js';
 import { aclsMaxVersion, aclsMinVersion, createAclsApiKey, decodeCreateAclsRequest, decodeDeleteAclsRequest, decodeDescribeAclsRequest, deleteAclsApiKey, describeAclsApiKey, encodeCreateAclsResponse, encodeDeleteAclsResponse, encodeDescribeAclsResponse, type KafkaAclBinding, type KafkaDeleteAclsFilterResult } from '../protocol/acl.js';
-import { alterClientQuotasApiKey, clientQuotasMaxVersion, clientQuotasMinVersion, decodeAlterClientQuotasRequest, decodeDescribeClientQuotasRequest, describeClientQuotasApiKey, encodeAlterClientQuotasResponse, encodeDescribeClientQuotasResponse, type KafkaAlterClientQuotasResult, type KafkaClientQuotaEntityComponent, type KafkaDescribeClientQuotasFilterComponent } from '../protocol/client-quotas.js';
-import type { KafkaClientQuotaRecord } from '../protocol/metadata-record.js';
-import { kafkaAclBindingKey, kafkaAclFilterMatches, kafkaAclOperations, kafkaAclResourceTypes, validateKafkaAclBinding, validateKafkaAclFilter } from './acl-authorizer.js';
+import { alterClientQuotasApiKey, clientQuotasMaxVersion, clientQuotasMinVersion, decodeAlterClientQuotasRequest, decodeDescribeClientQuotasRequest, describeClientQuotasApiKey, encodeAlterClientQuotasResponse, encodeDescribeClientQuotasResponse, type KafkaAlterClientQuotasRequest, type KafkaAlterClientQuotasResult, type KafkaClientQuotaEntityComponent, type KafkaDescribeClientQuotasFilterComponent } from '../protocol/client-quotas.js';
+import type { KafkaClientQuotaRecord,KafkaAccessControlEntryRecord,KafkaDelegationTokenRecord,KafkaRemoveAccessControlEntryRecord } from '../protocol/metadata-record.js';
+import { kafkaAclBindingKey, kafkaAclFilterMatches, kafkaAclOperations, kafkaAclResourceTypes, validateKafkaAclBindingWithMetadataVersion, validateKafkaAclFilter } from './acl-authorizer.js';
 import { alterUserScramCredentialsApiKey, describeUserScramCredentialsApiKey } from '../protocol/scram-admin.js';
 import { createDelegationTokenApiKey, createDelegationTokenMaxVersion, createDelegationTokenMinVersion, describeDelegationTokenApiKey, describeDelegationTokenMaxVersion, describeDelegationTokenMinVersion, expireDelegationTokenApiKey, expireDelegationTokenMaxVersion, expireDelegationTokenMinVersion, renewDelegationTokenApiKey, renewDelegationTokenMaxVersion, renewDelegationTokenMinVersion } from '../protocol/delegation-token.js';
 import { type KafkaRequestQuotaContext } from './connection-manager.js';
 import { generateKafkaUuid } from '../storage/storage-format.js';
-import { createKafkaSaslSession, handleSaslAuthenticate, handleSaslHandshake, type KafkaSaslSession } from './scram-authenticator.js';
-import type { KafkaAccessControlEntryRecord, KafkaDelegationTokenRecord, KafkaRemoveAccessControlEntryRecord } from '../protocol/metadata-record.js';
+import { createKafkaSaslSession, handleSaslAuthenticate, handleSaslHandshake, type KafkaOAuthBearerAuthenticator, type KafkaPlainSaslAuthenticator, type KafkaSaslSession } from './scram-authenticator.js';
 import { saslAuthenticateApiKey, saslHandshakeApiKey } from '../protocol/sasl.js';
 import { decodeBrokerRequest, controllerApiVersions } from './protocol.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 import type { KafkaRaftController } from '../raft/controller.js';
-import type { KafkaPlainSaslAuthenticator, KafkaOAuthBearerAuthenticator } from './scram-authenticator.js';
 import type { KafkaBrokerServerAddress } from './server.js';
+
+const maxAclMutationRecords = 10_000;
+const oversizedAclDeleteMessage = `Cannot remove more than ${maxAclMutationRecords} acls in a single delete operation.`;
+
+interface ClientQuotaMutationPlan {
+  readonly records: KafkaClientQuotaRecord[];
+  readonly entryIndexes: number[];
+}
+
+interface ClientQuotaEntryPlan {
+  readonly records: KafkaClientQuotaRecord[];
+  readonly error?: string;
+}
 
 interface KafkaControllerForwardContext {
   readonly clientId: string | null;
@@ -36,6 +48,20 @@ interface KafkaControllerForwardContext {
   readonly principal: string;
   readonly tokenAuthenticated: boolean;
 }
+
+interface KafkaSecurityApiRequestContext {
+  readonly request: ReturnType<typeof decodeBrokerRequest>;
+  readonly signal: AbortSignal;
+  readonly listener: 'broker' | 'controller';
+  readonly clientHost: string;
+  readonly connectionId: string;
+  readonly saslSession: KafkaSaslSession;
+  readonly quotaContext: KafkaRequestQuotaContext;
+}
+
+type KafkaSecurityApiRequestHandler = (
+  context: KafkaSecurityApiRequestContext,
+) => Uint8Array | null | Promise<Uint8Array | null>;
 
 function compareKafkaAcls(left: KafkaAccessControlEntryRecord, right: KafkaAccessControlEntryRecord): number {
   return left.resourceType - right.resourceType || left.resourceName.localeCompare(right.resourceName) ||
@@ -156,11 +182,14 @@ function validateKafkaClientQuotaValue(
   if (remove) {
     return undefined;
   }
-  const type = ipEntity
-    ? key === 'connection_creation_rate' ? 'int' : undefined
-    : key === 'producer_byte_rate' || key === 'consumer_byte_rate' ? 'long'
-      : key === 'request_percentage' || key === 'controller_mutation_rate' ? 'double'
-        : undefined;
+  let type: 'int' | 'long' | 'double' | undefined;
+  if (ipEntity && key === 'connection_creation_rate') {
+    type = 'int';
+  } else if (!ipEntity && (key === 'producer_byte_rate' || key === 'consumer_byte_rate')) {
+    type = 'long';
+  } else if (!ipEntity && (key === 'request_percentage' || key === 'controller_mutation_rate')) {
+    type = 'double';
+  }
   if (type === undefined) {
     return `Invalid client quota configuration key: ${key}`;
   }
@@ -218,12 +247,29 @@ export interface KafkaSecurityApiHandlerContext {
 export class KafkaSecurityApiHandler {
   private readonly delegationTokenApiHandler: KafkaDelegationTokenApiHandler;
   private readonly scramCredentialsApiHandler: KafkaScramCredentialsApiHandler;
+  private readonly apiHandlers: ReadonlyMap<number, KafkaSecurityApiRequestHandler>;
   private aclAlterationTail: Promise<void> = Promise.resolve();
   private clientQuotaAlterationTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly context: KafkaSecurityApiHandlerContext) {
     this.delegationTokenApiHandler = new KafkaDelegationTokenApiHandler(context);
     this.scramCredentialsApiHandler = new KafkaScramCredentialsApiHandler(context);
+    this.apiHandlers = new Map<number, KafkaSecurityApiRequestHandler>([
+      [saslHandshakeApiKey, (requestContext) => this.handleSaslHandshakeRequest(requestContext)],
+      [saslAuthenticateApiKey, (requestContext) => this.handleSaslAuthenticateRequest(requestContext)],
+      [createDelegationTokenApiKey, (requestContext) => this.handleCreateDelegationTokenRequest(requestContext)],
+      [renewDelegationTokenApiKey, (requestContext) => this.handleRenewDelegationTokenRequest(requestContext)],
+      [expireDelegationTokenApiKey, (requestContext) => this.handleExpireDelegationTokenRequest(requestContext)],
+      [describeDelegationTokenApiKey, (requestContext) => this.handleDescribeDelegationTokenRequest(requestContext)],
+      [describeUserScramCredentialsApiKey, (requestContext) => this.handleDescribeUserScramCredentialsRequest(requestContext)],
+      [alterUserScramCredentialsApiKey, (requestContext) => this.handleAlterUserScramCredentialsRequest(requestContext)],
+      [describeAclsApiKey, (requestContext) => this.handleDescribeAclsRequest(requestContext)],
+      [createAclsApiKey, (requestContext) => this.handleCreateAclsRequest(requestContext)],
+      [deleteAclsApiKey, (requestContext) => this.handleDeleteAclsRequest(requestContext)],
+      [describeClientQuotasApiKey, (requestContext) => this.handleDescribeClientQuotasRequest(requestContext)],
+      [alterClientQuotasApiKey, (requestContext) => this.handleAlterClientQuotasRequest(requestContext)],
+      [envelopeApiKey, (requestContext) => this.handleEnvelopeRequest(requestContext)],
+    ]);
   }
 
   private get connectionsMaxReauthMs(): number { return this.context.connectionsMaxReauthMs; }
@@ -266,263 +312,234 @@ export class KafkaSecurityApiHandler {
     saslSession: KafkaSaslSession,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array | null> {
-    switch (request.apiKey) {
-      case saslHandshakeApiKey:
-        if (request.apiVersion < 0 || request.apiVersion > 1) {
-          throw new KafkaProtocolError(`SaslHandshake API version ${request.apiVersion} is not supported`);
-        }
-        return handleSaslHandshake(saslSession, request.apiVersion, request.body);
-      case saslAuthenticateApiKey:
-        return handleSaslAuthenticate(
-          saslSession,
-          request.apiVersion,
-          request.body,
-          this.requireLogManager(),
-          this.delegationTokenSecretKey,
-          this.context.plainSaslAuthenticator,
-          clientHost,
-          this.context.oauthBearerAuthenticator,
-          this.connectionsMaxReauthMs,
-        );
-      case createDelegationTokenApiKey:
-        if (listener !== 'broker') {
-          throw new KafkaProtocolError('CreateDelegationToken is only supported on the broker listener');
-        }
-        if (request.apiVersion < createDelegationTokenMinVersion ||
-          request.apiVersion > createDelegationTokenMaxVersion) {
-          throw new KafkaProtocolError(`CreateDelegationToken API version ${request.apiVersion} is not supported`);
-        }
-        return this.createDelegationTokenResponse(request.apiVersion, request.body, saslSession, clientHost);
-      case renewDelegationTokenApiKey:
-        if (listener !== 'broker') {
-          throw new KafkaProtocolError('RenewDelegationToken is only supported on the broker listener');
-        }
-        if (request.apiVersion < renewDelegationTokenMinVersion ||
-          request.apiVersion > renewDelegationTokenMaxVersion) {
-          throw new KafkaProtocolError(`RenewDelegationToken API version ${request.apiVersion} is not supported`);
-        }
-        return this.renewDelegationTokenResponse(request.apiVersion, request.body, saslSession);
-      case expireDelegationTokenApiKey:
-        if (listener !== 'broker') {
-          throw new KafkaProtocolError('ExpireDelegationToken is only supported on the broker listener');
-        }
-        if (request.apiVersion < expireDelegationTokenMinVersion ||
-          request.apiVersion > expireDelegationTokenMaxVersion) {
-          throw new KafkaProtocolError(`ExpireDelegationToken API version ${request.apiVersion} is not supported`);
-        }
-        return this.expireDelegationTokenResponse(request.apiVersion, request.body, saslSession);
-      case describeDelegationTokenApiKey:
-        if (listener !== 'broker') {
-          throw new KafkaProtocolError('DescribeDelegationToken is only supported on the broker listener');
-        }
-        if (request.apiVersion < describeDelegationTokenMinVersion ||
-          request.apiVersion > describeDelegationTokenMaxVersion) {
-          throw new KafkaProtocolError(`DescribeDelegationToken API version ${request.apiVersion} is not supported`);
-        }
-        return this.describeDelegationTokenResponse(
-          request.apiVersion,
-          request.body,
-          saslSession,
-          clientHost,
-        );
-      case describeUserScramCredentialsApiKey:
-        if (request.apiVersion !== 0) {
-          throw new KafkaProtocolError(
-            `DescribeUserScramCredentials API version ${request.apiVersion} is not supported`,
-          );
-        }
-        return this.describeUserScramCredentialsResponse(request.body, this.isAuthorized(
-          saslSession.principal,
-          clientHost,
-          kafkaAclResourceTypes.cluster,
-          clusterResourceName,
-          kafkaAclOperations.describe,
-        ));
-      case alterUserScramCredentialsApiKey:
-        if (request.apiVersion !== 0) {
-          throw new KafkaProtocolError(
-            `AlterUserScramCredentials API version ${request.apiVersion} is not supported`,
-          );
-        }
-        try {
-          return await this.alterUserScramCredentialsResponse(request.body, this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.alter,
-          ));
-        } finally {
-          request.body.fill(0);
-        }
-      case describeAclsApiKey:
-        if (request.apiVersion < aclsMinVersion || request.apiVersion > aclsMaxVersion) {
-          throw new KafkaProtocolError(`DescribeAcls API version ${request.apiVersion} is not supported`);
-        }
-        return this.describeAclsResponse(
-          request.apiVersion,
-          request.body,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.describe,
-          ),
-        );
-      case createAclsApiKey:
-        if (request.apiVersion < aclsMinVersion || request.apiVersion > aclsMaxVersion) {
-          throw new KafkaProtocolError(`CreateAcls API version ${request.apiVersion} is not supported`);
-        }
-        return this.createAclsResponse(
-          request.apiVersion,
-          request.body,
-          listener,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.alter,
-          ),
-          {
-            clientId: request.clientId,
-            clientHost,
-            principal: saslSession.principal,
-            tokenAuthenticated: saslSession.tokenAuthenticated,
-          },
-        );
-      case deleteAclsApiKey:
-        if (request.apiVersion < aclsMinVersion || request.apiVersion > aclsMaxVersion) {
-          throw new KafkaProtocolError(`DeleteAcls API version ${request.apiVersion} is not supported`);
-        }
-        return this.deleteAclsResponse(
-          request.apiVersion,
-          request.body,
-          listener,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.alter,
-          ),
-          {
-            clientId: request.clientId,
-            clientHost,
-            principal: saslSession.principal,
-            tokenAuthenticated: saslSession.tokenAuthenticated,
-          },
-        );
-      case describeClientQuotasApiKey:
-        if (request.apiVersion < clientQuotasMinVersion || request.apiVersion > clientQuotasMaxVersion) {
-          throw new KafkaProtocolError(`DescribeClientQuotas API version ${request.apiVersion} is not supported`);
-        }
-        return this.describeClientQuotasResponse(
-          request.apiVersion,
-          request.body,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.describe,
-          ),
-        );
-      case alterClientQuotasApiKey:
-        if (request.apiVersion < clientQuotasMinVersion || request.apiVersion > clientQuotasMaxVersion) {
-          throw new KafkaProtocolError(`AlterClientQuotas API version ${request.apiVersion} is not supported`);
-        }
-        return this.alterClientQuotasResponse(
-          request.apiVersion,
-          request.body,
-          listener,
-          this.isAuthorized(
-            saslSession.principal,
-            clientHost,
-            kafkaAclResourceTypes.cluster,
-            clusterResourceName,
-            kafkaAclOperations.alter,
-          ),
-          {
-            clientId: request.clientId,
-            clientHost,
-            principal: saslSession.principal,
-            tokenAuthenticated: saslSession.tokenAuthenticated,
-          },
-        );
-      case envelopeApiKey: {
-        if (listener !== 'controller') {
-          throw new KafkaProtocolError('Envelope is only supported on the controller listener');
-        }
-        if (request.apiVersion !== 0) {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: unsupportedVersion });
-        }
-        let envelope;
-        try {
-          envelope = decodeEnvelopeRequest(request.body);
-        } catch {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: invalidRequest });
-        }
-        if (!this.isAuthorized(
-          saslSession.principal,
-          clientHost,
-          kafkaAclResourceTypes.cluster,
-          clusterResourceName,
-          kafkaAclOperations.clusterAction,
-        )) {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: clusterAuthorizationFailed });
-        }
-        let forwardedRequest;
-        let forwardedClientHost: string;
-        let forwardedPrincipal = {
-          principal: saslSession.principal,
-          tokenAuthenticated: saslSession.tokenAuthenticated,
-        };
-        try {
-          forwardedRequest = decodeBrokerRequest(envelope.requestData);
-          forwardedClientHost = decodeEnvelopeClientHostAddress(envelope.clientHostAddress);
-          if (envelope.requestPrincipal !== null) {
-            forwardedPrincipal = decodeEnvelopePrincipal(envelope.requestPrincipal);
-          }
-        } catch {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: invalidRequest });
-        }
-        if (forwardedRequest.apiKey === envelopeApiKey ||
-          (forwardedRequest.apiKey !== createAclsApiKey && forwardedRequest.apiKey !== deleteAclsApiKey &&
-            forwardedRequest.apiKey !== alterClientQuotasApiKey)) {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: invalidRequest });
-        }
-        const supportedVersion = controllerApiVersions.find(({ apiKey }) => apiKey === forwardedRequest.apiKey);
-        if (!supportedVersion || forwardedRequest.apiVersion < supportedVersion.minVersion ||
-          forwardedRequest.apiVersion > supportedVersion.maxVersion) {
-          return encodeEnvelopeResponse({ responseData: null, errorCode: unsupportedVersion });
-        }
-        const forwardedSession = createKafkaSaslSession();
-        forwardedSession.principal = forwardedPrincipal.principal;
-        forwardedSession.tokenAuthenticated = forwardedPrincipal.tokenAuthenticated;
-        const forwardedBody = await this.dispatch(
-          forwardedRequest,
-          signal,
-          'controller',
-          forwardedClientHost,
-          connectionId,
-          forwardedSession,
-          quotaContext,
-        );
-        const responseData = forwardedBody === null
-          ? null
-          : encodeEnvelopeEmbeddedResponse(
-            forwardedRequest.apiKey,
-            forwardedRequest.apiVersion,
-            forwardedRequest.correlationId,
-            forwardedBody,
-          );
-        return encodeEnvelopeResponse({ responseData, errorCode: 0 });
-      }
-      default:
-        throw new KafkaProtocolError('Kafka security API handler did not match the request');
+    const handler = this.apiHandlers.get(request.apiKey);
+    if (!handler) {
+      throw new KafkaProtocolError('Kafka security API handler did not match the request');
     }
+    return handler({ request, signal, listener, clientHost, connectionId, saslSession, quotaContext });
+  }
+
+  private handleSaslHandshakeRequest({ request, saslSession }: KafkaSecurityApiRequestContext) {
+    this.assertApiVersion('SaslHandshake', request.apiVersion, 0, 1);
+    return handleSaslHandshake(saslSession, request.apiVersion, request.body);
+  }
+
+  private handleSaslAuthenticateRequest({ request, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
+    return handleSaslAuthenticate(
+      saslSession,
+      request.apiVersion,
+      request.body,
+      this.requireLogManager(),
+      this.delegationTokenSecretKey,
+      this.context.plainSaslAuthenticator,
+      clientHost,
+      this.context.oauthBearerAuthenticator,
+      this.connectionsMaxReauthMs,
+    );
+  }
+
+  private handleCreateDelegationTokenRequest({ request, listener, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
+    this.assertBrokerListener('CreateDelegationToken', listener);
+    this.assertApiVersion('CreateDelegationToken', request.apiVersion, createDelegationTokenMinVersion, createDelegationTokenMaxVersion);
+    return this.createDelegationTokenResponse(request.apiVersion, request.body, saslSession, clientHost);
+  }
+
+  private handleRenewDelegationTokenRequest({ request, listener, saslSession }: KafkaSecurityApiRequestContext) {
+    this.assertBrokerListener('RenewDelegationToken', listener);
+    this.assertApiVersion('RenewDelegationToken', request.apiVersion, renewDelegationTokenMinVersion, renewDelegationTokenMaxVersion);
+    return this.renewDelegationTokenResponse(request.apiVersion, request.body, saslSession);
+  }
+
+  private handleExpireDelegationTokenRequest({ request, listener, saslSession }: KafkaSecurityApiRequestContext) {
+    this.assertBrokerListener('ExpireDelegationToken', listener);
+    this.assertApiVersion('ExpireDelegationToken', request.apiVersion, expireDelegationTokenMinVersion, expireDelegationTokenMaxVersion);
+    return this.expireDelegationTokenResponse(request.apiVersion, request.body, saslSession);
+  }
+
+  private handleDescribeDelegationTokenRequest({ request, listener, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
+    this.assertBrokerListener('DescribeDelegationToken', listener);
+    this.assertApiVersion('DescribeDelegationToken', request.apiVersion, describeDelegationTokenMinVersion, describeDelegationTokenMaxVersion);
+    return this.describeDelegationTokenResponse(request.apiVersion, request.body, saslSession, clientHost);
+  }
+
+  private handleDescribeUserScramCredentialsRequest({ request, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
+    this.assertApiVersion('DescribeUserScramCredentials', request.apiVersion, 0, 0);
+    return this.describeUserScramCredentialsResponse(request.body, this.clusterAuthorized(
+      saslSession,
+      clientHost,
+      kafkaAclOperations.describe,
+    ));
+  }
+
+  private async handleAlterUserScramCredentialsRequest({ request, saslSession, clientHost }: KafkaSecurityApiRequestContext): Promise<Uint8Array> {
+    this.assertApiVersion('AlterUserScramCredentials', request.apiVersion, 0, 0);
+    try {
+      return await this.alterUserScramCredentialsResponse(request.body, this.clusterAuthorized(
+        saslSession,
+        clientHost,
+        kafkaAclOperations.alter,
+      ));
+    } finally {
+      request.body.fill(0);
+    }
+  }
+
+  private handleDescribeAclsRequest({ request, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
+    this.assertApiVersion('DescribeAcls', request.apiVersion, aclsMinVersion, aclsMaxVersion);
+    return this.describeAclsResponse(
+      request.apiVersion,
+      request.body,
+      this.clusterAuthorized(saslSession, clientHost, kafkaAclOperations.describe),
+    );
+  }
+
+  private handleCreateAclsRequest(context: KafkaSecurityApiRequestContext) {
+    const { request, listener, clientHost, saslSession } = context;
+    this.assertApiVersion('CreateAcls', request.apiVersion, aclsMinVersion, aclsMaxVersion);
+    return this.createAclsResponse(
+      request.apiVersion,
+      request.body,
+      listener,
+      this.clusterAuthorized(saslSession, clientHost, kafkaAclOperations.alter),
+      this.controllerForwardContext(request, clientHost, saslSession),
+    );
+  }
+
+  private handleDeleteAclsRequest(context: KafkaSecurityApiRequestContext) {
+    const { request, listener, clientHost, saslSession } = context;
+    this.assertApiVersion('DeleteAcls', request.apiVersion, aclsMinVersion, aclsMaxVersion);
+    return this.deleteAclsResponse(
+      request.apiVersion,
+      request.body,
+      listener,
+      this.clusterAuthorized(saslSession, clientHost, kafkaAclOperations.alter),
+      this.controllerForwardContext(request, clientHost, saslSession),
+    );
+  }
+
+  private handleDescribeClientQuotasRequest({ request, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
+    this.assertApiVersion('DescribeClientQuotas', request.apiVersion, clientQuotasMinVersion, clientQuotasMaxVersion);
+    return this.describeClientQuotasResponse(
+      request.apiVersion,
+      request.body,
+      this.clusterAuthorized(saslSession, clientHost, kafkaAclOperations.describe),
+    );
+  }
+
+  private handleAlterClientQuotasRequest(context: KafkaSecurityApiRequestContext) {
+    const { request, listener, clientHost, saslSession } = context;
+    this.assertApiVersion('AlterClientQuotas', request.apiVersion, clientQuotasMinVersion, clientQuotasMaxVersion);
+    return this.alterClientQuotasResponse(
+      request.apiVersion,
+      request.body,
+      listener,
+      this.clusterAuthorized(saslSession, clientHost, kafkaAclOperations.alter),
+      this.controllerForwardContext(request, clientHost, saslSession),
+    );
+  }
+
+  private async handleEnvelopeRequest(context: KafkaSecurityApiRequestContext): Promise<Uint8Array> {
+    const { request, signal, clientHost, connectionId, quotaContext, saslSession } = context;
+    if (context.listener !== 'controller') {
+      throw new KafkaProtocolError('Envelope is only supported on the controller listener');
+    }
+    if (request.apiVersion !== 0) {
+      return encodeEnvelopeResponse({ responseData: null, errorCode: unsupportedVersion });
+    }
+    let envelope;
+    try {
+      envelope = decodeEnvelopeRequest(request.body);
+    } catch {
+      return encodeEnvelopeResponse({ responseData: null, errorCode: invalidRequest });
+    }
+    if (!this.clusterAuthorized(saslSession, clientHost, kafkaAclOperations.clusterAction)) {
+      return encodeEnvelopeResponse({ responseData: null, errorCode: clusterAuthorizationFailed });
+    }
+    let forwardedRequest;
+    let forwardedClientHost: string;
+    let forwardedPrincipal = {
+      principal: saslSession.principal,
+      tokenAuthenticated: saslSession.tokenAuthenticated,
+    };
+    try {
+      forwardedRequest = decodeBrokerRequest(envelope.requestData);
+      forwardedClientHost = decodeEnvelopeClientHostAddress(envelope.clientHostAddress);
+      if (envelope.requestPrincipal !== null) {
+        forwardedPrincipal = decodeEnvelopePrincipal(envelope.requestPrincipal);
+      }
+    } catch {
+      return encodeEnvelopeResponse({ responseData: null, errorCode: invalidRequest });
+    }
+    if (forwardedRequest.apiKey === envelopeApiKey ||
+      (forwardedRequest.apiKey !== createAclsApiKey && forwardedRequest.apiKey !== deleteAclsApiKey &&
+        forwardedRequest.apiKey !== alterClientQuotasApiKey)) {
+      return encodeEnvelopeResponse({ responseData: null, errorCode: invalidRequest });
+    }
+    const supportedVersion = controllerApiVersions.find(({ apiKey }) => apiKey === forwardedRequest.apiKey);
+    if (!supportedVersion || forwardedRequest.apiVersion < supportedVersion.minVersion ||
+      forwardedRequest.apiVersion > supportedVersion.maxVersion) {
+      return encodeEnvelopeResponse({ responseData: null, errorCode: unsupportedVersion });
+    }
+    const forwardedSession = createKafkaSaslSession();
+    forwardedSession.principal = forwardedPrincipal.principal;
+    forwardedSession.tokenAuthenticated = forwardedPrincipal.tokenAuthenticated;
+    const forwardedBody = await this.dispatch(
+      forwardedRequest,
+      signal,
+      'controller',
+      forwardedClientHost,
+      connectionId,
+      forwardedSession,
+      quotaContext,
+    );
+    const responseData = forwardedBody === null
+      ? null
+      : encodeEnvelopeEmbeddedResponse(
+        forwardedRequest.apiKey,
+        forwardedRequest.apiVersion,
+        forwardedRequest.correlationId,
+        forwardedBody,
+      );
+    return encodeEnvelopeResponse({ responseData, errorCode: 0 });
+  }
+
+  private assertApiVersion(apiName: string, apiVersion: number, minimum: number, maximum: number): void {
+    if (apiVersion < minimum || apiVersion > maximum) {
+      throw new KafkaProtocolError(`${apiName} API version ${apiVersion} is not supported`);
+    }
+  }
+
+  private assertBrokerListener(apiName: string, listener: 'broker' | 'controller'): void {
+    if (listener !== 'broker') {
+      throw new KafkaProtocolError(`${apiName} is only supported on the broker listener`);
+    }
+  }
+
+  private clusterAuthorized(
+    saslSession: KafkaSaslSession,
+    clientHost: string,
+    operation: number,
+  ): boolean {
+    return this.isAuthorized(
+      saslSession.principal,
+      clientHost,
+      kafkaAclResourceTypes.cluster,
+      clusterResourceName,
+      operation,
+    );
+  }
+
+  private controllerForwardContext(
+    request: ReturnType<typeof decodeBrokerRequest>,
+    clientHost: string,
+    saslSession: KafkaSaslSession,
+  ): KafkaControllerForwardContext {
+    return {
+      clientId: request.clientId,
+      clientHost,
+      principal: saslSession.principal,
+      tokenAuthenticated: saslSession.tokenAuthenticated,
+    };
   }
 
   describeAclsResponse(apiVersion: number, body: Uint8Array, authorized: boolean): Uint8Array {
@@ -708,6 +725,19 @@ export class KafkaSecurityApiHandler {
       });
     }
 
+    const plan = await this.planClientQuotaMutations(request, results);
+
+    if (request.validateOnly || plan.records.length === 0) {
+      return encodeAlterClientQuotasResponse(apiVersion, { throttleTimeMs: 0, entries: results });
+    }
+    await this.persistClientQuotaMutations(plan, results);
+    return encodeAlterClientQuotasResponse(apiVersion, { throttleTimeMs: 0, entries: results });
+  }
+
+  private async planClientQuotaMutations(
+    request: KafkaAlterClientQuotasRequest,
+    results: KafkaAlterClientQuotasResult[],
+  ): Promise<ClientQuotaMutationPlan> {
     const entityCounts = new Map<string, number>();
     for (const entry of request.entries) {
       const key = clientQuotaEntityKey(entry.entity);
@@ -724,8 +754,7 @@ export class KafkaSecurityApiHandler {
       values.set(record.key, record.value);
     }
 
-    const records: KafkaClientQuotaRecord[] = [];
-    const recordEntryIndexes: number[] = [];
+    const plan: ClientQuotaMutationPlan = { records: [], entryIndexes: [] };
     for (let index = 0; index < request.entries.length; index += 1) {
       const entry = request.entries[index];
       const result = results[index];
@@ -734,80 +763,86 @@ export class KafkaSecurityApiHandler {
       }
       const entity = canonicalClientQuotaEntity(entry.entity);
       const entityKey = clientQuotaEntityKey(entity);
-      const error = entityCounts.get(entityKey) !== 1
+      const entityError = entityCounts.get(entityKey) !== 1
         ? 'Duplicate client quota entity in request.'
         : await validateKafkaClientQuotaEntity(entity);
-      if (error !== undefined) {
-        results[index] = { ...result, errorCode: invalidRequest, errorMessage: error };
+      if (entityError !== undefined) {
+        results[index] = { ...result, errorCode: invalidRequest, errorMessage: entityError };
         continue;
       }
-
-      const seenKeys = new Set<string>();
-      const plannedRecords: KafkaClientQuotaRecord[] = [];
-      let validationError: string | undefined;
-      const currentValues = currentByEntity.get(entityKey);
-      const ipEntity = entity.some(({ entityType }) => entityType === 'ip');
-      for (const operation of entry.ops) {
-        if (seenKeys.has(operation.key)) {
-          validationError = `Duplicate quota key ${operation.key}.`;
-          break;
-        }
-        seenKeys.add(operation.key);
-        const quotaValueError = validateKafkaClientQuotaValue(operation.key, operation.value, operation.remove, ipEntity);
-        if (quotaValueError !== undefined) {
-          validationError = quotaValueError;
-          break;
-        }
-        const currentValue = currentValues?.get(operation.key);
-        if (operation.remove) {
-          if (currentValue !== undefined) {
-            plannedRecords.push({
-              type: 'client-quota', entity, key: operation.key, value: 0, remove: true,
-            });
-          }
-        } else if (currentValue !== operation.value) {
-          plannedRecords.push({
-            type: 'client-quota', entity, key: operation.key, value: operation.value, remove: false,
-          });
-        }
-      }
-      if (validationError !== undefined) {
-        results[index] = { ...result, errorCode: invalidRequest, errorMessage: validationError };
+      const entryPlan = this.planClientQuotaEntry(entry, entity, currentByEntity.get(entityKey));
+      if (entryPlan.error !== undefined) {
+        results[index] = { ...result, errorCode: invalidRequest, errorMessage: entryPlan.error };
         continue;
       }
-      for (const record of plannedRecords) {
-        records.push(record);
-        recordEntryIndexes.push(index);
+      for (const record of entryPlan.records) {
+        plan.records.push(record);
+        plan.entryIndexes.push(index);
       }
     }
+    return plan;
+  }
 
-    if (request.validateOnly || records.length === 0) {
-      return encodeAlterClientQuotasResponse(apiVersion, { throttleTimeMs: 0, entries: results });
+  private planClientQuotaEntry(
+    entry: KafkaAlterClientQuotasRequest['entries'][number],
+    entity: readonly KafkaClientQuotaEntityComponent[],
+    currentValues: ReadonlyMap<string, number> | undefined,
+  ): ClientQuotaEntryPlan {
+    const seenKeys = new Set<string>();
+    const records: KafkaClientQuotaRecord[] = [];
+    const ipEntity = entity.some(({ entityType }) => entityType === 'ip');
+    for (const operation of entry.ops) {
+      if (seenKeys.has(operation.key)) {
+        return { records: [], error: `Duplicate quota key ${operation.key}.` };
+      }
+      seenKeys.add(operation.key);
+      const valueError = validateKafkaClientQuotaValue(operation.key, operation.value, operation.remove, ipEntity);
+      if (valueError !== undefined) {
+        return { records: [], error: valueError };
+      }
+      const currentValue = currentValues?.get(operation.key);
+      if (operation.remove && currentValue !== undefined) {
+        records.push({ type: 'client-quota', entity, key: operation.key, value: 0, remove: true });
+      } else if (!operation.remove && currentValue !== operation.value) {
+        records.push({ type: 'client-quota', entity, key: operation.key, value: operation.value, remove: false });
+      }
     }
+    return { records };
+  }
+
+  private async persistClientQuotaMutations(
+    plan: ClientQuotaMutationPlan,
+    results: KafkaAlterClientQuotasResult[],
+  ): Promise<void> {
     try {
-      const status = await this.requireLogManager().alterClientQuotaRecords(records, 30_000);
+      const status = await this.requireLogManager().alterClientQuotaRecords(plan.records, 30_000);
       if (status === 'timeout') {
-        for (const index of new Set(recordEntryIndexes)) {
-          const result = results[index];
-          if (result) {
-            results[index] = {
-              ...result,
-              errorCode: requestTimedOut,
-              errorMessage: 'Timed out waiting for client quota metadata to commit.',
-            };
-          }
-        }
+        this.setClientQuotaMutationErrors(
+          plan.entryIndexes,
+          results,
+          requestTimedOut,
+          'Timed out waiting for client quota metadata to commit.',
+        );
       }
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : 'Client quota metadata update failed.';
-      for (const index of new Set(recordEntryIndexes)) {
-        const result = results[index];
-        if (result) {
-          results[index] = { ...result, errorCode: kafkaStorageError, errorMessage: message };
-        }
-      }
+      this.setClientQuotaMutationErrors(plan.entryIndexes, results, kafkaStorageError, message);
     }
-    return encodeAlterClientQuotasResponse(apiVersion, { throttleTimeMs: 0, entries: results });
+  }
+
+  private setClientQuotaMutationErrors(
+    entryIndexes: readonly number[],
+    results: KafkaAlterClientQuotasResult[],
+    errorCode: number,
+    errorMessage: string,
+  ): void {
+    for (const index of new Set(entryIndexes)) {
+      const result = results[index];
+      if (!result) {
+        continue;
+      }
+      results[index] = { ...result, errorCode, errorMessage };
+    }
   }
 
   async createAclsResponse(
@@ -866,15 +901,23 @@ export class KafkaSecurityApiHandler {
     const knownAcls = new Set(logManager.getAcls().map(kafkaAclBindingKey));
     const records: KafkaAccessControlEntryRecord[] = [];
     const resultCodes = request.creations.map(() => ({ errorCode: 0, errorMessage: null as string | null }));
-    const recordResultIndices = new Map<string, number[]>();
+    const rejectedByRequestValidation = request.creations.map(() => false);
     for (let index = 0; index < request.creations.length; index += 1) {
       const binding = request.creations[index];
       if (!binding) {
         continue;
       }
-      const validationError = validateKafkaAclBinding(binding, apiVersion);
+      const validationError = validateKafkaAclBindingWithMetadataVersion(
+        binding,
+        apiVersion,
+        logManager.getFeatureLevel('metadata.version'),
+      );
       if (validationError !== undefined) {
-        resultCodes[index] = { errorCode: invalidRequest, errorMessage: validationError };
+        resultCodes[index] = {
+          errorCode: validationError.kind === 'unsupported-version' ? unsupportedVersion : invalidRequest,
+          errorMessage: validationError.message,
+        };
+        rejectedByRequestValidation[index] = true;
         continue;
       }
       const key = kafkaAclBindingKey(binding);
@@ -882,32 +925,56 @@ export class KafkaSecurityApiHandler {
         continue;
       }
       knownAcls.add(key);
+      if (records.length >= maxAclMutationRecords) {
+        return encodeCreateAclsResponse(apiVersion, {
+          throttleTimeMs: 0,
+          results: resultCodes.map((result, resultIndex) => rejectedByRequestValidation[resultIndex]
+            ? result
+            : { errorCode: unknownServerError, errorMessage: null }),
+        });
+      }
       records.push({ type: 'access-control-entry', id: generateKafkaUuid(), ...binding });
-      recordResultIndices.set(key, [index]);
     }
     if (records.length > 0) {
-      try {
-        const result = await logManager.alterAclRecords(records);
-        if (result === 'timeout') {
-          for (const indexes of recordResultIndices.values()) {
-            for (const index of indexes) {
-              resultCodes[index] = {
-                errorCode: requestTimedOut,
-                errorMessage: 'Timed out waiting for ACL metadata to commit.',
-              };
-            }
-          }
-        }
-      } catch (cause) {
-        const message = cause instanceof Error ? cause.message : 'ACL metadata update failed.';
-        for (const indexes of recordResultIndices.values()) {
-          for (const index of indexes) {
-            resultCodes[index] = { errorCode: kafkaStorageError, errorMessage: message };
-          }
-        }
-      }
+      await this.persistAclMutations(logManager, records, resultCodes, rejectedByRequestValidation);
     }
     return encodeCreateAclsResponse(apiVersion, { throttleTimeMs: 0, results: resultCodes });
+  }
+
+  private async persistAclMutations(
+    logManager: KafkaLogManager,
+    records: readonly KafkaAccessControlEntryRecord[],
+    resultCodes: Array<{ errorCode: number; errorMessage: string | null }>,
+    rejectedByRequestValidation: readonly boolean[],
+  ): Promise<void> {
+    try {
+      const result = await logManager.alterAclRecords(records);
+      if (result === 'timeout') {
+        this.setAclMutationErrors(
+          resultCodes,
+          rejectedByRequestValidation,
+          requestTimedOut,
+          'Timed out waiting for ACL metadata to commit.',
+        );
+      }
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : 'ACL metadata update failed.';
+      this.setAclMutationErrors(resultCodes, rejectedByRequestValidation, kafkaStorageError, message);
+    }
+  }
+
+  private setAclMutationErrors(
+    results: Array<{ errorCode: number; errorMessage: string | null }>,
+    rejectedByRequestValidation: readonly boolean[],
+    errorCode: number,
+    errorMessage: string,
+  ): void {
+    for (let index = 0; index < results.length; index += 1) {
+      if (rejectedByRequestValidation[index]) {
+        continue;
+      }
+      results[index] = { errorCode, errorMessage };
+    }
   }
 
   async deleteAclsResponse(
@@ -967,14 +1034,29 @@ export class KafkaSecurityApiHandler {
     const logManager = this.requireLogManager();
     const acls = logManager.getAcls().slice().sort(compareKafkaAcls);
     const recordsById = new Map<string, KafkaRemoveAccessControlEntryRecord>();
+    let oversizedAclDelete = false;
     const filterResults: KafkaDeleteAclsFilterResult[] = request.filters.map((filter) => {
       const validationError = validateKafkaAclFilter(filter, apiVersion);
       if (validationError !== undefined) {
         return { errorCode: invalidRequest, errorMessage: validationError, matchingAcls: [] };
       }
-      const matchingAcls = acls.filter((acl) => kafkaAclFilterMatches(filter, acl));
-      for (const acl of matchingAcls) {
+      if (oversizedAclDelete) {
+        return { errorCode: invalidRequest, errorMessage: oversizedAclDeleteMessage, matchingAcls: [] };
+      }
+      const matchingAcls: typeof acls = [];
+      for (const acl of acls) {
+        if (!kafkaAclFilterMatches(filter, acl)) {
+          continue;
+        }
+        if (recordsById.size >= maxAclMutationRecords) {
+          oversizedAclDelete = true;
+          break;
+        }
         recordsById.set(acl.id, { type: 'remove-access-control-entry', id: acl.id });
+        matchingAcls.push(acl);
+      }
+      if (oversizedAclDelete) {
+        return { errorCode: invalidRequest, errorMessage: oversizedAclDeleteMessage, matchingAcls: [] };
       }
       return {
         errorCode: 0,
@@ -986,42 +1068,51 @@ export class KafkaSecurityApiHandler {
         })),
       };
     });
+    if (oversizedAclDelete) {
+      return encodeDeleteAclsResponse(apiVersion, {
+        throttleTimeMs: 0,
+        filterResults: filterResults.map(() => ({
+          errorCode: invalidRequest,
+          errorMessage: oversizedAclDeleteMessage,
+          matchingAcls: [],
+        })),
+      });
+    }
     if (recordsById.size > 0) {
       try {
         const result = await logManager.alterAclRecords([...recordsById.values()]);
         if (result === 'timeout') {
+          const errorMessage = 'Timed out waiting for ACL metadata to commit.';
           for (let index = 0; index < filterResults.length; index += 1) {
-            const resultForFilter = filterResults[index];
-            if (resultForFilter && resultForFilter.errorCode === 0 && resultForFilter.matchingAcls.length > 0) {
-              filterResults[index] = {
-                ...resultForFilter,
+            const previous = filterResults[index];
+            filterResults[index] = previous
+              ? {
                 errorCode: requestTimedOut,
-                errorMessage: 'Timed out waiting for ACL metadata to commit.',
-                matchingAcls: resultForFilter.matchingAcls.map((match) => ({
-                  ...match,
+                errorMessage,
+                matchingAcls: previous.matchingAcls.map((matching) => ({
+                  ...matching,
                   errorCode: requestTimedOut,
-                  errorMessage: 'Timed out waiting for ACL metadata to commit.',
+                  errorMessage,
                 })),
-              };
-            }
+              }
+              : { errorCode: requestTimedOut, errorMessage, matchingAcls: [] };
           }
         }
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : 'ACL metadata update failed.';
         for (let index = 0; index < filterResults.length; index += 1) {
-          const resultForFilter = filterResults[index];
-          if (resultForFilter && resultForFilter.errorCode === 0 && resultForFilter.matchingAcls.length > 0) {
-            filterResults[index] = {
-              ...resultForFilter,
+          const previous = filterResults[index];
+          filterResults[index] = previous
+            ? {
               errorCode: kafkaStorageError,
               errorMessage: message,
-              matchingAcls: resultForFilter.matchingAcls.map((match) => ({
-                ...match,
+              matchingAcls: previous.matchingAcls.map((matching) => ({
+                ...matching,
                 errorCode: kafkaStorageError,
                 errorMessage: message,
               })),
-            };
-          }
+            }
+            : { errorCode: kafkaStorageError, errorMessage: message, matchingAcls: [] };
         }
       }
     }

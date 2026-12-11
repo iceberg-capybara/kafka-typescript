@@ -59,6 +59,243 @@ export interface KafkaFetchApiHandlerContext {
   ) => Promise<void>;
 }
 
+type KafkaFetchPartitionInput = ReturnType<typeof decodeFetchRequest>['topics'][number]['partitions'][number];
+
+interface KafkaFetchPartitionProcessing {
+  readonly context: KafkaFetchApiHandlerContext;
+  readonly apiVersion: number;
+  readonly request: ReturnType<typeof decodeFetchRequest>;
+  readonly principal: string;
+  readonly clientHost: string;
+  readonly replicaFetch: boolean;
+  readonly replicaFetchAuthorized: boolean;
+  readonly controllerAvailable: boolean;
+  readonly logManager: KafkaLogManager;
+  readonly topicName: string | null;
+  readonly metadata: KafkaTopicPartitionMetadata | undefined;
+  readonly partitionLog: KafkaPartitionLog | undefined;
+  readonly requested: KafkaFetchPartitionInput;
+  readonly totalBytes: number;
+  readonly responseDataBytesLimit: number;
+}
+
+interface KafkaFetchPartitionOutcome {
+  readonly response: KafkaFetchResponsePartition;
+  readonly bytes: number;
+  readonly hasError: boolean;
+  readonly hasLeaderEndpoint: boolean;
+}
+
+function fetchPartitionErrorCode(processing: KafkaFetchPartitionProcessing): number {
+  const { context, principal, clientHost, replicaFetch, replicaFetchAuthorized, topicName, metadata, requested } = processing;
+  if (replicaFetch && !replicaFetchAuthorized) {
+    return topicAuthorizationFailed;
+  }
+  if (topicName === null) {
+    return unknownTopicId;
+  }
+  if (!replicaFetch && !context.isAuthorized(
+    principal,
+    clientHost,
+    kafkaAclResourceTypes.topic,
+    topicName,
+    kafkaAclOperations.read,
+  )) {
+    return topicAuthorizationFailed;
+  }
+  if (!processing.controllerAvailable) {
+    return notLeaderOrFollower;
+  }
+  if (!metadata) {
+    return unknownTopicOrPartition;
+  }
+  if (requested.currentLeaderEpoch >= 0 && requested.currentLeaderEpoch < metadata.leaderEpoch) {
+    return fencedLeaderEpoch;
+  }
+  if (requested.currentLeaderEpoch > metadata.leaderEpoch) {
+    return unknownLeaderEpoch;
+  }
+  if (metadata.leaderId < 0) {
+    return leaderNotAvailable;
+  }
+  if (metadata.leaderId !== context.nodeId()) {
+    return notLeaderOrFollower;
+  }
+  return processing.partitionLog ? 0 : kafkaStorageError;
+}
+
+function failedFetchPartition(
+  processing: KafkaFetchPartitionProcessing,
+  errorCode: number,
+): KafkaFetchPartitionOutcome {
+  const { apiVersion, requested, metadata } = processing;
+  const includeCurrentLeader = apiVersion >= 16 && metadata !== undefined &&
+    (errorCode === notLeaderOrFollower || errorCode === fencedLeaderEpoch);
+  const responseErrorCode = apiVersion <= 5 && errorCode === kafkaStorageError
+    ? notLeaderOrFollower
+    : errorCode;
+  return {
+    response: {
+      partitionIndex: requested.partitionIndex,
+      errorCode: responseErrorCode,
+      highWatermark: 0n,
+      lastStableOffset: -1n,
+      logStartOffset: -1n,
+      abortedTransactions: null,
+      preferredReadReplica: -1,
+      records: null,
+      ...(includeCurrentLeader && metadata
+        ? { currentLeader: { leaderId: metadata.leaderId, leaderEpoch: metadata.leaderEpoch } }
+        : {}),
+    },
+    bytes: 0,
+    hasError: true,
+    hasLeaderEndpoint: includeCurrentLeader && metadata !== undefined && metadata.leaderId >= 0,
+  };
+}
+
+async function fetchPartitionOutcome(
+  processing: KafkaFetchPartitionProcessing,
+): Promise<KafkaFetchPartitionOutcome> {
+  const { context, apiVersion, request, replicaFetch, logManager, topicName, metadata, partitionLog, requested } = processing;
+  const partitionErrorCode = fetchPartitionErrorCode(processing);
+  if (partitionErrorCode !== 0) {
+    return failedFetchPartition(processing, partitionErrorCode);
+  }
+  if (topicName === null || metadata === undefined || partitionLog === undefined) {
+    return failedFetchPartition(processing, unknownTopicOrPartition);
+  }
+  if (replicaFetch && (!metadata.replicas.includes(request.replicaId) || request.replicaId === context.nodeId())) {
+    return {
+      response: {
+        partitionIndex: requested.partitionIndex,
+        errorCode: notLeaderOrFollower,
+        highWatermark: partitionLog.highWatermark,
+        lastStableOffset: partitionLog.lastStableOffset,
+        logStartOffset: partitionLog.logStartOffset,
+        abortedTransactions: null,
+        preferredReadReplica: -1,
+        records: null,
+      },
+      bytes: 0,
+      hasError: true,
+      hasLeaderEndpoint: false,
+    };
+  }
+  if (requested.fetchOffset > partitionLog.logEndOffset || requested.fetchOffset < partitionLog.logStartOffset) {
+    return {
+      response: {
+        partitionIndex: requested.partitionIndex,
+        errorCode: offsetOutOfRange,
+        highWatermark: partitionLog.highWatermark,
+        lastStableOffset: partitionLog.lastStableOffset,
+        logStartOffset: partitionLog.logStartOffset,
+        abortedTransactions: null,
+        preferredReadReplica: -1,
+        records: null,
+      },
+      bytes: 0,
+      hasError: true,
+      hasLeaderEndpoint: false,
+    };
+  }
+  const divergingEpoch = apiVersion >= 12 && requested.lastFetchedEpoch >= 0
+    ? partitionLog.validateOffsetAndEpoch(requested.fetchOffset, requested.lastFetchedEpoch)
+    : undefined;
+  if (divergingEpoch) {
+    return {
+      response: {
+        partitionIndex: requested.partitionIndex,
+        errorCode: 0,
+        highWatermark: partitionLog.highWatermark,
+        lastStableOffset: partitionLog.lastStableOffset,
+        logStartOffset: partitionLog.logStartOffset,
+        abortedTransactions: null,
+        preferredReadReplica: -1,
+        records: null,
+        divergingEpoch,
+      },
+      bytes: 0,
+      hasError: true,
+      hasLeaderEndpoint: false,
+    };
+  }
+  if (replicaFetch) {
+    await context.recordFollowerFetch(
+      topicName,
+      requested.partitionIndex,
+      request.replicaId,
+      requested.fetchOffset,
+      requested.logStartOffset,
+      metadata,
+      partitionLog,
+      logManager,
+    );
+  }
+  const result = await fetchPartitionRecords(processing, partitionLog);
+  if ('oversizedBatch' in result && result.oversizedBatch) {
+    return {
+      response: {
+        partitionIndex: requested.partitionIndex,
+        errorCode: messageTooLarge,
+        highWatermark: partitionLog.highWatermark,
+        lastStableOffset: partitionLog.lastStableOffset,
+        logStartOffset: partitionLog.logStartOffset,
+        abortedTransactions: null,
+        preferredReadReplica: -1,
+        records: null,
+      },
+      bytes: 0,
+      hasError: true,
+      hasLeaderEndpoint: false,
+    };
+  }
+  return {
+    response: {
+      partitionIndex: requested.partitionIndex,
+      errorCode: 0,
+      highWatermark: result.highWatermark,
+      lastStableOffset: result.lastStableOffset,
+      logStartOffset: result.logStartOffset,
+      abortedTransactions: result.abortedTransactions,
+      preferredReadReplica: -1,
+      records: result.records,
+    },
+    bytes: result.records?.byteLength ?? 0,
+    hasError: false,
+    hasLeaderEndpoint: false,
+  };
+}
+
+async function fetchPartitionRecords(
+  processing: KafkaFetchPartitionProcessing,
+  partitionLog: KafkaPartitionLog,
+) {
+  const { request, replicaFetch, requested, totalBytes, responseDataBytesLimit } = processing;
+  const remainingMaxBytes = Math.max(
+    0,
+    Math.min(request.maxBytes, responseDataBytesLimit) - totalBytes,
+  );
+  if (totalBytes > 0 && remainingMaxBytes === 0) {
+    const abortedTransactions = request.isolationLevel === 1 ? [] : null;
+    return {
+      records: null,
+      highWatermark: partitionLog.highWatermark,
+      lastStableOffset: partitionLog.lastStableOffset,
+      logStartOffset: partitionLog.logStartOffset,
+      abortedTransactions,
+    };
+  }
+  return partitionLog.fetch(
+    requested.fetchOffset,
+    Math.min(requested.maxBytes, remainingMaxBytes),
+    totalBytes === 0,
+    request.isolationLevel,
+    replicaFetch ? partitionLog.logEndOffset : partitionLog.highWatermark,
+    responseDataBytesLimit,
+  );
+}
+
 export async function fetchApiResponse(
   context: KafkaFetchApiHandlerContext,
   body: Uint8Array,
@@ -99,171 +336,33 @@ export async function fetchApiResponse(
     let hasError = false;
     let hasLeaderEndpoint = false;
     const controllerAvailable = context.hasCurrentMetadataLeader();
-    for (const topic of request.topics) {
+        for (const topic of request.topics) {
       const topicName = topic.topicId === undefined ? topic.name : logManager.getTopicName(topic.topicId) ?? null;
       const topicLogs = topicName === null ? undefined : logManager.getTopic(topicName);
       const topicMetadata = topicName === null ? [] : logManager.getTopicPartitionMetadata(topicName);
       const partitions: KafkaFetchResponsePartition[] = [];
       for (const requested of topic.partitions) {
-        const metadata = topicMetadata[requested.partitionIndex];
-        const partitionLog = topicLogs?.[requested.partitionIndex];
-        const partitionId = requested.partitionIndex;
-        let errorCode = 0;
-        if (replicaFetch && !replicaFetchAuthorized) {
-          errorCode = topicAuthorizationFailed;
-        } else if (topicName === null) {
-          errorCode = unknownTopicId;
-        } else if (!replicaFetch && !context.isAuthorized(
+        const outcome = await fetchPartitionOutcome({
+          context,
+          apiVersion,
+          request,
           principal,
           clientHost,
-          kafkaAclResourceTypes.topic,
+          replicaFetch,
+          replicaFetchAuthorized,
+          controllerAvailable,
+          logManager,
           topicName,
-          kafkaAclOperations.read,
-        )) {
-          errorCode = topicAuthorizationFailed;
-        } else if (!controllerAvailable) {
-          errorCode = notLeaderOrFollower;
-        } else if (!metadata) {
-          errorCode = unknownTopicOrPartition;
-        } else if (requested.currentLeaderEpoch >= 0 && requested.currentLeaderEpoch < metadata.leaderEpoch) {
-          errorCode = fencedLeaderEpoch;
-        } else if (requested.currentLeaderEpoch > metadata.leaderEpoch) {
-          errorCode = unknownLeaderEpoch;
-        } else if (metadata.leaderId < 0) {
-          errorCode = leaderNotAvailable;
-        } else if (metadata.leaderId !== context.nodeId()) {
-          errorCode = notLeaderOrFollower;
-        } else if (!partitionLog) {
-          errorCode = kafkaStorageError;
-        }
-        if (errorCode !== 0) {
-          hasError = true;
-          const includeCurrentLeader = apiVersion >= 16 && metadata &&
-            (errorCode === notLeaderOrFollower || errorCode === fencedLeaderEpoch);
-          if (includeCurrentLeader) {
-            hasLeaderEndpoint ||= metadata.leaderId >= 0;
-          }
-          partitions.push({
-            partitionIndex: partitionId,
-            errorCode: apiVersion <= 5 && errorCode === kafkaStorageError ? notLeaderOrFollower : errorCode,
-            highWatermark: 0n,
-            lastStableOffset: -1n,
-            logStartOffset: -1n,
-            abortedTransactions: null,
-            preferredReadReplica: -1,
-            records: null,
-            ...(includeCurrentLeader
-              ? { currentLeader: { leaderId: metadata.leaderId, leaderEpoch: metadata.leaderEpoch } }
-              : {}),
-          });
-          continue;
-        }
-        const currentMetadata = metadata as NonNullable<typeof metadata>;
-        const currentLog = partitionLog as NonNullable<typeof partitionLog>;
-        if (replicaFetch && (!currentMetadata.replicas.includes(request.replicaId) || request.replicaId === context.nodeId())) {
-          hasError = true;
-          partitions.push({
-            partitionIndex: partitionId,
-            errorCode: notLeaderOrFollower,
-            highWatermark: currentLog.highWatermark,
-            lastStableOffset: currentLog.lastStableOffset,
-            logStartOffset: currentLog.logStartOffset,
-            abortedTransactions: null,
-            preferredReadReplica: -1,
-            records: null,
-          });
-          continue;
-        }
-        if (requested.fetchOffset > currentLog.logEndOffset ||
-          requested.fetchOffset < currentLog.logStartOffset) {
-          hasError = true;
-          partitions.push({
-            partitionIndex: partitionId,
-            errorCode: offsetOutOfRange,
-            highWatermark: currentLog.highWatermark,
-            lastStableOffset: currentLog.lastStableOffset,
-            logStartOffset: currentLog.logStartOffset,
-            abortedTransactions: null,
-            preferredReadReplica: -1,
-            records: null,
-          });
-          continue;
-        }
-        const divergingEpoch = apiVersion >= 12 && requested.lastFetchedEpoch >= 0
-          ? currentLog.validateOffsetAndEpoch(requested.fetchOffset, requested.lastFetchedEpoch)
-          : undefined;
-        if (divergingEpoch) {
-          hasError = true;
-          partitions.push({
-            partitionIndex: partitionId,
-            errorCode: 0,
-            highWatermark: currentLog.highWatermark,
-            lastStableOffset: currentLog.lastStableOffset,
-            logStartOffset: currentLog.logStartOffset,
-            abortedTransactions: null,
-            preferredReadReplica: -1,
-            records: null,
-            divergingEpoch,
-          });
-          continue;
-        }
-        if (replicaFetch) {
-          await context.recordFollowerFetch(
-            topicName ?? '',
-            partitionId,
-            request.replicaId,
-            requested.fetchOffset,
-            requested.logStartOffset,
-            currentMetadata,
-            currentLog,
-            logManager,
-          );
-        }
-        const remainingMaxBytes = Math.max(
-          0,
-          Math.min(request.maxBytes, responseDataBytesLimit) - totalBytes,
-        );
-        const result = totalBytes > 0 && remainingMaxBytes === 0
-          ? {
-            records: null,
-            highWatermark: currentLog.highWatermark,
-            lastStableOffset: currentLog.lastStableOffset,
-            logStartOffset: currentLog.logStartOffset,
-            abortedTransactions: request.isolationLevel === 1 ? [] : null,
-          }
-          : await currentLog.fetch(
-            requested.fetchOffset,
-            Math.min(requested.maxBytes, remainingMaxBytes),
-            totalBytes === 0,
-            request.isolationLevel,
-            replicaFetch ? currentLog.logEndOffset : currentLog.highWatermark,
-            responseDataBytesLimit,
-          );
-        if ('oversizedBatch' in result && result.oversizedBatch) {
-          hasError = true;
-          partitions.push({
-            partitionIndex: partitionId,
-            errorCode: messageTooLarge,
-            highWatermark: currentLog.highWatermark,
-            lastStableOffset: currentLog.lastStableOffset,
-            logStartOffset: currentLog.logStartOffset,
-            abortedTransactions: null,
-            preferredReadReplica: -1,
-            records: null,
-          });
-          continue;
-        }
-        totalBytes += result.records?.byteLength ?? 0;
-        partitions.push({
-          partitionIndex: partitionId,
-          errorCode: 0,
-          highWatermark: result.highWatermark,
-          lastStableOffset: result.lastStableOffset,
-          logStartOffset: result.logStartOffset,
-          abortedTransactions: result.abortedTransactions,
-          preferredReadReplica: -1,
-          records: result.records,
+          metadata: topicMetadata[requested.partitionIndex],
+          partitionLog: topicLogs?.[requested.partitionIndex],
+          requested,
+          totalBytes,
+          responseDataBytesLimit,
         });
+        partitions.push(outcome.response);
+        totalBytes += outcome.bytes;
+        hasError ||= outcome.hasError;
+        hasLeaderEndpoint ||= outcome.hasLeaderEndpoint;
       }
       topics.push({
         name: topicName,

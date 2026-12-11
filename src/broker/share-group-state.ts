@@ -1,5 +1,6 @@
-import { invalidGroupId, invalidRequest, unsupportedVersion } from '../protocol/error-codes.js';
+import { invalidRequest, unsupportedVersion } from '../protocol/error-codes.js';
 import { compareKafkaStrings, compareKafkaUuids } from './consumer-group-assignor.js';
+import { computeGroupMetadataHash } from './group-metadata-hash.js';
 import type {
   KafkaShareGroupAssignment,
   KafkaShareGroupHeartbeatRequest,
@@ -34,6 +35,7 @@ export interface ShareGroupState {
   assignmentTimestamp: bigint;
   readonly members: Map<string, ShareGroupMemberState>;
   readonly targetAssignments: Map<string, KafkaShareTopicPartitions[]>;
+  statePartitionMetadataExists: boolean;
   readonly initializedTopicPartitions: Map<string, { readonly topicName: string; readonly partitions: Set<number> }>;
   readonly initializingTopicPartitions: Map<string, { readonly topicName: string; readonly partitions: Set<number> }>;
   readonly deletingTopics: Map<string, string>;
@@ -53,6 +55,7 @@ export function newShareGroupState(groupId: string): ShareGroupState {
     assignmentTimestamp: 0n,
     members: new Map(),
     targetAssignments: new Map(),
+    statePartitionMetadataExists: false,
     initializedTopicPartitions: new Map(),
     initializingTopicPartitions: new Map(),
     deletingTopics: new Map(),
@@ -84,6 +87,7 @@ export function cloneShareGroupState(group: ShareGroupState | undefined, groupId
   clone.metadataHash = group.metadataHash;
   clone.assignmentEpoch = group.assignmentEpoch;
   clone.assignmentTimestamp = group.assignmentTimestamp;
+  clone.statePartitionMetadataExists = group.statePartitionMetadataExists;
   for (const [memberId, member] of group.members) {
     clone.members.set(memberId, {
       ...member,
@@ -134,43 +138,60 @@ export function computeShareGroupTargetAssignments(
   logManager: KafkaLogManager,
 ): Map<string, KafkaShareTopicPartitions[]> {
   const assignments = new Map<string, Map<string, Set<number>>>();
-  for (const memberId of group.members.keys()) {
+  const memberIds = [...group.members.keys()].sort(compareKafkaStrings);
+  for (const memberId of memberIds) {
     assignments.set(memberId, new Map());
   }
-  const topicNames = new Set([...group.members.values()].flatMap((member) => member.subscribedTopicNames));
-  for (const topicName of [...topicNames].sort(compareKafkaStrings)) {
+  if (memberIds.length === 0) {
+    return new Map();
+  }
+
+  const subscriptions = new Map(memberIds.map((memberId) => [
+    memberId,
+    [...new Set(group.members.get(memberId)?.subscribedTopicNames ?? [])].sort(compareKafkaStrings),
+  ]));
+  const topicNames = [...new Set([...subscriptions.values()].flat())].sort(compareKafkaStrings);
+  const targetPartitionsByTopic = new Map<string, { readonly topicId: string; readonly partitions: number[] }>();
+  for (const topicName of topicNames) {
     const topicId = logManager.getTopicId(topicName);
-    const partitions = logManager.getTopicPartitionMetadata(topicName).map(({ partition }) => partition);
-    if (!topicId || partitions.length === 0) {
+    const initialized = topicId ? group.initializedTopicPartitions.get(topicId)?.partitions : undefined;
+    if (!topicId || !initialized || group.deletingTopics.has(topicId)) {
       continue;
     }
-    const subscribers = [...group.members.values()]
-      .filter((member) => member.subscribedTopicNames.includes(topicName))
-      .map((member) => member.memberId)
-      .sort(compareKafkaStrings);
-    if (subscribers.length === 0) {
-      continue;
-    }
-    const desiredSharing = Math.min(subscribers.length, Math.ceil(subscribers.length / partitions.length));
-    for (let partitionIndex = 0; partitionIndex < partitions.length; partitionIndex += 1) {
-      const partition = partitions[partitionIndex];
-      if (partition === undefined) {
+    const partitions = logManager.getTopicPartitionMetadata(topicName)
+      .map(({ partition }) => partition)
+      .filter((partition) => initialized.has(partition))
+      .sort((left, right) => left - right);
+    targetPartitionsByTopic.set(topicName, { topicId, partitions });
+  }
+
+  const assignPartitions = (
+    partitions: readonly { readonly topicId: string; readonly partition: number }[],
+    subscribers: readonly string[],
+  ): void => assignSharePartitions(group, assignments, partitions, subscribers);
+
+  const sameSubscriptionSet = (left: readonly string[], right: readonly string[]): boolean =>
+    left.length === right.length && left.every((topicName, index) => topicName === right[index]);
+  const firstSubscription = subscriptions.get(memberIds[0] ?? '') ?? [];
+  const homogeneous = memberIds.every((memberId) =>
+    sameSubscriptionSet(firstSubscription, subscriptions.get(memberId) ?? []));
+  if (homogeneous) {
+    const partitions = firstSubscription.flatMap((topicName) => {
+      const topic = targetPartitionsByTopic.get(topicName);
+      return topic?.partitions.map((partition) => ({ topicId: topic.topicId, partition })) ?? [];
+    });
+    assignPartitions(partitions, memberIds);
+  } else {
+    for (const topicName of topicNames) {
+      const topic = targetPartitionsByTopic.get(topicName);
+      if (!topic) {
         continue;
       }
-      const firstSubscriberIndex = partitionIndex * desiredSharing;
-      for (let shareIndex = 0; shareIndex < desiredSharing; shareIndex += 1) {
-        const memberId = subscribers[(firstSubscriberIndex + shareIndex) % subscribers.length];
-        if (!memberId) {
-          continue;
-        }
-        const memberAssignment = assignments.get(memberId);
-        if (!memberAssignment) {
-          continue;
-        }
-        const memberPartitions = memberAssignment.get(topicId) ?? new Set<number>();
-        memberPartitions.add(partition);
-        memberAssignment.set(topicId, memberPartitions);
-      }
+      const subscribers = memberIds.filter((memberId) => subscriptions.get(memberId)?.includes(topicName));
+      assignPartitions(
+        topic.partitions.map((partition) => ({ topicId: topic.topicId, partition })),
+        subscribers,
+      );
     }
   }
   return new Map([...assignments].map(([memberId, topics]) => [
@@ -182,6 +203,194 @@ export function computeShareGroupTargetAssignments(
         partitions: [...partitions].sort((left, right) => left - right),
       })),
   ]));
+}
+
+type ShareAssignmentPartition = { readonly topicId: string; readonly partition: number };
+
+interface ShareAssignmentState {
+  readonly desiredSharing: number;
+  readonly desiredAssignmentCounts: Map<string, number>;
+  readonly partitionByKey: Map<string, ShareAssignmentPartition>;
+  readonly ownersByPartition: Map<string, Set<string>>;
+  readonly partitionsByMember: Map<string, Set<string>>;
+}
+
+function assignSharePartitions(
+  group: ShareGroupState,
+  assignments: Map<string, Map<string, Set<number>>>,
+  partitions: readonly ShareAssignmentPartition[],
+  subscribers: readonly string[],
+): void {
+  if (partitions.length === 0 || subscribers.length === 0) {
+    return;
+  }
+  const orderedPartitions = [...partitions].sort((left, right) =>
+    compareKafkaUuids(left.topicId, right.topicId) || left.partition - right.partition);
+  const state = createShareAssignmentState(orderedPartitions, subscribers);
+  restoreShareAssignments(group, state, subscribers);
+  trimShareMemberAssignments(state, subscribers);
+  trimOverSharedPartitions(state);
+  fillShareAssignments(state, subscribers);
+  materializeShareAssignments(state, assignments);
+}
+
+function createShareAssignmentState(
+  orderedPartitions: readonly ShareAssignmentPartition[],
+  subscribers: readonly string[],
+): ShareAssignmentState {
+  const desiredSharing = Math.ceil(subscribers.length / orderedPartitions.length);
+  const preciseDesiredAssignmentCount = desiredSharing * orderedPartitions.length / subscribers.length;
+  const desiredAssignmentCounts = new Map(subscribers.map((memberId, index) => [
+    memberId,
+    Math.ceil(preciseDesiredAssignmentCount * (index + 1)) -
+      Math.ceil(preciseDesiredAssignmentCount * index),
+  ]));
+  const partitionByKey = new Map(orderedPartitions.map((partition) => [
+    sharePartitionKey(partition), partition,
+  ]));
+  const ownersByPartition = new Map<string, Set<string>>(
+    orderedPartitions.map((partition) => [sharePartitionKey(partition), new Set<string>()]),
+  );
+  const partitionsByMember = new Map(subscribers.map((memberId) => [memberId, new Set<string>()]));
+  return { desiredSharing, desiredAssignmentCounts, partitionByKey, ownersByPartition, partitionsByMember };
+}
+
+function restoreShareAssignments(
+  group: ShareGroupState,
+  state: ShareAssignmentState,
+  subscribers: readonly string[],
+): void {
+  for (const memberId of subscribers) {
+    const previousAssignment = group.targetAssignments.get(memberId) ?? [];
+    for (const topic of previousAssignment) {
+      for (const partition of topic.partitions) {
+        const key = `${topic.topicId}:${partition}`;
+        const owners = state.ownersByPartition.get(key);
+        const ownedPartitions = state.partitionsByMember.get(memberId);
+        if (owners && ownedPartitions) {
+          owners.add(memberId);
+          ownedPartitions.add(key);
+        }
+      }
+    }
+  }
+}
+
+function trimShareMemberAssignments(state: ShareAssignmentState, subscribers: readonly string[]): void {
+  for (const memberId of subscribers) {
+    const ownedPartitions = state.partitionsByMember.get(memberId);
+    const desiredCount = state.desiredAssignmentCounts.get(memberId) ?? 0;
+    if (!ownedPartitions || ownedPartitions.size <= desiredCount) {
+      continue;
+    }
+    const excess = [...ownedPartitions].sort((leftKey, rightKey) => {
+      const leftOwnerCount = state.ownersByPartition.get(leftKey)?.size ?? 0;
+      const rightOwnerCount = state.ownersByPartition.get(rightKey)?.size ?? 0;
+      return rightOwnerCount - leftOwnerCount || compareKafkaStrings(leftKey, rightKey);
+    });
+    for (const key of excess.slice(0, ownedPartitions.size - desiredCount)) {
+      removeShareAssignment(state, memberId, key);
+    }
+  }
+}
+
+function trimOverSharedPartitions(state: ShareAssignmentState): void {
+  for (const [key, owners] of state.ownersByPartition) {
+    if (owners.size <= state.desiredSharing) {
+      continue;
+    }
+    const overSharedOwners = [...owners].sort((left, right) =>
+      (state.partitionsByMember.get(right)?.size ?? 0) - (state.partitionsByMember.get(left)?.size ?? 0) ||
+      compareKafkaStrings(left, right));
+    for (const memberId of overSharedOwners.slice(0, owners.size - state.desiredSharing)) {
+      removeShareAssignment(state, memberId, key);
+    }
+  }
+}
+
+function fillShareAssignments(state: ShareAssignmentState, subscribers: readonly string[]): void {
+  const unfilledMembers = subscribers.filter((memberId) =>
+    (state.partitionsByMember.get(memberId)?.size ?? 0) < (state.desiredAssignmentCounts.get(memberId) ?? 0));
+  let nextMemberIndex = 0;
+  for (const [key] of state.ownersByPartition) {
+    const owners = state.ownersByPartition.get(key);
+    if (!owners) {
+      continue;
+    }
+    while (owners.size < state.desiredSharing && unfilledMembers.length > 0) {
+      const selectedIndex = findAvailableShareMember(owners, unfilledMembers, nextMemberIndex);
+      if (selectedIndex < 0) {
+        break;
+      }
+      const memberId = unfilledMembers[selectedIndex];
+      if (!memberId) {
+        break;
+      }
+      addShareAssignment(state, memberId, key);
+      nextMemberIndex = updateShareMemberCursor(state, unfilledMembers, selectedIndex, memberId);
+    }
+  }
+}
+
+function findAvailableShareMember(owners: ReadonlySet<string>, unfilledMembers: readonly string[], start: number): number {
+  for (let offset = 0; offset < unfilledMembers.length; offset += 1) {
+    const candidateIndex = (start + offset) % unfilledMembers.length;
+    const candidate = unfilledMembers[candidateIndex];
+    if (candidate !== undefined && !owners.has(candidate)) {
+      return candidateIndex;
+    }
+  }
+  return -1;
+}
+
+function updateShareMemberCursor(
+  state: ShareAssignmentState,
+  unfilledMembers: string[],
+  selectedIndex: number,
+  memberId: string,
+): number {
+  const desiredCount = state.desiredAssignmentCounts.get(memberId) ?? 0;
+  const currentCount = state.partitionsByMember.get(memberId)?.size ?? 0;
+  if (currentCount >= desiredCount) {
+    unfilledMembers.splice(selectedIndex, 1);
+    return unfilledMembers.length === 0 ? 0 : selectedIndex % unfilledMembers.length;
+  }
+  return unfilledMembers.length === 0 ? 0 : (selectedIndex + 1) % unfilledMembers.length;
+}
+
+function materializeShareAssignments(
+  state: ShareAssignmentState,
+  assignments: Map<string, Map<string, Set<number>>>,
+): void {
+  for (const [key, owners] of state.ownersByPartition) {
+    const partition = state.partitionByKey.get(key);
+    if (!partition) {
+      continue;
+    }
+    for (const memberId of owners) {
+      const memberAssignment = assignments.get(memberId);
+      if (!memberAssignment) {
+        continue;
+      }
+      const memberPartitions = memberAssignment.get(partition.topicId) ?? new Set<number>();
+      memberPartitions.add(partition.partition);
+      memberAssignment.set(partition.topicId, memberPartitions);
+    }
+  }
+}
+
+function removeShareAssignment(state: ShareAssignmentState, memberId: string, key: string): void {
+  state.ownersByPartition.get(key)?.delete(memberId);
+  state.partitionsByMember.get(memberId)?.delete(key);
+}
+
+function addShareAssignment(state: ShareAssignmentState, memberId: string, key: string): void {
+  state.ownersByPartition.get(key)?.add(memberId);
+  state.partitionsByMember.get(memberId)?.add(key);
+}
+
+function sharePartitionKey(partition: ShareAssignmentPartition): string {
+  return `${partition.topicId}:${partition.partition}`;
 }
 
 export function describeShareGroupAssignment(
@@ -229,24 +438,11 @@ export function shareGroupTargetAssignmentsEqual(
   });
 }
 
-export function hashShareGroupSubscriptions(group: ShareGroupState): bigint {
-  const counts = new Map<string, number>();
-  for (const member of group.members.values()) {
-    for (const topicName of member.subscribedTopicNames) {
-      if (group.members.size > 0) {
-        counts.set(topicName, (counts.get(topicName) ?? 0) + 1);
-      }
-    }
-  }
-  let hash = 0xcbf29ce484222325n;
-  for (const [topicName, count] of [...counts].sort(([left], [right]) => compareKafkaStrings(left, right))) {
-    const bytes = Buffer.from(`${topicName}\u0000${count}\u0000`, 'utf8');
-    for (const byte of bytes) {
-      hash ^= BigInt(byte);
-      hash = BigInt.asUintN(64, hash * 0x100000001b3n);
-    }
-  }
-  return BigInt.asIntN(64, hash);
+export function hashShareGroupSubscriptions(group: ShareGroupState, logManager: KafkaLogManager): bigint {
+  return computeGroupMetadataHash(
+    [...group.members.values()].flatMap((member) => member.subscribedTopicNames),
+    logManager,
+  );
 }
 
 export function shareHeartbeatError(errorCode: number, errorMessage: string | null = null): KafkaShareGroupHeartbeatResponse {
@@ -264,20 +460,26 @@ export function shareHeartbeatError(errorCode: number, errorMessage: string | nu
 export function validateShareGroupHeartbeatRequest(
   apiVersion: number,
   request: KafkaShareGroupHeartbeatRequest,
-): number {
+): { readonly errorCode: number; readonly errorMessage: string | null } {
   if (!Number.isInteger(apiVersion) || apiVersion !== 1) {
-    return unsupportedVersion;
+    return { errorCode: unsupportedVersion, errorMessage: null };
+  }
+  if (request.memberId.length === 0) {
+    return { errorCode: invalidRequest, errorMessage: "MemberId can't be empty." };
   }
   if (request.groupId.length === 0) {
-    return invalidGroupId;
+    return { errorCode: invalidRequest, errorMessage: "GroupId can't be empty." };
   }
-  if (request.memberId.length === 0 || request.rackId === '' || request.memberEpoch < -1 ||
-    request.subscribedTopicNames?.some((topicName) => topicName.length === 0)) {
-    return invalidRequest;
+  if (request.rackId === '') {
+    return { errorCode: invalidRequest, errorMessage: "RackId can't be empty." };
+  }
+  if (!Number.isInteger(request.memberEpoch) || request.memberEpoch < -1) {
+    return { errorCode: invalidRequest, errorMessage: 'MemberEpoch is invalid.' };
   }
   if (request.memberEpoch === 0 &&
-    (request.subscribedTopicNames === null || request.subscribedTopicNames.length === 0)) {
-    return invalidRequest;
+    (request.subscribedTopicNames === null || request.subscribedTopicNames.length === 0 ||
+      request.subscribedTopicNames.some((topicName) => topicName.length === 0))) {
+    return { errorCode: invalidRequest, errorMessage: 'SubscribedTopicNames must be set in first request.' };
   }
-  return 0;
+  return { errorCode: 0, errorMessage: null };
 }

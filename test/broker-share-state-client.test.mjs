@@ -101,14 +101,14 @@ test('share state client distinguishes existing, absent, and failed local coordi
   const resolve = ({ partition }) => {
     const count = (calls.get(partition) ?? 0) + 1;
     calls.set(partition, count);
-    if (partition === 0 && count === 2) return { errorCode: 15, broker: remoteBroker };
+    if (partition === 0 && count === 2) {return { errorCode: 15, broker: remoteBroker };}
     return { errorCode: 0, broker: localBroker };
   };
   const client = makeClient({
     readCoordinatorState: async ({ partition }) => {
-      if (partition === 0) return { errorCode: 42 };
-      if (partition === 2) return { errorCode: 19 };
-      if (partition === 9) throw new Error('local state read failed');
+      if (partition === 0) {return { errorCode: 42 };}
+      if (partition === 2) {return { errorCode: 19 };}
+      if (partition === 9) {throw new Error('local state read failed');}
       return { errorCode: 0, state: shareStateSnapshot() };
     },
     initializeCoordinatorState: async () => 0,
@@ -132,13 +132,13 @@ test('share state client distinguishes existing, absent, and failed local coordi
 test('share state client maps local alter and delete exceptions to partition results', async () => {
   const stateManager = {
     initializeCoordinatorState: async ({ partition }) => {
-      if (partition === 0) throw new KafkaProduceError(73, 'fenced');
-      if (partition === 1) throw new Error('local write failed');
+      if (partition === 0) {throw new KafkaProduceError(73, 'fenced');}
+      if (partition === 1) {throw new Error('local write failed');}
       return 0;
     },
     deleteCoordinatorState: async ({ partition }) => {
-      if (partition === 0) throw new KafkaProduceError(74, 'fenced');
-      if (partition === 1) throw new Error('local delete failed');
+      if (partition === 0) {throw new KafkaProduceError(74, 'fenced');}
+      if (partition === 1) {throw new Error('local delete failed');}
       return 0;
     },
   };
@@ -240,7 +240,7 @@ test('share state client maps remote batch failures and rejects omitted single p
   client.request = async (_broker, apiKey, apiVersion, body) => {
     if (apiKey === readShareGroupStateSummaryApiKey) {
       summaryRequests += 1;
-      if (summaryRequests > 1) throw new Error('remote summary coordinator unavailable');
+      if (summaryRequests > 1) {throw new Error('remote summary coordinator unavailable');}
       const request = decodeShareStateSummaryRequest(apiVersion, body);
       return encodeShareStateSummaryResponse(readShareGroupStateSummaryMaxVersion, {
         results: request.topics.map((topic) => ({
@@ -276,9 +276,9 @@ test('share state client maps remote batch failures and rejects omitted single p
   assert.equal(summary.results[0]?.partitions[0]?.errorCode, 15);
 
   client.request = async (_broker, apiKey) => {
-    if (apiKey === readShareGroupStateApiKey) return encodeShareStateReadResponse({ results: [] });
-    if (apiKey === writeShareGroupStateApiKey) return encodeShareStateWriteResponse({ results: [] });
-    if (apiKey === deleteShareGroupStateApiKey) return encodeShareStateDeleteResponse({ results: [] });
+    if (apiKey === readShareGroupStateApiKey) {return encodeShareStateReadResponse({ results: [] });}
+    if (apiKey === writeShareGroupStateApiKey) {return encodeShareStateWriteResponse({ results: [] });}
+    if (apiKey === deleteShareGroupStateApiKey) {return encodeShareStateDeleteResponse({ results: [] });}
     return encodeShareStateInitializeResponse({ results: [] });
   };
   await assert.rejects(client.initializeState(identity, 1, 0n), /omitted partition/u);

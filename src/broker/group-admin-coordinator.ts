@@ -10,6 +10,7 @@ import {
 import type { ConsumerGroupState } from './consumer-group-state.js';
 import type { ConsumerGroup } from './classic-group-coordinator.js';
 import type { ShareGroupState } from './share-group-state.js';
+import type { StreamsGroupState } from './streams-group-state.js';
 import type { OffsetValue } from './offset-coordinator.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 import type {
@@ -26,6 +27,7 @@ export interface KafkaGroupAdminCoordinatorContext {
   readonly groups: ReadonlyMap<string, ConsumerGroup>;
   readonly consumerGroups: ReadonlyMap<string, ConsumerGroupState>;
   readonly shareGroups: ReadonlyMap<string, ShareGroupState>;
+  readonly streamsGroups: ReadonlyMap<string, StreamsGroupState>;
   readonly offsets: ReadonlyMap<string, ReadonlyMap<string, ReadonlyMap<number, OffsetValue>>>;
   readonly consumerAssignors: readonly ('uniform' | 'range')[];
   readonly logManager: KafkaLogManager;
@@ -34,77 +36,158 @@ export interface KafkaGroupAdminCoordinatorContext {
   readonly pendingOffsetGroupIds: () => Set<string>;
 }
 
+function collectListGroupIds(context: KafkaGroupAdminCoordinatorContext): Set<string> {
+  const groupIds = new Set(context.groups.keys());
+  for (const groupId of context.consumerGroups.keys()) {
+    groupIds.add(groupId);
+  }
+  for (const groupId of context.shareGroups.keys()) {
+    groupIds.add(groupId);
+  }
+  for (const groupId of context.streamsGroups.keys()) {
+    groupIds.add(groupId);
+  }
+  for (const groupId of context.offsets.keys()) {
+    if (context.hasCommittedOffsets(groupId) || context.hasPendingTransactionalOffsets(groupId)) {
+      groupIds.add(groupId);
+    }
+  }
+  for (const groupId of context.pendingOffsetGroupIds()) {
+    groupIds.add(groupId);
+  }
+  return groupIds;
+}
+
+function matchesListGroupsFilters(
+  state: string,
+  type: string,
+  stateFilter: ReadonlySet<string>,
+  typeFilter: ReadonlySet<string>,
+): boolean {
+  const normalizedState = state.toLowerCase();
+  return (stateFilter.size === 0 || stateFilter.has(normalizedState)) &&
+    (typeFilter.size === 0 || typeFilter.has(type));
+}
+
 export class KafkaGroupAdminCoordinator {
   constructor(private readonly context: KafkaGroupAdminCoordinatorContext) {}
 
   listGroups(statesFilter: readonly string[], typesFilter: readonly string[]): readonly KafkaListedGroup[] {
     const stateFilter = new Set(statesFilter.map((state) => state.trim().toLowerCase()));
     const typeFilter = new Set(typesFilter.map((type) => type.trim().toLowerCase()));
-    const groupIds = new Set(this.context.groups.keys());
-    for (const groupId of this.context.consumerGroups.keys()) {
-      groupIds.add(groupId);
-    }
-    for (const groupId of this.context.shareGroups.keys()) {
-      groupIds.add(groupId);
-    }
-    for (const groupId of this.context.offsets.keys()) {
-      if (this.context.hasCommittedOffsets(groupId) || this.context.hasPendingTransactionalOffsets(groupId)) {
-        groupIds.add(groupId);
-      }
-    }
-    for (const groupId of this.context.pendingOffsetGroupIds()) {
-      groupIds.add(groupId);
-    }
     const listed: KafkaListedGroup[] = [];
-    for (const groupId of groupIds) {
-      const consumerGroup = this.context.consumerGroups.get(groupId);
-      if (consumerGroup) {
-        const state = describeConsumerGroupState(consumerGroup);
-        if ((stateFilter.size > 0 && !stateFilter.has(state.toLowerCase())) ||
-          (typeFilter.size > 0 && !typeFilter.has('consumer'))) {
-          continue;
-        }
-        listed.push({ groupId, protocolType: 'consumer', state, type: 'consumer' });
-        continue;
+    for (const groupId of collectListGroupIds(this.context)) {
+      const group = this.listedGroup(groupId, stateFilter, typeFilter);
+      if (group) {
+        listed.push(group);
       }
-      const shareGroup = this.context.shareGroups.get(groupId);
-      if (shareGroup) {
-        const state = shareGroup.members.size === 0 ? 'Empty' : 'Stable';
-        if ((stateFilter.size > 0 && !stateFilter.has(state.toLowerCase())) ||
-          (typeFilter.size > 0 && !typeFilter.has('share'))) {
-          continue;
-        }
-        listed.push({ groupId, protocolType: 'share', state, type: 'share' });
-        continue;
-      }
-      const group = this.context.groups.get(groupId);
-      const state = group ? describeGroupState(group.state) : 'Empty';
-      if ((stateFilter.size > 0 && !stateFilter.has(state.toLowerCase())) ||
-        (typeFilter.size > 0 && !typeFilter.has('classic'))) {
-        continue;
-      }
-      listed.push({ groupId, protocolType: group?.protocolType ?? '', state, type: 'classic' });
     }
     return listed.sort((left, right) => compareKafkaStrings(left.groupId, right.groupId));
+  }
+
+  private listedGroup(
+    groupId: string,
+    stateFilter: ReadonlySet<string>,
+    typeFilter: ReadonlySet<string>,
+  ): KafkaListedGroup | undefined {
+    if (this.context.consumerGroups.has(groupId)) {
+      return this.listedConsumerGroup(groupId, stateFilter, typeFilter);
+    }
+    if (this.context.shareGroups.has(groupId)) {
+      return this.listedShareGroup(groupId, stateFilter, typeFilter);
+    }
+    if (this.context.streamsGroups.has(groupId)) {
+      return this.listedStreamsGroup(groupId, stateFilter, typeFilter);
+    }
+    return this.listedClassicGroup(groupId, stateFilter, typeFilter);
+  }
+
+  private listedConsumerGroup(
+    groupId: string,
+    stateFilter: ReadonlySet<string>,
+    typeFilter: ReadonlySet<string>,
+  ): KafkaListedGroup | undefined {
+    const group = this.context.consumerGroups.get(groupId);
+    if (!group) {
+      return undefined;
+    }
+    const state = describeConsumerGroupState(group);
+    if (!matchesListGroupsFilters(state, 'consumer', stateFilter, typeFilter)) {
+      return undefined;
+    }
+    return { groupId, protocolType: 'consumer', state, type: 'consumer' };
+  }
+
+  private listedShareGroup(
+    groupId: string,
+    stateFilter: ReadonlySet<string>,
+    typeFilter: ReadonlySet<string>,
+  ): KafkaListedGroup | undefined {
+    const group = this.context.shareGroups.get(groupId);
+    if (!group) {
+      return undefined;
+    }
+    const state = group.members.size === 0 ? 'Empty' : 'Stable';
+    if (!matchesListGroupsFilters(state, 'share', stateFilter, typeFilter)) {
+      return undefined;
+    }
+    return { groupId, protocolType: 'share', state, type: 'share' };
+  }
+
+  private listedStreamsGroup(
+    groupId: string,
+    stateFilter: ReadonlySet<string>,
+    typeFilter: ReadonlySet<string>,
+  ): KafkaListedGroup | undefined {
+    const group = this.context.streamsGroups.get(groupId);
+    if (!group) {
+      return undefined;
+    }
+    const state = describeStreamsGroupState(group);
+    const filterState = state === 'NotReady' ? 'not_ready' : state.toLowerCase();
+    if (!matchesListGroupsFilters(filterState, 'streams', stateFilter, typeFilter)) {
+      return undefined;
+    }
+    return { groupId, protocolType: 'streams', state, type: 'streams' };
+  }
+
+  private listedClassicGroup(
+    groupId: string,
+    stateFilter: ReadonlySet<string>,
+    typeFilter: ReadonlySet<string>,
+  ): KafkaListedGroup | undefined {
+    const group = this.context.groups.get(groupId);
+    const state = group ? describeGroupState(group.state) : 'Empty';
+    if (!matchesListGroupsFilters(state, 'classic', stateFilter, typeFilter)) {
+      return undefined;
+    }
+    return { groupId, protocolType: group?.protocolType ?? '', state, type: 'classic' };
   }
 
   describeGroups(groupIds: readonly string[], apiVersion: number): readonly KafkaDescribedGroup[] {
     return groupIds.map((groupId) => {
       const group = this.context.groups.get(groupId);
-      const hasOffsets = !group && (this.context.hasCommittedOffsets(groupId) || this.context.hasPendingTransactionalOffsets(groupId));
+      const hasOtherGroupType = this.context.consumerGroups.has(groupId) || this.context.shareGroups.has(groupId) ||
+        this.context.streamsGroups.has(groupId);
+      const hasOffsets = !group && !hasOtherGroupType &&
+        (this.context.hasCommittedOffsets(groupId) || this.context.hasPendingTransactionalOffsets(groupId));
       if (!group && !hasOffsets) {
         return {
           errorCode: apiVersion >= 6 ? groupIdNotFound : 0,
-          ...(apiVersion >= 6 ? { errorMessage: null } : {}),
+          ...(apiVersion >= 6 ? {
+            errorMessage: hasOtherGroupType
+              ? `Group ${groupId} is not a classic group.`
+              : `Group ${groupId} not found.`,
+          } : {}),
           groupId,
-          groupState: '',
+          groupState: 'Dead',
           protocolType: '',
           protocolData: '',
           members: [],
           authorizedOperations: -0x8000_0000,
         };
       }
-      const isStable = group?.state === 'stable';
+      const isStable = group !== undefined && group.state === 'stable';
       return {
         errorCode: 0,
         ...(apiVersion >= 6 ? { errorMessage: null } : {}),
@@ -193,6 +276,8 @@ export class KafkaGroupAdminCoordinator {
 
 function describeGroupState(state: ConsumerGroup['state']): string {
   switch (state) {
+    case 'empty':
+      return 'Empty';
     case 'preparing':
       return 'PreparingRebalance';
     case 'completing':
@@ -211,6 +296,24 @@ function describeConsumerGroupState(group: ConsumerGroupState): string {
   }
   if ([...group.members.values()].some((member) =>
     member.currentAssignment.state !== 0 || member.currentAssignment.memberEpoch !== group.assignmentEpoch)) {
+    return 'Reconciling';
+  }
+  return 'Stable';
+}
+
+function describeStreamsGroupState(group: StreamsGroupState): string {
+  const members = [...group.members.values()].filter((member) => member.metadata !== null);
+  if (members.length === 0) {
+    return 'Empty';
+  }
+  if (group.topology === null || group.topology.epoch !== group.validatedTopologyEpoch) {
+    return 'NotReady';
+  }
+  if (group.groupEpoch > group.assignmentEpoch) {
+    return 'Assigning';
+  }
+  if (members.some((member) => member.currentAssignment?.state !== 1 ||
+    member.currentAssignment.memberEpoch !== group.assignmentEpoch)) {
     return 'Reconciling';
   }
   return 'Stable';

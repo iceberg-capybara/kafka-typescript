@@ -38,6 +38,33 @@ export interface KafkaBrokerRequestEvent {
 
 type KafkaBrokerRequest = ReturnType<typeof decodeBrokerRequest>;
 
+interface KafkaBrokerConnectionInputState {
+  readonly socket: Socket;
+  readonly listener: KafkaBrokerListener;
+  readonly connectionId: string;
+  readonly address: string;
+  readonly abortController: AbortController;
+  readonly saslSession: KafkaSaslSession;
+  readonly decoder: KafkaFrameDecoder;
+  requestTail: Promise<void>;
+  queuedRequests: number;
+  connectionBufferedRequestBytes: number;
+  queuedRequestBytes: number;
+  readonly clearIncompleteFrameTimer: () => void;
+  readonly scheduleIncompleteFrameTimer: () => void;
+  readonly releaseUnqueuedRequestBytes: () => void;
+  readonly refreshIdleTimeout: () => void;
+}
+
+interface KafkaBrokerRequestLabel {
+  value: string;
+}
+
+interface KafkaBrokerRequestOutcome {
+  responseBytes: number;
+  succeeded: boolean;
+}
+
 type KafkaBrokerDispatch = (
   request: KafkaBrokerRequest,
   signal: AbortSignal,
@@ -211,195 +238,26 @@ export class KafkaBrokerConnectionManager {
         queuedRequests === 0 ? this.options.connectionsMaxIdleMs : 0);
     };
     refreshIdleTimeout();
-    const processInputChunk = async (chunk: Uint8Array): Promise<void> => {
-      if (socket.destroyed || abortController.signal.aborted || this.options.isClosing()) {
-        return;
-      }
-      const chunkReservation = chunk.byteLength * 2;
-      if (chunkReservation > this.options.maxBufferedRequestBytes - connectionBufferedRequestBytes) {
-        throw new Error('Kafka request exceeds the aggregate request buffer limit for one connection');
-      }
-      await this.reserveBufferedRequestBytes(chunkReservation, abortController.signal,
-        this.options.requestReceiveTimeoutMs, address);
-      connectionBufferedRequestBytes += chunkReservation;
-      let frames: Uint8Array[];
-      try {
-        frames = decoder.push(chunk);
-      } catch (cause) {
-        brokerRequestDebug('request frame decode failed: %O', cause);
-        clearIncompleteFrameTimer();
-        releaseUnqueuedRequestBytes();
-        throw cause;
-      }
-      if (frames.length === 0) {
-        scheduleIncompleteFrameTimer();
-      } else {
-        clearIncompleteFrameTimer();
-      }
-      const frameOverheadBytes = frames.length * bufferedRequestFrameOverheadBytes;
-      if (!Number.isSafeInteger(frameOverheadBytes) ||
-        frameOverheadBytes > this.options.maxBufferedRequestBytes - connectionBufferedRequestBytes) {
-        throw new Error('Kafka request frames exceed the aggregate request buffer limit');
-      }
-      await this.reserveBufferedRequestBytes(frameOverheadBytes, abortController.signal,
-        this.options.requestReceiveTimeoutMs, address);
-      connectionBufferedRequestBytes += frameOverheadBytes;
-      for (const frame of frames) {
-        const frameReservation = (frame.byteLength + 4) * 2 + bufferedRequestFrameOverheadBytes;
-        queuedRequestBytes += frameReservation;
-        queuedRequests += 1;
-        let requestLabel = 'Kafka request frame';
-        const requestTask = requestTail.then(async () => {
-          if (socket.destroyed || abortController.signal.aborted) {
-            return;
-          }
-          if (frame.byteLength >= 4) {
-            const header = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-            const apiKey = header.getInt16(0);
-            const apiVersion = header.getInt16(2);
-            if (apiKey === offsetFetchApiKey) {
-              const headerVersion = requestHeaderVersionForApi(apiKey, apiVersion);
-              requestLabel = 'Kafka API ' + apiKey + ' v' + apiVersion + ' header v' + headerVersion;
-              brokerRequestDebug(
-                'OffsetFetch frame received: apiVersion=%d expectedHeaderVersion=%d frameBytes=%d',
-                apiVersion,
-                headerVersion,
-                frame.byteLength,
-              );
-            }
-          }
-          const request = decodeBrokerRequest(frame);
-          requestLabel = 'Kafka API ' + request.apiKey + ' v' + request.apiVersion;
-          if (saslSession.reauthenticationDeadlineMs !== undefined &&
-            performance.now() >= saslSession.reauthenticationDeadlineMs &&
-            request.apiKey !== 17 && request.apiKey !== 36) {
-            throw new Error('Kafka SASL session expired; re-authentication is required');
-          }
-          if (request.apiKey === offsetFetchApiKey) {
-            brokerRequestDebug(
-              'OffsetFetch header decoded: apiVersion=%d headerVersion=%d clientId=%s bodyBytes=%d',
-              request.apiVersion,
-              requestHeaderVersionForApi(request.apiKey, request.apiVersion),
-              request.clientId ?? '<null>',
-              request.body.byteLength,
-            );
-          }
-          const requestStartedAt = performance.now();
-          let responseMemoryBytes = 0;
-          const quotaContext: KafkaRequestQuotaContext = {
-            throttleTimeMs: 0,
-            awaitedWaitMs: 0,
-            reserveResponseBytes: async (bytes) => {
-              const waitStartedAt = performance.now();
-              await this.reserveBufferedResponseBytes(bytes, abortController.signal, address);
-              quotaContext.awaitedWaitMs += performance.now() - waitStartedAt;
-              responseMemoryBytes += bytes;
-            },
-            releaseResponseBytes: (bytes) => {
-              const releasedBytes = Math.min(responseMemoryBytes, Math.max(0, bytes));
-              responseMemoryBytes -= releasedBytes;
-              this.releaseBufferedResponseBytes(releasedBytes, address);
-            },
-          };
-          const requestBytes = request.body.byteLength;
-          let responseBytes = 0;
-          let succeeded = false;
-          let failure: unknown;
-          try {
-            const body = await this.options.dispatch(
-              request,
-              abortController.signal,
-              listener,
-              socket.remoteAddress ?? '',
-              connectionId,
-              saslSession,
-              quotaContext,
-            );
-            if (request.apiKey === 36 && saslSession.authenticated && !saslSession.failed) {
-              saslSession.reauthenticationDeadlineMs = saslSession.sessionLifetimeMs > 0
-                ? performance.now() + saslSession.sessionLifetimeMs
-                : undefined;
-            }
-            const requestThrottleTimeMs = this.options.clientQuotaManager.recordRequestTime(
-              saslSession.principal,
-              request.clientId,
-              Math.max(0, performance.now() - requestStartedAt - quotaContext.awaitedWaitMs),
-            );
-            quotaContext.throttleTimeMs = Math.max(quotaContext.throttleTimeMs, requestThrottleTimeMs);
-            const responseBody = body === null
-              ? null
-              : setResponseThrottleTime(
-                request.apiKey,
-                request.apiVersion,
-                body,
-                quotaContext.throttleTimeMs,
-              );
-            succeeded = true;
-            await waitForQuotaThrottle(quotaContext.throttleTimeMs, abortController.signal);
-            if (responseBody !== null && !socket.destroyed) {
-              const responseFrame = encodeBrokerResponse(
-                request.correlationId,
-                responseBody,
-                this.options.maxResponseBytes,
-                responseHeaderVersionForApi(request.apiKey, request.apiVersion) === 1,
-              );
-              responseBytes = responseFrame.byteLength;
-              await this.writeResponse(socket, responseFrame);
-              if (saslSession.failed && !socket.destroyed) {
-                socket.end();
-              }
-            }
-          } catch (cause) {
-            failure = cause;
-            throw cause;
-          } finally {
-            if (responseMemoryBytes > 0) {
-              quotaContext.releaseResponseBytes?.(responseMemoryBytes);
-            }
-            if (this.options.onRequest) {
-              try {
-                void Promise.resolve(this.options.onRequest({
-                  apiKey: request.apiKey,
-                  apiVersion: request.apiVersion,
-                  listener,
-                  requestBytes,
-                  durationMs: Math.max(
-                    0,
-                    performance.now() - requestStartedAt - quotaContext.awaitedWaitMs,
-                  ),
-                  throttleTimeMs: quotaContext.throttleTimeMs,
-                  responseBytes,
-                  succeeded,
-                  ...(failure === undefined ? {} : { failure }),
-                })).catch((cause: unknown) => {
-                  brokerRequestDebug('request observer failed: %O', cause);
-                });
-              } catch (cause) {
-                brokerRequestDebug('request observer failed: %O', cause);
-              }
-            }
-          }
-        }).catch((cause: unknown) => {
-          brokerRequestDebug('%s failed: %O', requestLabel, cause);
-          socket.destroy();
-        });
-        requestTail = requestTask;
-        this.requestTasks.add(requestTask);
-        const finishRequest = (): void => {
-          this.requestTasks.delete(requestTask);
-          queuedRequests -= 1;
-          queuedRequestBytes -= frameReservation;
-          connectionBufferedRequestBytes -= frameReservation;
-          this.releaseBufferedRequestBytes(frameReservation, address);
-          if (queuedRequests === 0 && !socket.destroyed && !this.options.isClosing()) {
-            refreshIdleTimeout();
-          }
-        };
-        void requestTask.then(finishRequest, finishRequest);
-      }
-      if (frames.length > 0) {
-        await requestTail;
-      }
+    const inputState: KafkaBrokerConnectionInputState = {
+      socket,
+      listener,
+      connectionId,
+      address,
+      abortController,
+      saslSession,
+      decoder,
+      get requestTail() { return requestTail; },
+      set requestTail(value: Promise<void>) { requestTail = value; },
+      get queuedRequests() { return queuedRequests; },
+      set queuedRequests(value: number) { queuedRequests = value; },
+      get connectionBufferedRequestBytes() { return connectionBufferedRequestBytes; },
+      set connectionBufferedRequestBytes(value: number) { connectionBufferedRequestBytes = value; },
+      get queuedRequestBytes() { return queuedRequestBytes; },
+      set queuedRequestBytes(value: number) { queuedRequestBytes = value; },
+      clearIncompleteFrameTimer,
+      scheduleIncompleteFrameTimer,
+      releaseUnqueuedRequestBytes,
+      refreshIdleTimeout,
     };
     const processPendingInputChunks = (): void => {
       if (processingInputChunks) {
@@ -410,7 +268,7 @@ export class KafkaBrokerConnectionManager {
         while (pendingInputChunks.length > 0 && !socket.destroyed && !this.options.isClosing()) {
           const chunk = pendingInputChunks.shift();
           if (chunk) {
-            await processInputChunk(chunk);
+            await this.processInputChunk(inputState, chunk);
           }
         }
       })().catch((cause: unknown) => {
@@ -458,6 +316,269 @@ export class KafkaBrokerConnectionManager {
       this.options.clientTelemetryManager.onDisconnect(connectionId);
     });
     socket.resume();
+  }
+
+  private async processInputChunk(state: KafkaBrokerConnectionInputState, chunk: Uint8Array): Promise<void> {
+    if (state.socket.destroyed || state.abortController.signal.aborted || this.options.isClosing()) {
+      return;
+    }
+    const chunkReservation = chunk.byteLength * 2;
+    if (chunkReservation > this.options.maxBufferedRequestBytes - state.connectionBufferedRequestBytes) {
+      throw new Error('Kafka request exceeds the aggregate request buffer limit for one connection');
+    }
+    await this.reserveBufferedRequestBytes(
+      chunkReservation,
+      state.abortController.signal,
+      this.options.requestReceiveTimeoutMs,
+      state.address,
+    );
+    state.connectionBufferedRequestBytes += chunkReservation;
+    const frames = this.decodeInputChunk(state, chunk);
+    if (frames.length === 0) {
+      state.scheduleIncompleteFrameTimer();
+    } else {
+      state.clearIncompleteFrameTimer();
+    }
+    const frameOverheadBytes = frames.length * bufferedRequestFrameOverheadBytes;
+    if (!Number.isSafeInteger(frameOverheadBytes) ||
+      frameOverheadBytes > this.options.maxBufferedRequestBytes - state.connectionBufferedRequestBytes) {
+      throw new Error('Kafka request frames exceed the aggregate request buffer limit');
+    }
+    await this.reserveBufferedRequestBytes(
+      frameOverheadBytes,
+      state.abortController.signal,
+      this.options.requestReceiveTimeoutMs,
+      state.address,
+    );
+    state.connectionBufferedRequestBytes += frameOverheadBytes;
+    for (const frame of frames) {
+      this.queueRequestFrame(state, frame);
+    }
+    if (frames.length > 0) {
+      await state.requestTail;
+    }
+    if (!state.decoder.hasIncompleteFrame) {
+      state.releaseUnqueuedRequestBytes();
+    }
+  }
+
+  private decodeInputChunk(state: KafkaBrokerConnectionInputState, chunk: Uint8Array): Uint8Array[] {
+    try {
+      return state.decoder.push(chunk);
+    } catch (cause) {
+      brokerRequestDebug('request frame decode failed: %O', cause);
+      state.clearIncompleteFrameTimer();
+      state.releaseUnqueuedRequestBytes();
+      throw cause;
+    }
+  }
+
+  private queueRequestFrame(state: KafkaBrokerConnectionInputState, frame: Uint8Array): void {
+    const frameReservation = (frame.byteLength + 4) * 2 + bufferedRequestFrameOverheadBytes;
+    state.queuedRequestBytes += frameReservation;
+    state.queuedRequests += 1;
+    const requestLabel: KafkaBrokerRequestLabel = { value: 'Kafka request frame' };
+    const requestTask = state.requestTail
+      .then(() => this.processRequestFrame(state, frame, requestLabel))
+      .catch((cause: unknown) => {
+        brokerRequestDebug('%s failed: %O', requestLabel.value, cause);
+        state.socket.destroy();
+      });
+    state.requestTail = requestTask;
+    this.requestTasks.add(requestTask);
+    const finishRequest = (): void => this.finishQueuedRequest(state, requestTask, frameReservation);
+    void requestTask.then(finishRequest, finishRequest);
+  }
+
+  private finishQueuedRequest(
+    state: KafkaBrokerConnectionInputState,
+    requestTask: Promise<void>,
+    frameReservation: number,
+  ): void {
+    this.requestTasks.delete(requestTask);
+    state.queuedRequests -= 1;
+    state.queuedRequestBytes -= frameReservation;
+    state.connectionBufferedRequestBytes -= frameReservation;
+    this.releaseBufferedRequestBytes(frameReservation, state.address);
+    if (state.queuedRequests === 0 && !state.socket.destroyed && !this.options.isClosing()) {
+      state.refreshIdleTimeout();
+    }
+  }
+
+  private async processRequestFrame(
+    state: KafkaBrokerConnectionInputState,
+    frame: Uint8Array,
+    requestLabel: KafkaBrokerRequestLabel,
+  ): Promise<void> {
+    if (state.socket.destroyed || state.abortController.signal.aborted) {
+      return;
+    }
+    this.logOffsetFetchFrame(frame, requestLabel);
+    const request = decodeBrokerRequest(frame);
+    requestLabel.value = 'Kafka API ' + request.apiKey + ' v' + request.apiVersion;
+    this.validateSaslReauthentication(state.saslSession, request.apiKey);
+    this.logOffsetFetchRequest(request);
+    const requestStartedAt = performance.now();
+    let responseMemoryBytes = 0;
+    const quotaContext: KafkaRequestQuotaContext = {
+      throttleTimeMs: 0,
+      awaitedWaitMs: 0,
+      reserveResponseBytes: async (bytes) => {
+        const waitStartedAt = performance.now();
+        await this.reserveBufferedResponseBytes(bytes, state.abortController.signal, state.address);
+        quotaContext.awaitedWaitMs += performance.now() - waitStartedAt;
+        responseMemoryBytes += bytes;
+      },
+      releaseResponseBytes: (bytes) => {
+        const releasedBytes = Math.min(responseMemoryBytes, Math.max(0, bytes));
+        responseMemoryBytes -= releasedBytes;
+        this.releaseBufferedResponseBytes(releasedBytes, state.address);
+      },
+    };
+    const outcome: KafkaBrokerRequestOutcome = { responseBytes: 0, succeeded: false };
+    let failure: unknown;
+    try {
+      await this.dispatchAndWriteRequestResponse(state, request, quotaContext, requestStartedAt, outcome);
+    } catch (cause) {
+      failure = cause;
+      throw cause;
+    } finally {
+      this.releaseRequestResponseMemory(quotaContext, responseMemoryBytes);
+      this.notifyRequestObserver(request, state.listener, requestStartedAt, quotaContext, outcome, failure);
+    }
+  }
+
+  private logOffsetFetchFrame(frame: Uint8Array, requestLabel: KafkaBrokerRequestLabel): void {
+    if (frame.byteLength < 4) {
+      return;
+    }
+    const header = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    const apiKey = header.getInt16(0);
+    if (apiKey !== offsetFetchApiKey) {
+      return;
+    }
+    const apiVersion = header.getInt16(2);
+    const headerVersion = requestHeaderVersionForApi(apiKey, apiVersion);
+    requestLabel.value = 'Kafka API ' + apiKey + ' v' + apiVersion + ' header v' + headerVersion;
+    brokerRequestDebug(
+      'OffsetFetch frame received: apiVersion=%d expectedHeaderVersion=%d frameBytes=%d',
+      apiVersion,
+      headerVersion,
+      frame.byteLength,
+    );
+  }
+
+  private validateSaslReauthentication(saslSession: KafkaSaslSession, apiKey: number): void {
+    if (saslSession.reauthenticationDeadlineMs === undefined ||
+      performance.now() < saslSession.reauthenticationDeadlineMs || apiKey === 17 || apiKey === 36) {
+      return;
+    }
+    throw new Error('Kafka SASL session expired; re-authentication is required');
+  }
+
+  private logOffsetFetchRequest(request: KafkaBrokerRequest): void {
+    if (request.apiKey !== offsetFetchApiKey) {
+      return;
+    }
+    brokerRequestDebug(
+      'OffsetFetch header decoded: apiVersion=%d headerVersion=%d clientId=%s bodyBytes=%d',
+      request.apiVersion,
+      requestHeaderVersionForApi(request.apiKey, request.apiVersion),
+      request.clientId ?? '<null>',
+      request.body.byteLength,
+    );
+  }
+
+  private async dispatchAndWriteRequestResponse(
+    state: KafkaBrokerConnectionInputState,
+    request: KafkaBrokerRequest,
+    quotaContext: KafkaRequestQuotaContext,
+    requestStartedAt: number,
+    outcome: KafkaBrokerRequestOutcome,
+  ): Promise<void> {
+    const body = await this.options.dispatch(
+      request,
+      state.abortController.signal,
+      state.listener,
+      state.socket.remoteAddress ?? '',
+      state.connectionId,
+      state.saslSession,
+      quotaContext,
+    );
+    this.refreshSaslReauthenticationDeadline(state.saslSession, request.apiKey);
+    const requestThrottleTimeMs = this.options.clientQuotaManager.recordRequestTime(
+      state.saslSession.principal,
+      request.clientId,
+      Math.max(0, performance.now() - requestStartedAt - quotaContext.awaitedWaitMs),
+    );
+    quotaContext.throttleTimeMs = Math.max(quotaContext.throttleTimeMs, requestThrottleTimeMs);
+    const responseBody = body === null
+      ? null
+      : setResponseThrottleTime(request.apiKey, request.apiVersion, body, quotaContext.throttleTimeMs);
+    outcome.succeeded = true;
+    await waitForQuotaThrottle(quotaContext.throttleTimeMs, state.abortController.signal);
+    if (responseBody === null || state.socket.destroyed) {
+      return;
+    }
+    const responseFrame = encodeBrokerResponse(
+      request.correlationId,
+      responseBody,
+      this.options.maxResponseBytes,
+      responseHeaderVersionForApi(request.apiKey, request.apiVersion) === 1,
+    );
+    outcome.responseBytes = responseFrame.byteLength;
+    await this.writeResponse(state.socket, responseFrame);
+    if (state.saslSession.failed && !state.socket.destroyed) {
+      state.socket.end();
+    }
+  }
+
+  private refreshSaslReauthenticationDeadline(saslSession: KafkaSaslSession, apiKey: number): void {
+    if (apiKey !== 36 || !saslSession.authenticated || saslSession.failed) {
+      return;
+    }
+    saslSession.reauthenticationDeadlineMs = saslSession.sessionLifetimeMs > 0
+      ? performance.now() + saslSession.sessionLifetimeMs
+      : undefined;
+  }
+
+  private releaseRequestResponseMemory(
+    quotaContext: KafkaRequestQuotaContext,
+    responseMemoryBytes: number,
+  ): void {
+    if (responseMemoryBytes > 0) {
+      quotaContext.releaseResponseBytes?.(responseMemoryBytes);
+    }
+  }
+
+  private notifyRequestObserver(
+    request: KafkaBrokerRequest,
+    listener: KafkaBrokerListener,
+    requestStartedAt: number,
+    quotaContext: KafkaRequestQuotaContext,
+    outcome: KafkaBrokerRequestOutcome,
+    failure: unknown,
+  ): void {
+    if (!this.options.onRequest) {
+      return;
+    }
+    try {
+      void Promise.resolve(this.options.onRequest({
+        apiKey: request.apiKey,
+        apiVersion: request.apiVersion,
+        listener,
+        requestBytes: request.body.byteLength,
+        durationMs: Math.max(0, performance.now() - requestStartedAt - quotaContext.awaitedWaitMs),
+        throttleTimeMs: quotaContext.throttleTimeMs,
+        responseBytes: outcome.responseBytes,
+        succeeded: outcome.succeeded,
+        ...(failure === undefined ? {} : { failure }),
+      })).catch((cause: unknown) => {
+        brokerRequestDebug('request observer failed: %O', cause);
+      });
+    } catch (cause) {
+      brokerRequestDebug('request observer failed: %O', cause);
+    }
   }
 
   closeConnections(): void {
@@ -768,81 +889,25 @@ export class KafkaBrokerConnectionManager {
   }
 }
 
+const alwaysThrottledResponseApiKeys = new Set([
+  19, 37, 22, 23, 24, 25, 26, 28, 29, 30, 31, 33, 34, 35, 42, 43, 44, 45, 46, 48,
+  49, 50, 51, 57, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 73, 75, 76, 77, 78, 79,
+  80, 81, 82, 21,
+]);
+const throttledResponseMinimumVersion = new Map([
+  [1, 1], [2, 2], [3, 3], [8, 3], [9, 3], [10, 1], [11, 2], [12, 1], [13, 1], [14, 1],
+  [15, 1], [16, 1], [20, 1], [32, 1],
+]);
+
 function responseThrottleOffset(apiKey: number, apiVersion: number): number | null {
-  switch (apiKey) {
-    case 19:
-    case 37:
-    case 22:
-    case 23:
-    case 24:
-    case 25:
-    case 26:
-    case 28:
-    case 29:
-    case 30:
-    case 31:
-    case 33:
-    case 34:
-    case 35:
-    case 42:
-    case 43:
-    case 44:
-    case 45:
-    case 46:
-    case 48:
-    case 49:
-    case 50:
-    case 51:
-    case 57:
-    case 60:
-    case 61:
-    case 62:
-    case 63:
-    case 64:
-    case 65:
-    case 66:
-    case 67:
-    case 68:
-    case 69:
-    case 75:
-    case 76:
-    case 77:
-    case 78:
-    case 79:
-    case 80:
-    case 81:
-    case 82:
-    case 73:
-      return 0;
-    case 1:
-      return apiVersion >= 1 ? 0 : null;
-    case 2:
-      return apiVersion >= 2 ? 0 : null;
-    case 3:
-      return apiVersion >= 3 ? 0 : null;
-    case 8:
-    case 9:
-      return apiVersion >= 3 ? 0 : null;
-    case 11:
-      return apiVersion >= 2 ? 0 : null;
-    case 12:
-      return apiVersion >= 1 ? 0 : null;
-    case 14:
-      return apiVersion >= 1 ? 0 : null;
-    case 10:
-    case 13:
-    case 15:
-    case 16:
-    case 20:
-    case 32:
-      return apiVersion >= 1 ? 0 : null;
-    case 21:
-      return 0;
-    case 47:
-      return 2;
-    default:
-      return null;
+  if (apiKey === 47) {
+    return 2;
   }
+  if (alwaysThrottledResponseApiKeys.has(apiKey)) {
+    return 0;
+  }
+  const minimumVersion = throttledResponseMinimumVersion.get(apiKey);
+  return minimumVersion !== undefined && apiVersion >= minimumVersion ? 0 : null;
 }
 
 function setResponseThrottleTime(

@@ -300,11 +300,10 @@ export class KafkaShareStateManager {
       if (current.stateEpoch > partition.stateEpoch) {
         return fencedStateEpoch;
       }
-      const startOffset = partition.startOffset === -1n
-        ? current.startOffset
-        : current.startOffset < partition.startOffset
-          ? partition.startOffset
-          : current.startOffset;
+      let startOffset = current.startOffset;
+      if (partition.startOffset !== -1n && current.startOffset < partition.startOffset) {
+        startOffset = partition.startOffset;
+      }
       let deliveryCompleteCount = partition.deliveryCompleteCount;
       if (partition.startOffset === current.startOffset) {
         deliveryCompleteCount = Math.max(deliveryCompleteCount, current.deliveryCompleteCount);
@@ -394,7 +393,7 @@ export class KafkaShareStateManager {
       this.maintenanceTimer = undefined;
     }
     await this.maintenanceTask;
-    await Promise.all([...this.partitionTails.values()]);
+    await Promise.all(this.partitionTails.values());
   }
 
   private async appendRecord(

@@ -37,6 +37,16 @@ export interface KafkaReplicaProgressTrackerOptions {
   readonly submitInSyncReplicaChange: InSyncReplicaChange;
 }
 
+function mapForPartition<T>(map: Map<string, Map<number, T>>, key: string): Map<number, T> {
+  const existing = map.get(key);
+  if (existing) {
+    return existing;
+  }
+  const created = new Map<number, T>();
+  map.set(key, created);
+  return created;
+}
+
 export class KafkaReplicaProgressTracker {
   readonly replicaFetchOffsets = new Map<string, Map<number, bigint>>();
   readonly replicaLogStartOffsets = new Map<string, Map<number, bigint>>();
@@ -176,42 +186,27 @@ export class KafkaReplicaProgressTracker {
     const previousLeaderEndOffset = this.replicaFetchLeaderEndOffsets.get(key)?.get(replicaId);
     const caughtUpTimes = this.replicaLastCaughtUpTimes.get(key) ?? new Map<number, number>();
     const previousCaughtUpAt = caughtUpTimes.get(replicaId) ?? 0;
-    const caughtUpAt = fetchOffset >= leaderEndOffset
-      ? Math.max(previousCaughtUpAt, fetchedAt)
-      : previousLeaderEndOffset !== undefined && fetchOffset >= previousLeaderEndOffset
-        ? Math.max(previousCaughtUpAt, previousFetchAt)
-        : previousCaughtUpAt;
-    let replicaOffsets = this.replicaFetchOffsets.get(key);
-    if (!replicaOffsets) {
-      replicaOffsets = new Map();
-      this.replicaFetchOffsets.set(key, replicaOffsets);
+    let caughtUpAt = previousCaughtUpAt;
+    if (fetchOffset >= leaderEndOffset) {
+      caughtUpAt = Math.max(previousCaughtUpAt, fetchedAt);
+    } else if (previousLeaderEndOffset !== undefined && fetchOffset >= previousLeaderEndOffset) {
+      caughtUpAt = Math.max(previousCaughtUpAt, previousFetchAt);
     }
+    const replicaOffsets = mapForPartition(this.replicaFetchOffsets, key);
     replicaOffsets.set(replicaId, fetchOffset > leaderEndOffset ? leaderEndOffset : fetchOffset);
     caughtUpTimes.set(replicaId, caughtUpAt);
     this.replicaLastCaughtUpTimes.set(key, caughtUpTimes);
-    let previousLeaderEndOffsets = this.replicaFetchLeaderEndOffsets.get(key);
-    if (!previousLeaderEndOffsets) {
-      previousLeaderEndOffsets = new Map();
-      this.replicaFetchLeaderEndOffsets.set(key, previousLeaderEndOffsets);
-    }
+    const previousLeaderEndOffsets = mapForPartition(this.replicaFetchLeaderEndOffsets, key);
     previousLeaderEndOffsets.set(replicaId, leaderEndOffset);
     if (logStartOffset >= 0n && logStartOffset <= fetchOffset) {
-      let replicaStartOffsets = this.replicaLogStartOffsets.get(key);
-      if (!replicaStartOffsets) {
-        replicaStartOffsets = new Map();
-        this.replicaLogStartOffsets.set(key, replicaStartOffsets);
-      }
+      const replicaStartOffsets = mapForPartition(this.replicaLogStartOffsets, key);
       const previousLogStartOffset = replicaStartOffsets.get(replicaId);
       if (previousLogStartOffset === undefined || logStartOffset > previousLogStartOffset) {
         replicaStartOffsets.set(replicaId, logStartOffset);
         logManager.notifyRecordsAppended();
       }
     }
-    let replicaContactTimes = this.replicaFetchContactTimes.get(key);
-    if (!replicaContactTimes) {
-      replicaContactTimes = new Map();
-      this.replicaFetchContactTimes.set(key, replicaContactTimes);
-    }
+    const replicaContactTimes = mapForPartition(this.replicaFetchContactTimes, key);
     replicaContactTimes.set(replicaId, fetchedAt);
     const offsets = metadata.isr.map((brokerId) => brokerId === this.options.nodeId
       ? partitionLog.logEndOffset

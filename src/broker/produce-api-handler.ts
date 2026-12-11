@@ -77,6 +77,559 @@ export interface KafkaProduceApiHandlerContext {
   ) => Promise<boolean>;
 }
 
+type KafkaProducePartitionInput = ReturnType<typeof decodeProduceRequest>['topics'][number]['partitions'][number];
+type KafkaProduceTopicInput = ReturnType<typeof decodeProduceRequest>['topics'][number];
+
+interface KafkaProducePartitionContext {
+  readonly context: KafkaProduceApiHandlerContext;
+  readonly apiVersion: number;
+  readonly request: ReturnType<typeof decodeProduceRequest>;
+  readonly signal: AbortSignal;
+  readonly quotaContext: KafkaRequestQuotaContext;
+  readonly logManager: KafkaLogManager;
+  readonly deadline: number;
+  readonly transactionalId: string | null;
+  readonly leaderIds: Set<number>;
+  readonly addProducedBytes: (bytes: number) => void;
+  readonly topicName: string;
+  readonly topicError: number;
+  readonly topicMetadata: readonly KafkaTopicPartitionMetadata[];
+  readonly topicLogs: ReturnType<KafkaLogManager['getTopic']>;
+}
+
+function producePartitionFailure(
+  apiVersion: number,
+  leaderIds: Set<number>,
+  partitionIndex: number,
+  errorCode: number,
+  metadata?: KafkaTopicPartitionMetadata,
+  partitionLog?: KafkaPartitionLog,
+): KafkaProducePartitionResponse {
+  const currentLeader = apiVersion >= 10 && errorCode === notLeaderOrFollower && metadata !== undefined
+    ? { leaderId: metadata.leaderId, leaderEpoch: metadata.leaderEpoch ?? -1 }
+    : undefined;
+  if (currentLeader && currentLeader.leaderId >= 0) {
+    leaderIds.add(currentLeader.leaderId);
+  }
+  return {
+    partitionIndex,
+    errorCode,
+    baseOffset: -1n,
+    logAppendTimeMs: -1n,
+    logStartOffset: partitionLog?.logStartOffset ?? -1n,
+    ...(currentLeader === undefined ? {} : { currentLeader }),
+  };
+}
+
+function producePartitionLeaderError(
+  context: KafkaProduceApiHandlerContext,
+  topicError: number,
+  metadata: KafkaTopicPartitionMetadata | undefined,
+): number {
+  if (!context.hasCurrentMetadataLeader()) {
+    return notLeaderOrFollower;
+  }
+  if (!metadata) {
+    return topicError;
+  }
+  if (metadata.leaderId < 0) {
+    return leaderNotAvailable;
+  }
+  if (metadata.leaderId !== context.nodeId()) {
+    return notLeaderOrFollower;
+  }
+  return leaderNotAvailable;
+}
+
+function resolveLocalProducePartition(
+  context: KafkaProduceApiHandlerContext,
+  metadata: KafkaTopicPartitionMetadata | undefined,
+  partitionLog: KafkaPartitionLog | undefined,
+): { readonly metadata: KafkaTopicPartitionMetadata; readonly partitionLog: KafkaPartitionLog } | undefined {
+  if (!context.hasCurrentMetadataLeader() || !metadata || !partitionLog) {
+    return undefined;
+  }
+  if (metadata.leaderId < 0 || metadata.leaderId !== context.nodeId()) {
+    return undefined;
+  }
+  return { metadata, partitionLog };
+}
+
+function isCurrentProduceLeader(
+  context: KafkaProduceApiHandlerContext,
+  metadata: KafkaTopicPartitionMetadata,
+): boolean {
+  return context.hasCurrentMetadataLeader() && metadata.leaderId === context.nodeId();
+}
+
+function hasEnoughProduceIsr(metadata: KafkaTopicPartitionMetadata, minimumIsr: number): boolean {
+  return metadata.isr.length >= minimumIsr;
+}
+
+function createImplicitTransactionPartitionRegistration(
+  context: KafkaProduceApiHandlerContext,
+  transactionalId: string | null,
+  apiVersion: number,
+  logManager: KafkaLogManager,
+  topicName: string,
+  partitionIndex: number,
+): ((producerId: bigint, producerEpoch: number) => Promise<void>) | undefined {
+  if (transactionalId === null || apiVersion < 12 || logManager.getFeatureLevel('transaction.version') < 2) {
+    return undefined;
+  }
+  return (producerId, producerEpoch) => registerImplicitTransactionPartition(
+    context,
+    transactionalId,
+    topicName,
+    partitionIndex,
+    producerId,
+    producerEpoch,
+  );
+}
+
+function hasValidTransactionalProduceBatch(recordSet: Uint8Array): boolean {
+  const batch = decodeRecordSetWithPosition(recordSet).batches[0];
+  return batch !== undefined && batch.isTransactional && !batch.isControlBatch && batch.producerId >= 0n;
+}
+
+async function registerImplicitTransactionPartition(
+  context: KafkaProduceApiHandlerContext,
+  transactionalId: string,
+  topicName: string,
+  partitionIndex: number,
+  producerId: bigint,
+  producerEpoch: number,
+): Promise<void> {
+  let errorCode: number;
+  if (context.ensureTransactionPartition) {
+    errorCode = await context.ensureTransactionPartition(
+      transactionalId,
+      producerId,
+      producerEpoch,
+      topicName,
+      partitionIndex,
+    );
+  } else {
+    errorCode = await context.requireTransactionManager().addPartitions(
+      transactionalId,
+      producerId,
+      producerEpoch,
+      [{ topic: topicName, partition: partitionIndex }],
+    );
+  }
+  if (errorCode !== 0) {
+    throw new KafkaProduceError(errorCode, `Kafka transaction could not add ${topicName}-${partitionIndex}`);
+  }
+}
+
+async function appendProduceRecordSet(
+  context: KafkaProduceApiHandlerContext,
+  partitionLog: KafkaPartitionLog,
+  transactionalId: string | null,
+  topicName: string,
+  partitionIndex: number,
+  recordSet: Uint8Array,
+  leaderEpoch: number,
+  implicitRegistration: ((producerId: bigint, producerEpoch: number) => Promise<void>) | undefined,
+): Promise<bigint> {
+  if (transactionalId === null) {
+    return partitionLog.append(recordSet, leaderEpoch);
+  }
+  return context.requireTransactionManager().appendTransactional(
+    transactionalId,
+    topicName,
+    partitionIndex,
+    recordSet,
+    leaderEpoch,
+    implicitRegistration,
+  );
+}
+
+function singleReplicaProduceCanAdvanceHighWatermark(
+  context: KafkaProduceApiHandlerContext,
+  metadata: KafkaTopicPartitionMetadata,
+  minimumIsr: number,
+): boolean {
+  return metadata.isr.length === 1 && metadata.isr[0] === context.nodeId() &&
+    metadata.isr.length >= minimumIsr;
+}
+
+async function producePartitionResponse(
+  processing: KafkaProducePartitionContext,
+  requested: KafkaProducePartitionInput,
+): Promise<KafkaProducePartitionResponse> {
+  const {
+    context,
+    apiVersion,
+    request,
+    signal,
+    quotaContext,
+    logManager,
+    deadline,
+    transactionalId,
+    leaderIds,
+    topicName,
+    topicError,
+    topicMetadata,
+    topicLogs,
+  } = processing;
+  const localPartition = resolveLocalProducePartition(
+    context,
+    topicMetadata[requested.partitionIndex],
+    topicLogs?.[requested.partitionIndex],
+  );
+  if (!localPartition) {
+    const metadata = topicMetadata[requested.partitionIndex];
+    const partitionLog = topicLogs?.[requested.partitionIndex];
+    const errorCode = producePartitionLeaderError(context, topicError, metadata);
+    return producePartitionFailure(apiVersion, leaderIds, requested.partitionIndex, errorCode, metadata, partitionLog);
+  }
+  let partitionMetadata = localPartition.metadata;
+  const partitionLog = localPartition.partitionLog;
+  if (requested.recordSet === null || requested.recordSet === undefined) {
+    return producePartitionFailure(apiVersion, leaderIds, requested.partitionIndex, invalidRecord, partitionMetadata, partitionLog);
+  }
+  try {
+    await context.refreshInSyncReplicas(
+      topicName,
+      requested.partitionIndex,
+      partitionMetadata,
+      partitionLog,
+      logManager,
+    );
+    partitionMetadata = logManager.getTopicPartitionMetadata(topicName)[requested.partitionIndex] ?? partitionMetadata;
+    if (!isCurrentProduceLeader(context, partitionMetadata)) {
+      return producePartitionFailure(
+        apiVersion,
+        leaderIds,
+        requested.partitionIndex,
+        notLeaderOrFollower,
+        partitionMetadata,
+        partitionLog,
+      );
+    }
+    const configuredMinimumIsr = Number(logManager.getTopicConfigValues(topicName)
+      .get('min.insync.replicas') ?? context.minInSyncReplicas());
+    const minimumIsr = Math.min(configuredMinimumIsr, partitionMetadata.replicas.length);
+    if (request.acks === -1 && !hasEnoughProduceIsr(partitionMetadata, minimumIsr)) {
+      return producePartitionFailure(
+        apiVersion,
+        leaderIds,
+        requested.partitionIndex,
+        notEnoughReplicas,
+        partitionMetadata,
+        partitionLog,
+      );
+    }
+    const recordSet = requested.recordSet;
+    if (recordSet === null || recordSet === undefined) {
+      return producePartitionFailure(apiVersion, leaderIds, requested.partitionIndex, invalidRecord, partitionMetadata, partitionLog);
+    }
+    const implicitRegistration = createImplicitTransactionPartitionRegistration(
+      context,
+      transactionalId,
+      apiVersion,
+      logManager,
+      topicName,
+      requested.partitionIndex,
+    );
+    if (implicitRegistration && !hasValidTransactionalProduceBatch(recordSet)) {
+      return producePartitionFailure(apiVersion, leaderIds, requested.partitionIndex, invalidRecord, partitionMetadata, partitionLog);
+    }
+    const baseOffset = await appendProduceRecordSet(
+      context,
+      partitionLog,
+      transactionalId,
+      topicName,
+      requested.partitionIndex,
+      recordSet,
+      partitionMetadata.leaderEpoch,
+      implicitRegistration,
+    );
+    processing.addProducedBytes(recordSet.byteLength);
+    if (singleReplicaProduceCanAdvanceHighWatermark(context, partitionMetadata, minimumIsr)) {
+      await partitionLog.advanceHighWatermark(partitionLog.logEndOffset);
+    }
+    logManager.notifyRecordsAppended();
+    let replicated = true;
+    if (request.acks === -1) {
+      replicated = await waitForProduceReplication(
+        context,
+        logManager,
+        partitionLog,
+        partitionLog.logEndOffset,
+        deadline,
+        signal,
+        quotaContext,
+      );
+    }
+    const afterAppendMetadata = logManager.getTopicPartitionMetadata(topicName)[requested.partitionIndex] ??
+      partitionMetadata;
+    const afterAppendMinimumIsr = Math.min(configuredMinimumIsr, afterAppendMetadata.replicas.length);
+    let errorCode = 0;
+    if (request.acks === -1 && !hasEnoughProduceIsr(afterAppendMetadata, afterAppendMinimumIsr)) {
+      errorCode = notEnoughReplicasAfterAppend;
+    } else if (!replicated) {
+      errorCode = requestTimedOut;
+    }
+    return {
+      partitionIndex: requested.partitionIndex,
+      errorCode,
+      baseOffset: errorCode === 0 ? baseOffset : -1n,
+      logAppendTimeMs: -1n,
+      logStartOffset: partitionLog.logStartOffset,
+    };
+  } catch (cause) {
+    return handleProducePartitionError(
+      cause,
+      processing,
+      requested,
+      partitionMetadata,
+      partitionLog,
+    );
+  }
+}
+
+async function waitForProduceReplication(
+  context: KafkaProduceApiHandlerContext,
+  logManager: KafkaLogManager,
+  partitionLog: KafkaPartitionLog,
+  offset: bigint,
+  deadline: number,
+  signal: AbortSignal,
+  quotaContext: KafkaRequestQuotaContext,
+): Promise<boolean> {
+  const waitStartedAt = performance.now();
+  try {
+    return await context.waitForHighWatermark(
+      logManager,
+      partitionLog,
+      offset,
+      Math.max(0, deadline - Date.now()),
+      signal,
+    );
+  } finally {
+    quotaContext.awaitedWaitMs += performance.now() - waitStartedAt;
+  }
+}
+
+async function handleProducePartitionError(
+  cause: unknown,
+  processing: KafkaProducePartitionContext,
+  requested: KafkaProducePartitionInput,
+  metadata: KafkaTopicPartitionMetadata,
+  partitionLog: KafkaPartitionLog,
+): Promise<KafkaProducePartitionResponse> {
+  const { context, request, signal, quotaContext, logManager, deadline, leaderIds, apiVersion } = processing;
+  if (cause instanceof KafkaProduceError) {
+    if (cause.errorCode === duplicateSequenceNumber && request.acks === -1 &&
+      cause.baseOffset !== undefined && cause.endOffset !== undefined) {
+      const replicated = await waitForProduceReplication(
+        context,
+        logManager,
+        partitionLog,
+        cause.endOffset,
+        deadline,
+        signal,
+        quotaContext,
+      );
+      return {
+        partitionIndex: requested.partitionIndex,
+        errorCode: replicated ? duplicateSequenceNumber : requestTimedOut,
+        baseOffset: replicated ? cause.baseOffset : -1n,
+        logAppendTimeMs: -1n,
+        logStartOffset: partitionLog.logStartOffset,
+      };
+    }
+    return {
+      partitionIndex: requested.partitionIndex,
+      errorCode: cause.errorCode,
+      baseOffset: cause.baseOffset ?? -1n,
+      logAppendTimeMs: -1n,
+      logStartOffset: partitionLog.logStartOffset,
+    };
+  }
+  let errorCode = kafkaStorageError;
+  if (cause instanceof KafkaCorruptMessageError) {
+    errorCode = corruptMessage;
+  } else if (cause instanceof KafkaProtocolError) {
+    errorCode = invalidRecord;
+  }
+  return producePartitionFailure(apiVersion, leaderIds, requested.partitionIndex, errorCode, metadata, partitionLog);
+}
+
+type KafkaProduceTopicPreparation =
+  | { readonly kind: 'rejected'; readonly response: KafkaProduceTopicResponse }
+  | {
+    readonly kind: 'ready';
+    readonly topicName: string;
+    readonly topicId: string | undefined;
+    readonly topicLogs: ReturnType<KafkaLogManager['getTopic']>;
+    readonly topicError: number;
+  };
+
+function produceTopicFailureResponse(
+  apiVersion: number,
+  leaderIds: Set<number>,
+  topicName: string | null,
+  topicId: string | undefined,
+  partitions: KafkaProduceTopicInput['partitions'],
+  errorCode: number,
+  includeProvidedTopicId = false,
+): KafkaProduceTopicResponse {
+  let topicIdField: { readonly topicId?: string } = {};
+  if (topicId !== undefined && (includeProvidedTopicId || apiVersion >= 13)) {
+    topicIdField = { topicId };
+  }
+  return {
+    name: topicName,
+    ...topicIdField,
+    partitions: partitions.map(({ partitionIndex }) =>
+      producePartitionFailure(apiVersion, leaderIds, partitionIndex, errorCode)),
+  };
+}
+
+function isProduceTopicCreationAuthorized(
+  context: KafkaProduceApiHandlerContext,
+  principal: string,
+  clientHost: string,
+  topicName: string,
+): boolean {
+  return context.isAuthorized(
+    principal,
+    clientHost,
+    kafkaAclResourceTypes.cluster,
+    context.clusterResourceName,
+    kafkaAclOperations.create,
+  ) || context.isAuthorized(
+    principal,
+    clientHost,
+    kafkaAclResourceTypes.topic,
+    topicName,
+    kafkaAclOperations.create,
+  );
+}
+
+async function createProduceTopicIfNeeded(
+  context: KafkaProduceApiHandlerContext,
+  principal: string,
+  clientId: string | null,
+  topicName: string,
+  deadline: number,
+  quotaContext: KafkaRequestQuotaContext,
+  logManager: KafkaLogManager,
+  topicLogs: ReturnType<KafkaLogManager['getTopic']>,
+): Promise<{ readonly topicLogs: ReturnType<KafkaLogManager['getTopic']>; readonly topicError: number }> {
+  if (topicLogs || !context.autoCreateTopics() || !context.hasCurrentMetadataLeader()) {
+    return { topicLogs, topicError: unknownTopicOrPartition };
+  }
+  const quotaResult = context.clientQuotaManager.recordControllerMutation(
+    principal,
+    clientId,
+    context.defaultPartitions(),
+    false,
+  );
+  quotaContext.throttleTimeMs = Math.max(quotaContext.throttleTimeMs, quotaResult.throttleTimeMs);
+  try {
+    const remainingTimeoutMs = Math.max(0, deadline - Date.now());
+    const createdTopicLogs = await logManager.ensureTopic(
+      topicName,
+      context.defaultPartitions(),
+      remainingTimeoutMs,
+    );
+    return { topicLogs: createdTopicLogs, topicError: unknownTopicOrPartition };
+  } catch (cause) {
+    if (!(cause instanceof KafkaMetadataCommitTimeoutError)) {
+      throw cause;
+    }
+    return { topicLogs: undefined, topicError: requestTimedOut };
+  }
+}
+
+async function prepareProduceTopic(
+  context: KafkaProduceApiHandlerContext,
+  apiVersion: number,
+  topic: KafkaProduceTopicInput,
+  transactionalIdAuthorized: boolean,
+  principal: string,
+  clientHost: string,
+  clientId: string | null,
+  deadline: number,
+  quotaContext: KafkaRequestQuotaContext,
+  logManager: KafkaLogManager,
+  leaderIds: Set<number>,
+): Promise<KafkaProduceTopicPreparation> {
+  const topicName = apiVersion >= 13
+    ? logManager.getTopicName(topic.topicId ?? '') ?? null
+    : topic.name;
+  if (topicName === null) {
+    return {
+      kind: 'rejected',
+      response: produceTopicFailureResponse(
+        apiVersion,
+        leaderIds,
+        null,
+        topic.topicId,
+        topic.partitions,
+        unknownTopicId,
+        true,
+      ),
+    };
+  }
+  const topicId = logManager.getTopicId(topicName) ?? topic.topicId;
+  if (topicName === internalOffsetsTopic) {
+    return {
+      kind: 'rejected',
+      response: produceTopicFailureResponse(apiVersion, leaderIds, topicName, topicId, topic.partitions, invalidTopic),
+    };
+  }
+  const topicAuthorized = context.isAuthorized(
+    principal,
+    clientHost,
+    kafkaAclResourceTypes.topic,
+    topicName,
+    kafkaAclOperations.write,
+  );
+  if (!transactionalIdAuthorized || !topicAuthorized) {
+    const errorCode = transactionalIdAuthorized ? topicAuthorizationFailed : transactionalIdAuthorizationFailed;
+    return {
+      kind: 'rejected',
+      response: produceTopicFailureResponse(apiVersion, leaderIds, topicName, topicId, topic.partitions, errorCode),
+    };
+  }
+  let topicLogs = logManager.getTopic(topicName);
+  if (!topicLogs && context.autoCreateTopics() && context.hasCurrentMetadataLeader() &&
+    !isProduceTopicCreationAuthorized(context, principal, clientHost, topicName)) {
+    return {
+      kind: 'rejected',
+      response: produceTopicFailureResponse(
+        apiVersion,
+        leaderIds,
+        topicName,
+        topicId,
+        topic.partitions,
+        topicAuthorizationFailed,
+      ),
+    };
+  }
+  let topicError = unknownTopicOrPartition;
+  if (!topicLogs && context.autoCreateTopics() && context.hasCurrentMetadataLeader()) {
+    const creation = await createProduceTopicIfNeeded(
+      context,
+      principal,
+      clientId,
+      topicName,
+      deadline,
+      quotaContext,
+      logManager,
+      topicLogs,
+    );
+    topicLogs = creation.topicLogs;
+    topicError = creation.topicError;
+  }
+  return { kind: 'ready', topicName, topicId, topicLogs, topicError };
+}
+
 export async function produceApiResponse(
   context: KafkaProduceApiHandlerContext,
   apiVersion: number,
@@ -101,286 +654,50 @@ export async function produceApiResponse(
   const topics: KafkaProduceTopicResponse[] = [];
   const leaderIds = new Set<number>();
   let producedBytes = 0;
-  const partitionFailure = (
-    partitionIndex: number,
-    errorCode: number,
-    metadata?: KafkaTopicPartitionMetadata,
-    partitionLog?: KafkaPartitionLog,
-  ): KafkaProducePartitionResponse => {
-    const currentLeader = apiVersion >= 10 && errorCode === notLeaderOrFollower && metadata !== undefined
-      ? { leaderId: metadata.leaderId, leaderEpoch: metadata.leaderEpoch ?? -1 }
-      : undefined;
-    if (currentLeader && currentLeader.leaderId >= 0) {
-      leaderIds.add(currentLeader.leaderId);
-    }
-    return {
-      partitionIndex,
-      errorCode,
-      baseOffset: -1n,
-      logAppendTimeMs: -1n,
-      logStartOffset: partitionLog?.logStartOffset ?? -1n,
-      ...(currentLeader === undefined ? {} : { currentLeader }),
-    };
-  };
-  for (const topic of request.topics) {
-    const topicName = apiVersion >= 13
-      ? logManager.getTopicName(topic.topicId ?? '') ?? null
-      : topic.name;
-    if (topicName === null) {
-      topics.push({
-        name: null,
-        ...(topic.topicId === undefined ? {} : { topicId: topic.topicId }),
-        partitions: topic.partitions.map(({ partitionIndex }) =>
-          partitionFailure(partitionIndex, unknownTopicId)),
-      });
-      continue;
-    }
-    const topicId = logManager.getTopicId(topicName) ?? topic.topicId;
-    if (topicName === internalOffsetsTopic) {
-      topics.push({
-        name: topicName,
-        ...(apiVersion >= 13 ? { topicId } : {}),
-        partitions: topic.partitions.map(({ partitionIndex }) => partitionFailure(partitionIndex, invalidTopic)),
-      });
-      continue;
-    }
-    const topicAuthorized = context.isAuthorized(
+      for (const topic of request.topics) {
+    const preparation = await prepareProduceTopic(
+      context,
+      apiVersion,
+      topic,
+      transactionalIdAuthorized,
       principal,
       clientHost,
-      kafkaAclResourceTypes.topic,
-      topicName,
-      kafkaAclOperations.write,
+      clientId,
+      deadline,
+      quotaContext,
+      logManager,
+      leaderIds,
     );
-    if (!transactionalIdAuthorized || !topicAuthorized) {
-      topics.push({
-        name: topicName,
-        ...(apiVersion >= 13 ? { topicId } : {}),
-        partitions: topic.partitions.map(({ partitionIndex }) => partitionFailure(
-          partitionIndex,
-          transactionalIdAuthorized ? topicAuthorizationFailed : transactionalIdAuthorizationFailed,
-        )),
-      });
+    if (preparation.kind === 'rejected') {
+      topics.push(preparation.response);
       continue;
     }
-    let topicLogs = logManager.getTopic(topicName);
-    let topicError = unknownTopicOrPartition;
-    if (!topicLogs && context.autoCreateTopics() && context.hasCurrentMetadataLeader()) {
-      const canCreateTopic = context.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.cluster,
-        context.clusterResourceName,
-        kafkaAclOperations.create,
-      ) || context.isAuthorized(
-        principal,
-        clientHost,
-        kafkaAclResourceTypes.topic,
-        topicName,
-        kafkaAclOperations.create,
-      );
-      if (!canCreateTopic) {
-        topics.push({
-          name: topicName,
-          ...(apiVersion >= 13 ? { topicId } : {}),
-          partitions: topic.partitions.map(({ partitionIndex }) =>
-            partitionFailure(partitionIndex, topicAuthorizationFailed)),
-        });
-        continue;
-      }
-      const quotaResult = context.clientQuotaManager.recordControllerMutation(
-        principal,
-        clientId,
-        context.defaultPartitions(),
-        false,
-      );
-      quotaContext.throttleTimeMs = Math.max(quotaContext.throttleTimeMs, quotaResult.throttleTimeMs);
-      try {
-        const remainingTimeoutMs = Math.max(0, deadline - Date.now());
-        topicLogs = await logManager.ensureTopic(topicName, context.defaultPartitions(), remainingTimeoutMs);
-      } catch (cause) {
-        if (!(cause instanceof KafkaMetadataCommitTimeoutError)) {
-          throw cause;
-        }
-        topicError = requestTimedOut;
-      }
-    }
+    const { topicName, topicId, topicLogs, topicError } = preparation;
     const topicMetadata = logManager.getTopicPartitionMetadata(topicName);
-    const processPartition = async (requested: (typeof topic.partitions)[number]) => {
-      let partitionMetadata = topicMetadata[requested.partitionIndex];
-      const partitionLog = topicLogs?.[requested.partitionIndex];
-      if (!context.hasCurrentMetadataLeader() || !partitionMetadata || partitionMetadata.leaderId < 0 ||
-        partitionMetadata.leaderId !== context.nodeId() || !partitionLog) {
-        const errorCode = !context.hasCurrentMetadataLeader()
-            ? notLeaderOrFollower
-            : !partitionMetadata
-            ? topicError
-            : partitionMetadata.leaderId < 0
-              ? leaderNotAvailable
-              : partitionMetadata.leaderId !== context.nodeId()
-                ? notLeaderOrFollower
-                : leaderNotAvailable;
-        return partitionFailure(requested.partitionIndex, errorCode, partitionMetadata, partitionLog);
-      }
-      if (requested.recordSet === null || requested.recordSet === undefined) {
-        return partitionFailure(requested.partitionIndex, invalidRecord, partitionMetadata, partitionLog);
-      }
-      try {
-        await context.refreshInSyncReplicas(
-          topicName,
-          requested.partitionIndex,
-          partitionMetadata,
-          partitionLog,
-          logManager,
-        );
-        partitionMetadata = logManager.getTopicPartitionMetadata(topicName)[requested.partitionIndex] ?? partitionMetadata;
-        if (!context.hasCurrentMetadataLeader() || partitionMetadata.leaderId !== context.nodeId()) {
-          return partitionFailure(
-            requested.partitionIndex,
-            notLeaderOrFollower,
-            partitionMetadata,
-            partitionLog,
-          );
-        }
-        const configuredMinimumIsr = Number(logManager.getTopicConfigValues(topicName)
-          .get('min.insync.replicas') ?? context.minInSyncReplicas());
-        const minimumIsr = Math.min(configuredMinimumIsr, partitionMetadata.replicas.length);
-        if (request.acks === -1 && partitionMetadata.isr.length < minimumIsr) {
-          return partitionFailure(
-            requested.partitionIndex,
-            notEnoughReplicas,
-            partitionMetadata,
-            partitionLog,
-          );
-        }
-        const recordSet = requested.recordSet;
-        if (recordSet === null || recordSet === undefined) {
-          return partitionFailure(requested.partitionIndex, invalidRecord, partitionMetadata, partitionLog);
-        }
-        const implicitTransactionPartitionRegistration = transactionalId !== null && apiVersion >= 12 &&
-          logManager.getFeatureLevel('transaction.version') >= 2
-          ? async (producerId: bigint, producerEpoch: number): Promise<void> => {
-            const errorCode = context.ensureTransactionPartition
-              ? await context.ensureTransactionPartition(
-                transactionalId,
-                producerId,
-                producerEpoch,
-                topicName,
-                requested.partitionIndex,
-              )
-              : await context.requireTransactionManager().addPartitions(
-                transactionalId,
-                producerId,
-                producerEpoch,
-                [{ topic: topicName, partition: requested.partitionIndex }],
-              );
-            if (errorCode !== 0) {
-              throw new KafkaProduceError(errorCode,
-                `Kafka transaction could not add ${topicName}-${requested.partitionIndex}`);
-            }
-          }
-          : undefined;
-        if (implicitTransactionPartitionRegistration) {
-          const batch = decodeRecordSetWithPosition(recordSet).batches[0];
-          if (!batch || !batch.isTransactional || batch.isControlBatch || batch.producerId < 0n) {
-            return partitionFailure(requested.partitionIndex, invalidRecord, partitionMetadata, partitionLog);
-          }
-        }
-        const baseOffset = transactionalId === null
-          ? await partitionLog.append(recordSet, partitionMetadata.leaderEpoch)
-          : await context.requireTransactionManager().appendTransactional(
-            transactionalId,
-            topicName,
-            requested.partitionIndex,
-            recordSet,
-            partitionMetadata.leaderEpoch,
-            implicitTransactionPartitionRegistration,
-          );
-        producedBytes += recordSet.byteLength;
-        if (partitionMetadata.isr.length === 1 && partitionMetadata.isr[0] === context.nodeId() &&
-          partitionMetadata.isr.length >= minimumIsr) {
-          await partitionLog.advanceHighWatermark(partitionLog.logEndOffset);
-        }
-        logManager.notifyRecordsAppended();
-        let replicated = true;
-        if (request.acks === -1) {
-          const waitStartedAt = performance.now();
-          try {
-            replicated = await context.waitForHighWatermark(
-              logManager,
-              partitionLog,
-              partitionLog.logEndOffset,
-              Math.max(0, deadline - Date.now()),
-              signal,
-            );
-          } finally {
-            quotaContext.awaitedWaitMs += performance.now() - waitStartedAt;
-          }
-        }
-        const afterAppendMetadata = logManager.getTopicPartitionMetadata(topicName)[requested.partitionIndex] ??
-          partitionMetadata;
-        const afterAppendMinimumIsr = Math.min(configuredMinimumIsr, afterAppendMetadata.replicas.length);
-        const errorCode = request.acks === -1 && afterAppendMetadata.isr.length < afterAppendMinimumIsr
-          ? notEnoughReplicasAfterAppend
-          : replicated ? 0 : requestTimedOut;
-        return {
-          partitionIndex: requested.partitionIndex,
-          errorCode,
-          baseOffset: errorCode === 0 ? baseOffset : -1n,
-          logAppendTimeMs: -1n,
-          logStartOffset: partitionLog.logStartOffset,
-        };
-      } catch (cause) {
-        if (cause instanceof KafkaProduceError) {
-          if (cause.errorCode === duplicateSequenceNumber && request.acks === -1 &&
-            cause.baseOffset !== undefined && cause.endOffset !== undefined) {
-            const waitStartedAt = performance.now();
-            let replicated: boolean;
-            try {
-              replicated = await context.waitForHighWatermark(
-                logManager,
-                partitionLog,
-                cause.endOffset,
-                Math.max(0, deadline - Date.now()),
-                signal,
-              );
-            } finally {
-              quotaContext.awaitedWaitMs += performance.now() - waitStartedAt;
-            }
-            return {
-              partitionIndex: requested.partitionIndex,
-              errorCode: replicated ? duplicateSequenceNumber : requestTimedOut,
-              baseOffset: replicated ? cause.baseOffset : -1n,
-              logAppendTimeMs: -1n,
-              logStartOffset: partitionLog.logStartOffset,
-            };
-          }
-          return {
-            partitionIndex: requested.partitionIndex,
-            errorCode: cause.errorCode,
-            baseOffset: cause.baseOffset ?? -1n,
-            logAppendTimeMs: -1n,
-            logStartOffset: partitionLog.logStartOffset,
-          };
-        } else {
-          return partitionFailure(
-            requested.partitionIndex,
-            cause instanceof KafkaCorruptMessageError
-              ? corruptMessage
-              : cause instanceof KafkaProtocolError ? invalidRecord : kafkaStorageError,
-            partitionMetadata,
-            partitionLog,
-          );
-        }
-      }
+    const partitionContext: KafkaProducePartitionContext = {
+      context,
+      apiVersion,
+      request,
+      signal,
+      quotaContext,
+      logManager,
+      deadline,
+      transactionalId,
+      leaderIds,
+      addProducedBytes: (bytes) => { producedBytes += bytes; },
+      topicName,
+      topicError,
+      topicMetadata,
+      topicLogs,
     };
     const partitions: KafkaProducePartitionResponse[] = [];
     for (let start = 0; start < topic.partitions.length; start += maxConcurrentProducePartitions) {
       const batch = topic.partitions.slice(start, start + maxConcurrentProducePartitions);
-      partitions.push(...await Promise.all(batch.map(processPartition)));
+      partitions.push(...await Promise.all(batch.map((requested) => producePartitionResponse(partitionContext, requested))));
     }
     topics.push({
       name: topicName,
-      ...(apiVersion >= 13 ? { topicId } : {}),
+      ...(apiVersion >= 13 && topicId !== undefined ? { topicId } : {}),
       partitions,
     });
   }

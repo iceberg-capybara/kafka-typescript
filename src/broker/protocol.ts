@@ -836,16 +836,19 @@ export function decodeDeleteTopicsRequest(apiVersion: number, body: Uint8Array):
   }
   const flexible = apiVersion >= 4;
   const decoder = new KafkaDecoder(body);
-  const topics = apiVersion >= 6
-    ? decoder.readCompactArray((input) => {
+  let topics: KafkaDeleteTopicsRequest['topics'];
+  if (apiVersion >= 6) {
+    topics = decoder.readCompactArray((input) => {
       const name = input.readCompactNullableString();
       const topicId = Buffer.from(input.readRawBytes(16)).toString('base64url');
       input.readTaggedFields();
       return { name, topicId };
-    })
-    : flexible
-      ? decoder.readCompactArray((input) => ({ name: input.readCompactString() }))
-      : decoder.readArray((input) => ({ name: input.readString() }));
+    });
+  } else if (flexible) {
+    topics = decoder.readCompactArray((input) => ({ name: input.readCompactString() }));
+  } else {
+    topics = decoder.readArray((input) => ({ name: input.readString() }));
+  }
   const timeoutMs = decoder.readInt32();
   if (flexible) {
     decoder.readTaggedFields();
